@@ -5078,7 +5078,7 @@
   "setupCopy": "Copy the instructions",
   "setupCopyPairCommand": "Copy for a trusted terminal",
   "setupCopyRunCommand": "Copy for a trusted terminal",
-  "setupRunCommandHint": "Review this public command, then paste it yourself in a trusted terminal on the machine running Hermes. It can change server components; wait for the final QR.",
+  "setupRunCommandHint": "Run this command yourself in a trusted, interactive terminal on the Hermes host. If the Gateway API needs setup, type yes to approve the changes or decline for step-by-step instructions. Keep the QR and pairing link private.",
   "setupUseHermesInstead": "Need context? Copy a read-only question",
   "setupProgressTitle": "Automatic process on the server",
   "setupProgressCheck": "Inspect the Hermes installation",

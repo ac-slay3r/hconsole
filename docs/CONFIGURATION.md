@@ -16,14 +16,30 @@ Lab does not proxy conversations or operate a conversation backend.
 
 1. In the app, choose **Connect server** and **Scan QR code**.
 2. If you do not have a pairing QR yet, open **Prepare server** and run the
-   command yourself in a trusted terminal on the system that hosts Hermes.
+   command yourself in a trusted, interactive terminal on the Linux host.
+   If the Gateway API is not ready, the helper explains the changes before
+   asking you to type `yes`. It binds the API to the host's Tailscale address,
+   keeps an existing API key or creates one, and restarts the existing gateway
+   only if needed. It does not install Hermes or configure Dashboard/Bridge.
+   If it can't verify the systemd unit, key source, or private bind, follow the
+   manual steps instead.
 3. Keep the QR code on the server screen and scan it, or paste the returned
    `hermes://pair` link directly into Hermes Console.
 4. Hermes Console checks Gateway, Dashboard, and Mobile Bridge before saving
    the connection.
 
-The setup and pairing commands can change services or configuration on the
-server. Review them and run them only in a terminal you control. Do not ask an
+Decline the prompt or run `sh scripts/hermes-mobile-setup.sh --guide` from a
+checkout for a step-by-step walkthrough that makes no changes. A
+non-interactive invocation cannot approve changes or emit pairing secrets.
+For an already-configured API, run `sh scripts/hermes-mobile-setup.sh --show-link`
+in a private terminal to pair without changing configuration. The separate
+`hermes-pair.sh` command is read-only as well.
+
+Maintainers: preserve the setup-script commit referenced by the app's download
+URL when merging this change. The commit must be available on GitHub before
+shipping an app build that references it.
+
+Review setup commands and run them only in a terminal you control. Do not ask an
 LLM or agent to execute them, inspect their output, retrieve files or pairing
 data, or treat a help request as authorization to repair the server.
 

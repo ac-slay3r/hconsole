@@ -7,23 +7,25 @@ import 'package:hermes_android/core/services/server_setup_generator.dart';
 
 void main() {
   test('Linux commands download the commit-pinned scripts before execution', () {
-    const origin =
-        'https://raw.githubusercontent.com/ac-slay3r/Daeroh/ec1438ce2e60a8cbc35f13e8285d13d34df9cce5/scripts';
-    final commands = <({String name, String command})>[
+    final commands = [
       (
+        origin: ServerSetupGenerator.setupScriptOrigin,
         name: ServerSetupGenerator.setupScriptName,
+        hash: ServerSetupGenerator.setupScriptSha256,
         command: ServerSetupGenerator.curlCommand,
       ),
       (
+        origin: ServerSetupGenerator.pairScriptOrigin,
         name: ServerSetupGenerator.pairScriptName,
+        hash: ServerSetupGenerator.pairScriptSha256,
         command: ServerSetupGenerator.pairCommand,
       ),
     ];
 
     for (final entry in commands) {
-      expect(entry.command, contains('$origin/${entry.name}'));
+      expect(entry.command, contains('${entry.origin}/${entry.name}'));
       expect(entry.command, contains("--proto '=https'"));
-      expect(entry.command, contains(ServerSetupGenerator.setupScriptSha256));
+      expect(entry.command, contains(entry.hash));
       expect(entry.command, contains('sha256sum -c -'));
       expect(
         entry.command.indexOf('sha256sum -c -'),
@@ -31,6 +33,11 @@ void main() {
       );
       expect(entry.command, isNot(matches(RegExp(r'\|\s*(?:sh|bash)\b'))));
     }
+  });
+
+  test('only initial setup opts in to the approval prompt', () {
+    expect(ServerSetupGenerator.curlCommand, endsWith(' --setup --show-link'));
+    expect(ServerSetupGenerator.pairCommand, isNot(contains(' --setup')));
   });
 
   test('setup script origin is a raw GitHub URL pinned to a full commit', () {
@@ -45,15 +52,18 @@ void main() {
   });
 
   test('in-repository setup scripts match the embedded SHA-256 pin', () {
-    for (final name in <String>[
-      ServerSetupGenerator.setupScriptName,
-      ServerSetupGenerator.pairScriptName,
+    for (final (name, hash) in [
+      (
+        ServerSetupGenerator.setupScriptName,
+        ServerSetupGenerator.setupScriptSha256,
+      ),
+      (
+        ServerSetupGenerator.pairScriptName,
+        ServerSetupGenerator.pairScriptSha256,
+      ),
     ]) {
       final bytes = File('scripts/$name').readAsBytesSync();
-      expect(
-        sha256.convert(bytes).toString(),
-        ServerSetupGenerator.setupScriptSha256,
-      );
+      expect(sha256.convert(bytes).toString(), hash);
     }
   });
 
@@ -94,8 +104,8 @@ exit 2
     },
   );
 
-  test('setup script is Linux-only and contains no service mutation', () {
-    final source = File('scripts/hermes-mobile-setup.sh').readAsStringSync();
+  test('pair-only script is Linux-only and contains no service mutation', () {
+    final source = File('scripts/hermes-pair.sh').readAsStringSync();
     expect(
       source,
       contains('systemctl --user is-active --quiet hermes-gateway.service'),

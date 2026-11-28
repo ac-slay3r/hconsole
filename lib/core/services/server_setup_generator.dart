@@ -15,24 +15,35 @@ class ServerSetupGenerator {
   /// Immutable source location. The SHA-256 pins below remain the execution
   /// authorization after download.
   static const String setupScriptOrigin =
+      'https://raw.githubusercontent.com/ac-slay3r/Daeroh/a9351f49bb7c7c4b22fbe9ceec456c42f0d870e9/scripts';
+  static const String pairScriptOrigin =
       'https://raw.githubusercontent.com/ac-slay3r/Daeroh/ec1438ce2e60a8cbc35f13e8285d13d34df9cce5/scripts';
   static const String setupScriptName = 'hermes-mobile-setup.sh';
   static const String pairScriptName = 'hermes-pair.sh';
   static const String setupScriptSha256 =
+      '80d9b7b4dfca28acfcbc9726bbeee57d3ffae11051c890c9d389026077fe8f93';
+  static const String pairScriptSha256 =
       'bccae7da2e5a49e2b36e37adf58636ea13c782b1ca4e9fd0cbe7fc97f451a910';
-  static const String pairScriptSha256 = setupScriptSha256;
 
-  static String _verifiedDownloadCommand(String name, String sha256) =>
+  static String _verifiedDownloadCommand(
+    String origin,
+    String name,
+    String sha256, {
+    String arguments = '',
+  }) =>
       'file="\$(mktemp)"; trap \'rm -f "\$file"\' EXIT; '
       'curl --fail --location --proto \'=https\' --tlsv1.2 '
-      '"$setupScriptOrigin/$name" -o "\$file" && '
-      'printf \'%s  %s\\n\' "$sha256" "\$file" | sha256sum -c - && sh "\$file"';
+      '"$origin/$name" -o "\$file" && '
+      'printf \'%s  %s\\n\' "$sha256" "\$file" | sha256sum -c - && sh "\$file"$arguments';
 
   static final String curlCommand = _verifiedDownloadCommand(
+    setupScriptOrigin,
     setupScriptName,
     setupScriptSha256,
+    arguments: ' --setup --show-link',
   );
   static final String pairCommand = _verifiedDownloadCommand(
+    pairScriptOrigin,
     pairScriptName,
     pairScriptSha256,
   );
