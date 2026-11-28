@@ -1033,7 +1033,7 @@ class _GeneratedMediaAttachmentCardState
     if (file == null) return;
     try {
       await FilePicker.platform.saveFile(
-        dialogTitle: 'Hermes Console',
+        dialogTitle: 'hconsole',
         fileName: widget.reference.displayName,
         bytes: await file.readAsBytes(),
       );

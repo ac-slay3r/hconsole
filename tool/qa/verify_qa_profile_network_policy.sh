@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly EXPECTED_PACKAGE="cool.n0thing.daeroh.qa"
+readonly EXPECTED_PACKAGE="cool.n0thing.hcon.qa"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SCRATCH_DIR=""

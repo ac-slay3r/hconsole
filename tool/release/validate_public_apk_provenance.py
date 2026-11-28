@@ -363,6 +363,8 @@ def validate_provenance(
         raise ProvenanceError(f"signer policy: {tool_policy}: signer policy does not match the reviewed contract")
     if expected["package"] != contract["packageId"]:
         raise ProvenanceError(f"expectations: {expected_file}: APK package expectation does not match the reviewed contract")
+    if contract["displayName"] is not None and expected["label"] != contract["displayName"]:
+        raise ProvenanceError(f"expectations: {expected_file}: APK label expectation does not match the reviewed contract")
     artifacts = [regular_file(assets / name) for name in public_build_binding.PUBLIC_APKS]
     try:
         source, inputs = build_binding.source_and_inputs(source_root)
@@ -415,7 +417,7 @@ def validate_provenance(
                     signer,
                     contract["acceptedPredecessorCertificateSha256"],
                     contract["predecessorCapabilities"],
-                    contract["rotationMinSdkVersion"],
+                    contract["verificationMinSdkVersion"],
                     contract["releaseFlags"],
                     tools["aapt"],
                     tools["apkanalyzer"],
@@ -501,7 +503,7 @@ def main() -> int:
                     REVIEWED_ROOT,
                 )
             message = "Public APK provenance validation passed."
-    except (OSError, ProvenanceError, subprocess.TimeoutExpired, tarfile.TarError) as error:
+    except (OSError, ProvenanceError, inspector.InspectionError, subprocess.TimeoutExpired, tarfile.TarError) as error:
         detail = str(error)
         suffix = f": {detail}" if detail else ""
         print(f"ERROR: public APK provenance validation failed{suffix}.", file=sys.stderr)

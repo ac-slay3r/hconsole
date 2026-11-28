@@ -36,7 +36,7 @@ android {
        // Identidad pública en Play (inmutable tras la primera publicación).
        // Propia de XPeta Lab para no colisionar con el package de Nous/Hermes.
        // El namespace interno no cambia: las clases Kotlin siguen donde están.
-       applicationId = "cool.n0thing.daeroh"
+       applicationId = "cool.n0thing.hcon"
        // Android 10+ (API 29) is the supported minimum (docs/PROJECT_BRIEF.md).
        minSdk = 29
        targetSdk = 36
@@ -59,10 +59,9 @@ android {
    //  · full → app completa con instancia local en Termux (descarga directa).
    //  · play → solo-remoto, sin la función local ni sus permisos (Google Play).
    //  · qa   → equivalente remoto para pruebas en emulador en paralelo a Play.
-   // Ambas comparten applicationId de producción a propósito: así el build `full`
-   // (el de uso diario) actualiza la app instalada sin perder datos. No conviven
-   // a la vez en un mismo dispositivo, lo cual es aceptable (full = directo,
-   // play = tienda). El gating de UI/permisos se hace por manifest (src/play) y
+   // full y play comparten el ID de producción para conservar datos al cambiar
+   // entre esos builds de hconsole. No actualizan instalaciones del ID anterior.
+   // El gating de UI/permisos se hace por manifest (src/play) y
    // por kLocalAgentEnabled (--dart-define=HERMES_LOCAL_AGENT=true), habilitada
    // únicamente para el artefacto full.
    flavorDimensions += "distribution"

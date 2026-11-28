@@ -10,7 +10,7 @@
     <string name="hermes_widget_dashboard_name">Hermes · Dashboard</string>
     <string name="hermes_widget_dashboard_description">Session, context and performance metrics</string>
     <string name="new_session_widget_content_description">Open a new conversation</string>
-    <string name="new_session_widget_brand">HERMES CONSOLE</string>
+    <string name="new_session_widget_brand">hconsole</string>
     <string name="new_session_widget_action">New conversation</string>
     <string name="new_session_widget_supporting_text">Open a blank draft, ready to write.</string>
     <string name="new_session_widget_composer_hint">Message Hermes…</string>
@@ -20,7 +20,7 @@
     <string name="new_session_widget_voice_description">Open a new voice conversation</string>
     <string name="hermes_widget_brand">HERMES</string>
     <string name="hermes_widget_not_configured">Not configured</string>
-    <string name="hermes_widget_no_instance">Choose an instance in Daeroh</string>
+    <string name="hermes_widget_no_instance">Choose an instance in hconsole</string>
     <string name="hermes_widget_setup_action">Set up Hermes</string>
     <string name="hermes_widget_new_chat">New conversation</string>
     <string name="hermes_widget_new_short">New</string>
@@ -46,7 +46,7 @@
     <string name="hermes_widget_now">now</string>
     <string name="hermes_widget_minutes">%1$d min</string>
     <string name="hermes_widget_hours">%1$d h</string>
-    <string name="new_session_target_package" translatable="false">cool.n0thing.daeroh</string>
+    <string name="new_session_target_package" translatable="false">cool.n0thing.hcon</string>
 
     <color name="new_session_widget_background">#F8F6F1</color>
     <color name="new_session_widget_on_background">#211F1A</color>

@@ -8,9 +8,10 @@ SDK/Flutter environment available. Missing prerequisites skip cleanly.
 The APKs use binary manifests and disposable signatures, following the independent
 reviewer's aapt fixture technique. They are NONFUNCTIONAL host fixtures, not app
 builds or release evidence. Build/license sidecars are synthetic checker inputs.
-Only two certificate anchors change in a push-disabled throwaway source clone;
-all production executable bytes, tool pins and other policy constraints remain
-unchanged. GitHub HTTPS is recorded transport, not a replacement identity validator.
+A push-disabled throwaway source clone uses disposable signer pins. Rotation
+cases substitute the historical signing-policy shape; first-signer cases
+change only the signer pin. Executable bytes and tool pins remain unchanged.
+GitHub HTTPS is recorded transport, not a replacement identity validator.
 The two explicitly named inspector-only rows use recorded tool outputs; they are
 not claimed as isolated real-APK final-boundary coverage.
 """
@@ -29,6 +30,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,7 +41,7 @@ import inspect_public_apk as inspector
 
 
 def release_tag(root: Path) -> str:
-    """Return the Daeroh release tag for the pubspec version under test."""
+    """Return the hconsole release tag for the pubspec version under test."""
     versions = [
         match.group(1)
         for match in (
@@ -50,7 +52,7 @@ def release_tag(root: Path) -> str:
     ]
     if len(versions) != 1:
         raise AssertionError(f"expected exactly one pubspec version line, found {len(versions)}")
-    return f"daeroh-v{versions[0]}"
+    return f"hconsole-v{versions[0]}"
 
 APKS = {
     "app-arm64-v8a-full-release.apk": "arm64-v8a",
@@ -103,8 +105,8 @@ EXTRA_CASES = {
     "missing lineage": "APK signing lineage is missing or invalid",
     "legacy-only-v2": "APK signature schemes do not match the v3-only release policy",
 }
-FIXTURE = None
-TEMPORARY = None
+FIXTURES = {}
+TEMPORARIES = []
 
 
 def canonical(value: object) -> bytes:
@@ -126,28 +128,29 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def fixture():
-    global FIXTURE, TEMPORARY
+def fixture(*, first_signer=False):
     prerequisites = (LAUNCHER, AAPT, APKSIGNER, ANALYZER, ANDROID_JAR, JDK / "bin/keytool")
     if not all(p.is_file() for p in prerequisites):
         raise unittest.SkipTest("set DAEROH_LOCAL_TOOLCHAIN_LAUNCHER, DAEROH_VERIFIER_TOOLCHAIN and DAEROH_ANDROID_JAR for real APK entrypoint fixtures")
-    if FIXTURE is None:
-        TEMPORARY = tempfile.TemporaryDirectory(prefix="daeroh-real-entrypoints-")
-        FIXTURE = RealEntrypointFixture(Path(TEMPORARY.name))
-    return FIXTURE
+    if first_signer not in FIXTURES:
+        temporary = tempfile.TemporaryDirectory(prefix="hconsole-real-entrypoints-")
+        TEMPORARIES.append(temporary)
+        FIXTURES[first_signer] = RealEntrypointFixture(Path(temporary.name), first_signer=first_signer)
+    return FIXTURES[first_signer]
 
 
 def tearDownModule():
-    global FIXTURE, TEMPORARY
-    if TEMPORARY is not None:
-        TEMPORARY.cleanup()
-    FIXTURE = TEMPORARY = None
+    for temporary in TEMPORARIES:
+        temporary.cleanup()
+    TEMPORARIES.clear()
+    FIXTURES.clear()
 
 
 class RealEntrypointFixture:
     """Real signed variants and freshly measured sidecars, never a validator shim."""
 
-    def __init__(self, temporary):
+    def __init__(self, temporary, *, first_signer):
+        self.first_signer = first_signer
         self.root = temporary / "source"
         checked(["git", "clone", "--no-hardlinks", ROOT, self.root])
         # A local clone alone tests HEAD, silently losing uncommitted production
@@ -186,9 +189,14 @@ urllib.request.urlopen = recorded_urlopen
         self.make_keys()
         contract_path = self.root / "tool/release/release_contract.json"
         contract = json.loads(contract_path.read_text())
+        if not first_signer:
+            legacy = json.loads((ROOT / "test/fixtures/release/legacy-daeroh-signing-policy.json").read_text())
+            contract["android"].pop("displayName")
+            contract["signerContinuity"] = legacy["signerContinuity"]
         direct = contract["signerContinuity"]["direct-public"]
         direct["certificateSha256"] = self.signer
-        direct["acceptedPredecessorCertificateSha256"] = self.predecessor
+        if not first_signer:
+            direct["acceptedPredecessorCertificateSha256"] = self.predecessor
         contract_path.write_bytes(canonical(contract))
         # Include newly tracked working-tree files absent from the clone's HEAD.
         self.git("add", "--", *filter(None, tracked))
@@ -261,20 +269,25 @@ urllib.request.urlopen = recorded_urlopen
     def sign_apk(self, unsigned, name, mode="control"):
         output = self.keys / f"{name}.apk"
         command = [APKSIGNER, "sign", "--out", output]
-        older = mode in ("signature scheme v1", "signature scheme v2", "legacy-only-v2")
+        older = not self.first_signer and mode in ("signature scheme v1", "signature scheme v2", "legacy-only-v2")
         if older:
             command += self.signer_args("old") + ["--next-signer"]
         command += self.signer_args("foreign" if mode == "signer certificate" else "new")
-        command += ["--v1-signing-enabled", str(mode == "signature scheme v1").lower(), "--v2-signing-enabled", str(mode in ("signature scheme v2", "legacy-only-v2")).lower(), "--v3-signing-enabled", "true", "--v4-signing-enabled", "false", "--min-sdk-version", "23" if mode == "signature scheme v1" else "29", "--rotation-min-sdk-version", "29"]
-        if mode != "missing lineage":
+        command += ["--v1-signing-enabled", str(mode == "signature scheme v1").lower(), "--v2-signing-enabled", str(mode in ("signature scheme v2", "legacy-only-v2")).lower(), "--v3-signing-enabled", "true", "--v4-signing-enabled", "false", "--min-sdk-version", "23" if mode == "signature scheme v1" else "29"]
+        if (not self.first_signer and mode != "missing lineage") or mode == "unexpected lineage":
             lineage = "foreign-current" if mode == "signer certificate" else "foreign-predecessor" if mode == "predecessor certificate" else f"cap-{mode.split()[-1]}" if mode.startswith("lineage capability ") else "lineage"
-            command += ["--lineage", self.keys / lineage]
+            command += ["--lineage", self.keys / lineage, "--rotation-min-sdk-version", "29"]
         self.launch(*command, unsigned)
         return output
 
     def make_assets(self):
         base = {name: self.sign_apk(self.unsigned(abi), f"control-{abi}") for name, abi in APKS.items()}
         self.variants["control"] = base
+        if self.first_signer:
+            name, abi = next(iter(APKS.items()))
+            for mode in ("signer certificate", "signature scheme v1", "signature scheme v2", "unexpected lineage"):
+                self.variants[mode] = base | {name: self.sign_apk(self.unsigned(abi), mode, mode)}
+            return
         x = self.expectations
         changes = {
             "package": {"package": "invalid.example.fixture"},
@@ -328,14 +341,15 @@ urllib.request.urlopen = recorded_urlopen
             return self.launch(path, *args).stdout
         manifest = inspector.parse_manifest(tool(ANALYZER, "manifest", "print", artifact))
         signer, current = inspector.signature_measurement(tool(APKSIGNER, "verify", "--verbose", "--print-certs", "--min-sdk-version", "29", artifact))
-        _, legacy = inspector.signature_measurement(tool(APKSIGNER, "verify", "--verbose", "--print-certs", "--min-sdk-version", "27", artifact))
+        legacy = None if self.first_signer else inspector.signature_measurement(tool(APKSIGNER, "verify", "--verbose", "--print-certs", "--min-sdk-version", "27", artifact))[1]
         current["v1"] = current["v1"] or inspector.jar_signature_scheme_present(artifact)
         lineage = run([APKSIGNER, "lineage", "--in", artifact, "--print-certs"], env=env)
         if lineage.returncode:
             predecessor, capabilities = None, None
         else:
             predecessor, _, capabilities = inspector.lineage_measurement(lineage.stdout)
-        value = {"schema": 1, "artifact": {"name": name, "size": artifact.stat().st_size, "sha256": key[1]}, "flavor": "full", "abi": APKS[name], **manifest, "signerCertificateSha256": signer, "predecessorCertificateSha256": predecessor, "predecessorCapabilities": capabilities, "signatureSchemes": current, "verificationSettings": {"requiredPackageQueries": self.expectations["requiredPackageQueries"], "rotationMinSdkVersion": 29}, "tools": {n: {"path": p.name, "sha256": sha(p)} for n, p in {"aapt": AAPT, "apkanalyzer": ANALYZER, "apksigner": APKSIGNER}.items()}}
+        sdk_key = "verificationMinSdkVersion" if self.first_signer else "rotationMinSdkVersion"
+        value = {"schema": 1, "artifact": {"name": name, "size": artifact.stat().st_size, "sha256": key[1]}, "flavor": "full", "abi": APKS[name], **manifest, "signerCertificateSha256": signer, "predecessorCertificateSha256": predecessor, "predecessorCapabilities": capabilities, "signatureSchemes": current, "verificationSettings": {"requiredPackageQueries": self.expectations["requiredPackageQueries"], sdk_key: 29}, "tools": {n: {"path": p.name, "sha256": sha(p)} for n, p in {"aapt": AAPT, "apkanalyzer": ANALYZER, "apksigner": APKSIGNER}.items()}}
         self.fact_cache[key] = value
         self.measurements[key] = {"current": current, "legacy": legacy}
         return value
@@ -371,7 +385,13 @@ urllib.request.urlopen = recorded_urlopen
         return {**os.environ, "JAVA_HOME": str(JDK), "PYTHONPATH": str(self.wrapper), "PYTHONDONTWRITEBYTECODE": "1", "DAEROH_FIXTURE_COMMIT": self.commit}
 
 
-class _RealEntrypointMixin:
+if TYPE_CHECKING:
+    _EntrypointTestBase = unittest.TestCase
+else:
+    _EntrypointTestBase = object
+
+
+class _RealEntrypointMixin(_EntrypointTestBase):
     def invoke(self, f):
         raise NotImplementedError
 
@@ -389,6 +409,37 @@ class _RealEntrypointMixin:
             self.assertEqual(f.archived[name]["versionCode"], f.expectations["abiVersionCodes"][APKS[name]])
         result = self.invoke(f)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_first_signer_control_passes_with_fresh_measured_facts(self):
+        f = fixture(first_signer=True)
+        f.install_variant("control")
+        for name in APKS:
+            output = f.public.parent / f"first-{name}.json"
+            output.unlink(missing_ok=True)
+            result = f.launch(*f.inspector_command(name, output))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_bytes(), canonical(f.archived[name]))
+            self.assertIsNone(f.archived[name]["predecessorCertificateSha256"])
+            self.assertIsNone(f.archived[name]["predecessorCapabilities"])
+        result = self.invoke(f)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_first_signer_rejects_other_certificate_schemes_and_lineage(self):
+        f = fixture(first_signer=True)
+        for mode, diagnostic in (
+            ("signer certificate", REAL_ROWS["signer certificate"]),
+            ("signature scheme v1", REAL_ROWS["signature scheme v1"]),
+            ("signature scheme v2", REAL_ROWS["signature scheme v2"]),
+            ("unexpected lineage", "APK first signer must not contain a rotation lineage"),
+        ):
+            with self.subTest(mode=mode):
+                f.install_variant(mode)
+                output = f.public.parent / "rejected.json"
+                name = next(iter(APKS))
+                for result in (run(f.inspector_command(name, output), env=f.environment()), self.invoke(f)):
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(output.exists())
 
     def assert_variant_rejected(self, variant, diagnostic):
         f = fixture()

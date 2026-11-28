@@ -114,7 +114,7 @@ SOFTWARE.
       LicenseRegistry.addLicense(() async* {
         final projectLicense = await rootBundle.loadString('LICENSE');
         yield LicenseEntryWithLineBreaks(const [
-          'Daeroh',
+          'hconsole',
           'Hermes Console (upstream)',
         ], projectLicense);
         yield const LicenseEntryWithLineBreaks([
@@ -176,7 +176,7 @@ SOFTWARE.
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Daeroh',
+                      'hconsole',
                       style: HermesType.display.copyWith(
                         color: colors.textPrimary,
                       ),
@@ -208,7 +208,7 @@ SOFTWARE.
               subtitle: s.aboutThirdParty,
               onTap: () => showLicensePage(
                 context: context,
-                applicationName: 'Daeroh',
+                applicationName: 'hconsole',
                 applicationVersion: 'v$_version',
               ),
             ),

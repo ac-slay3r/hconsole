@@ -1001,7 +1001,7 @@ class BridgeClient {
     throw const BridgeException(
       'dashboard_rotation_unavailable',
       'Dashboard password changes via bridge are unavailable. Change the '
-          'password in Dashboard/server administration, then enter it in Daeroh.',
+          'password in Dashboard/server administration, then enter it in hconsole.',
     );
   }
 

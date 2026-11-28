@@ -12,6 +12,16 @@ MERGE = "0405b5b181f56159f260c235b3a5206a0d7499b1"
 
 
 class ReleaseIdentityControlsTest(unittest.TestCase):
+    def test_only_hconsole_tag_namespace_is_accepted(self) -> None:
+        pubspec = ROOT_POLICY.parents[2] / "pubspec.yaml"
+        version, build = identity.pubspec_version(pubspec)
+        with mock.patch.object(identity, "github_identity") as github_identity:
+            identity.validate(f"hconsole-v{version}", pubspec, str(build), MERGE, MERGE, MERGE, ROOT_POLICY, None)
+            github_identity.assert_called_once_with(MERGE, ROOT_POLICY)
+            for prefix in ("daeroh-v", "v", "hcon-v"):
+                with self.subTest(prefix=prefix), self.assertRaises(identity.IdentityError):
+                    identity.validate(f"{prefix}{version}", pubspec, str(build), MERGE, MERGE, MERGE, ROOT_POLICY, None)
+
     @unittest.skipUnless(os.environ.get("DAEROH_LIVE_GITHUB_IDENTITY") == "1", "opt-in live GitHub identity control")
     def test_main_merge_is_github_verified_and_authorized(self) -> None:
         # Live, read-only GitHub API control for the committed release contract.

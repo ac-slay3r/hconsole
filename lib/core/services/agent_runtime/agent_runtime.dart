@@ -342,7 +342,7 @@ echo CANCELADO
   /// (lifecycle `resumed`) para reintentar el RUN_COMMAND real, y `exit` cierra
   /// la sesión. `grep -qxF` evita duplicar la propiedad.
   static const String bootstrapExternalAppsCommand =
-      r'''mkdir -p ~/.termux; grep -qxF allow-external-apps=true ~/.termux/termux.properties 2>/dev/null || printf 'allow-external-apps=true\n' >> ~/.termux/termux.properties; am start -n cool.n0thing.daeroh/com.hermesagent.hermes_android.MainActivity >/dev/null 2>&1; exit''';
+      r'''mkdir -p ~/.termux; grep -qxF allow-external-apps=true ~/.termux/termux.properties 2>/dev/null || printf 'allow-external-apps=true\n' >> ~/.termux/termux.properties; am start -n cool.n0thing.hcon/com.hermesagent.hermes_android.MainActivity >/dev/null 2>&1; exit''';
 
   /// Para el agente Hermes en ejecución dentro de Termux. Envía TERM primero
   /// (graceful) y, si no muere en 2 s, KILL. Cubre gateway (:8642) y
@@ -378,10 +378,8 @@ kill_ports(){ sig="$1"; shift; for port in "$@"; do for SS in ss /system/bin/ss;
 #    alcanza por cmdline: kill_pat "hermes_bridge.py".
 #  - `pkill -x` (nombre exacto) es POCO FIABLE en el procps de Termux: no encontró
 #    ni a ollama (comm="ollama") → no usar -x.
-#  - `pkill hermes` por comm matchea TAMBIÉN el proceso de la app
-#    (cool.n0thing.daeroh); como el stop corre con otro uid no la mata,
-#    pero es frágil → gateway/dashboard se matan por cmdline EXACTO (subcomando),
-#    no por comm.
+#  - `pkill hermes` por comm puede alcanzar otros procesos por coincidencia
+#    parcial; gateway/dashboard se matan por cmdline EXACTO (subcomando).
 #  - Ollama sí se mata bien por comm con `pkill ollama` (sin -x), patrón ya usado
 #    en stopOllamaCommand.
 # 1) TERM (gracia)

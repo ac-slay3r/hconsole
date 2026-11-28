@@ -1,15 +1,15 @@
-# Releasing Daeroh
+# Releasing hconsole
 
 This document describes a future owner-approved procedure. It is not
 permission to build, sign, tag, publish, upload, or distribute anything now.
 
 ## Public release channel
 
-Daeroh direct releases use reviewed source tags named `daeroh-v*`; the intended
-first public release is `daeroh-v0.1.18`. A GitHub Release identifies its exact
-source tag and commit, attaches the inspected `full` APK asset(s) and
-`SHA256SUMS`, and keeps corresponding GPL-3.0 source available from that tag.
-Inherited upstream `v*` tags are provenance, not Daeroh release tags.
+hconsole direct releases use reviewed `hconsole-vX.Y.Z` source tags matching
+the `pubspec.yaml` version. A GitHub Release identifies its exact tag and commit,
+attaches the inspected `full` splits, `SHA256SUMS`, and the public evidence
+archive, and keeps corresponding GPL-3.0 source available from that tag.
+Historical `daeroh-v*` and upstream `v*` refs are not hconsole release tags.
 
 Only public, non-secret artifacts belong in the release channel. Never publish
 keys, password files, lineage files, mappings, diagnostics, private endpoints,
@@ -17,11 +17,14 @@ or QA/debug/profile/Play artifacts.
 
 ## Owner-only signing
 
-The Daeroh-controlled RSA-4096 release key and v3 rotation lineage remain on
-the owner-controlled machine and private filesystem. CI verifies source and
-release policy only: it never receives a key, signs an APK, or uploads a signed
-candidate. The historic debug certificate is an accepted lineage predecessor;
-it is not a future release signer.
+The first hconsole release uses a fresh owner-controlled production key and
+no rotation lineage. `cool.n0thing.hcon` is a separate install, not an in-place
+update of `cool.n0thing.daeroh`; existing app data is not migrated. Keep the key
+and password on the owner-controlled machine and private filesystem. CI verifies
+source and policy only: it never receives a key, signs an APK, or uploads a
+candidate. The build and final provenance gates remain blocked until source
+review pins the independently confirmed public leaf certificate SHA-256 in
+`tool/release/release_contract.json` (`signerContinuity.direct-public.certificateSha256`).
 
 ## Source identity
 
@@ -35,23 +38,23 @@ does not authorize another author's commit.
 Before this owner-only operation, obtain the owner-local local-toolchain
 launcher; it is deliberately not tracked in this repository. The approved path
 is `double_build.sh`: it invokes the launcher-provided Flutter tooling, then
-signs each split with the supplied key/password/lineage before comparison and
+signs each split with the supplied key and password before comparison and
 manifest capture. Do not sign after the double build: that changes bytes the
 manifest and final gate deliberately bind. Use private placeholders, never
 literal passwords, secrets, or real private paths:
 
 ```sh
 <owner-local-toolchain-launcher> bash tool/release/double_build.sh \
-  direct-public /neutral/clean/Daeroh COMMIT \
+  direct-public /neutral/clean/source COMMIT \
   /owner-private/key.properties /owner-private/direct-output \
-  34144c8e2c8d1d062c96e5a103e0f37e3d3c80c277c46f7b6c6a4d7cd9d28859 \
-  /owner-private/daeroh-release.p12 \
-  /owner-private/daeroh-release.password \
-  /owner-private/rotation.lineage
+  REVIEWED_HCONSOLE_CERT_SHA256 \
+  /owner-private/hconsole-release.p12 \
+  /owner-private/hconsole-release.password
 ```
 
-Inspect package identity, signer, embedded lineage, active signature schemes,
-versionCode, ABI/flavor, source binding, and checksums before publication. Use
+Set `keyAlias=hconsole-release` in the private `key.properties`. Inspect package
+identity and display name, signer, absence of rotation lineage, v3-only
+signatures, versionCode, ABI/flavor, source binding, and checksums. Use
 `full` only; `qa` is emulator-only and never a delivery artifact. Build from a
 neutral path outside user homes and reject any shipped binary containing
 `/home/`.
@@ -152,14 +155,16 @@ not production signing, an app build, or emulator/device acceptance.
 
 ## Verified checker scope
 
-A throwaway `full` split set built with `HERMES_LOCAL_AGENT=true`, signed
-v3-only with a throwaway predecessor-to-current lineage, passed direct
+A historical throwaway Daeroh `full` split set built with
+`HERMES_LOCAL_AGENT=true`, signed v3-only with a throwaway lineage, passed direct
 inspector reinspection with the pinned tools. The pinned analyzer output fixture
 covers its implied capped `READ_EXTERNAL_STORAGE` compatibility record and its
 `maxSdkVersion` suffixes; normalization accepts only that exact implication and
 still requires manifest and policy equality. Wrong package, label, signature
 scheme, lineage, predecessor, ABI version code, permissions, native private
-path, tag namespace, and JDK configuration drift are rejection controls.
+path, tag namespace, and JDK configuration drift are rejection controls. hconsole
+uses a separate first-signer policy: it rejects v1/v2 material and any v3
+proof-of-rotation, even when the signer itself is correct.
 
 Final public-asset validation has no third-party build attestation. CI verifies
 source and policy only; the APKs are built and signed on the owner-controlled
@@ -172,11 +177,11 @@ reviewer also measures the signed APK directly.
 
 ## Recovery
 
-If the release keystore or password is lost, a future APK cannot update
-existing installs in place. If the lineage is lost, the proven material for
-future v3-only updates is also lost. Keep offline backups of the keystore,
-password, and lineage under AC's control and keep the password in AC's password
-vault. Do not distribute these private materials.
+If the hconsole release keystore or password is lost, a fresh key alone cannot
+update existing hconsole installs in place. Keep offline backups of the
+keystore and password under AC's control and keep the password in AC's
+password vault. Do not distribute these private materials. Recovery of older
+Daeroh installs is a separate historical signing concern.
 
 For the complete approval and evidence sequence, see
 [OPEN_SOURCE_RELEASE_CHECKLIST.md](OPEN_SOURCE_RELEASE_CHECKLIST.md).

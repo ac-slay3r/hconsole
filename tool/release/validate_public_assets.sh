@@ -126,8 +126,8 @@ else
   readonly RELEASE_TAG="$2"
   readonly RELEASE_COMMIT="${3,,}"
   readonly TRUSTED_TOOLCHAIN="$4"
-  if [[ ! "$RELEASE_TAG" =~ ^daeroh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-    printf 'ERROR: release tag must use the daeroh-vX.Y.Z namespace.\n' >&2
+  if [[ ! "$RELEASE_TAG" =~ ^hconsole-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    printf 'ERROR: release tag must use the hconsole-vX.Y.Z namespace.\n' >&2
     exit 1
   fi
   if [[ ! "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then

@@ -1,6 +1,6 @@
-# Daeroh downstream charter
+# hconsole downstream charter
 
-Daeroh is an opinionated Android downstream of [Hermes Console](https://github.com/xP3ta/hermes-console), not a GitHub-linked fork: the repository is public. Original commit history, eight upstream release tags, licenses, attribution, and upstream documentation remain intact.
+hconsole is an Android downstream of [Hermes Console](https://github.com/xP3ta/hermes-console), previously released as Daeroh. It is not a GitHub-linked fork. Original commit history, release tags, licenses, attribution, and upstream documentation remain intact.
 
 ## Product direction
 
@@ -11,15 +11,15 @@ Provide a secure, user-controlled mobile cockpit for an existing Hermes Agent an
 - App-lock gates all entry points, including Android pairing links.
 - HTTP/WS to DNS names requires trusted TLS; cleartext is limited to literal private addresses, and redirects cannot evade that policy.
 - No automatic upstream merges, app permissions, credential sharing, telemetry, or distribution changes.
-- Do not reuse XPeta Lab's Android package identity, release signing certificate, publishing channel, or product branding for Daeroh artifacts.
+- Do not reuse XPeta Lab's Android package identity, release signing certificate, publishing channel, or product branding for hconsole artifacts.
 - Inherited source names and historic documentation remain during bootstrap; do not mass-rename protocols, Kotlin namespaces, or test identifiers just for appearance.
 
 ## Repository and releases
 
 - `main` is the stable downstream branch; feature work uses `feat/` or `fix/` branches and review before merging.
 - `origin` is the public `ac-slay3r/Daeroh` repository; `upstream` is `xP3ta/hermes-console`, with its push URL disabled.
-- Original upstream `v*` tags remain untouched for provenance. Downstream release tags use `daeroh-v*` and must name a verified signed artifact.
-- Public-repository workflows are verification-only: they receive no signing keys and never sign, upload, or retain a release candidate. A `full` APK may enter the public GitHub Releases channel only after explicit owner approval for its exact `daeroh-v*` source tag and bytes; keys, password files, lineage files, diagnostics, and non-public artifacts never enter that channel.
+- Preserve original upstream `v*` and historical `daeroh-v*` tags. New hconsole source tags use `hconsole-v*`.
+- Public-repository workflows are verification-only: they receive no signing keys and never sign, upload, or retain a release candidate. A `full` APK may enter the public GitHub Releases channel only after explicit owner approval for its exact `hconsole-v*` source tag and bytes; keys, password files, diagnostics, and non-public artifacts never enter that channel.
 
 ## Upstream sync
 
@@ -27,4 +27,4 @@ Review upstream changes on a `sync/upstream-*` branch, inspect the imported rang
 
 ## Verification
 
-A source-level test pass is not an APK build, device test, or release verification. A public `full` APK requires a distinct app ID, a Daeroh-controlled signing key and lineage used only on the owner machine, complete artifact inspection, install test, `SHA256SUMS`, a named `daeroh-v*` source tag, and GPL-3.0 source correspondence. CI verifies only; it does not sign or publish. Preserve the upstream license and attribution in all forms.
+A source-level test pass is not an APK build, device test, or release verification. A public `full` APK requires package ID `cool.n0thing.hcon`, the reviewed hconsole signer used only on the owner machine, complete artifact inspection, an install test, `SHA256SUMS`, a verified `hconsole-v*` source tag, and GPL-3.0 source correspondence. The first hconsole release has no legacy signing lineage. CI verifies only; it does not sign or publish. Preserve the upstream license and attribution in all forms.

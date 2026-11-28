@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -36,6 +37,10 @@ FACT_KEYS = {
 MAX_OUTPUT = 2 * 1024 * 1024
 MAX_ENTRIES = 100_000
 MAX_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
+V3_BLOCK_ID = 0xF05368C0
+VERITY_PADDING_ID = 0x42726577
+PROOF_OF_ROTATION_ID = 0x3BA06F8C
+V3_ONLY = {"v1": False, "v2": False, "v3": True}
 
 
 class InspectionError(ValueError):
@@ -459,10 +464,88 @@ def jar_signature_scheme_present(path: Path) -> bool:
     )
 
 
-def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: str, signer: str, predecessor: str, predecessor_capabilities: dict[str, bool], rotation_min_sdk: int, release_flags: dict[str, bool], aapt: Path, apkanalyzer: Path, apksigner: Path, environment: dict[str, str] | None = None) -> dict[str, Any]:
+def first_signer_measurement(artifact: Path, apksigner: Path, verification_min_sdk: int, environment: dict[str, str] | None = None) -> tuple[str, dict[str, bool]]:
+    """Verify with apksigner, then check for material it can skip at API 29."""
+    output = run_tool(
+        apksigner, ["verify", "--verbose", "--print-certs", "--min-sdk-version", str(verification_min_sdk), str(artifact)],
+        environment, failure="APK first signer verification failed",
+    )
+    digest, schemes = signature_measurement(output)
+    scheme_error = "APK signature schemes do not match the v3-only release policy"
+    if schemes != V3_ONLY or jar_signature_scheme_present(artifact):
+        raise InspectionError(scheme_error)
+
+    # APK signing block format: the central directory is immediately after
+    # the footer. Require one v3.0 block, permitting only verity alignment
+    # padding alongside it; unknown blocks are not part of this policy.
+    block_error = "APK signing block is missing, malformed, or too large"
+    with zipfile.ZipFile(artifact) as archive, artifact.open("rb") as apk:
+        end = archive.start_dir
+        if end < 32:
+            raise InspectionError(block_error)
+        apk.seek(end - 24)
+        footer = apk.read(24)
+        if len(footer) != 24:
+            raise InspectionError(block_error)
+        size, magic = struct.unpack("<Q16s", footer)
+        if magic != b"APK Sig Block 42" or not 24 <= size <= min(end - 8, MAX_OUTPUT):
+            raise InspectionError(block_error)
+        apk.seek(end - size - 8)
+        data = memoryview(apk.read(size + 8))
+    if len(data) != size + 8 or int.from_bytes(data[:8], "little") != size:
+        raise InspectionError(block_error)
+
+    def take(data: memoryview, prefix_bytes: int) -> tuple[memoryview, memoryview]:
+        if len(data) < prefix_bytes:
+            raise InspectionError(block_error)
+        length = int.from_bytes(data[:prefix_bytes], "little")
+        if length > len(data) - prefix_bytes:
+            raise InspectionError(block_error)
+        end = prefix_bytes + length
+        return data[prefix_bytes:end], data[end:]
+
+    blocks = {}
+    pairs = data[8:-24]
+    while pairs:
+        pair, pairs = take(pairs, 8)
+        if len(pair) < 4:
+            raise InspectionError(block_error)
+        block_id = int.from_bytes(pair[:4], "little")
+        if block_id in blocks:
+            raise InspectionError(block_error)
+        if block_id not in (V3_BLOCK_ID, VERITY_PADDING_ID):
+            raise InspectionError(scheme_error)
+        blocks[block_id] = pair[4:]
+    if V3_BLOCK_ID not in blocks:
+        raise InspectionError(scheme_error)
+
+    signers, rest = take(blocks[V3_BLOCK_ID], 4)
+    signer, others = take(signers, 4)
+    if rest or others:
+        raise InspectionError("APK first signer policy requires exactly one v3 signer")
+    signed_data, _ = take(signer, 4)
+    _, signed_data = take(signed_data, 4)  # digests
+    _, signed_data = take(signed_data, 4)  # certificates
+    if len(signed_data) < 8:
+        raise InspectionError(block_error)
+    attributes, rest = take(signed_data[8:], 4)  # after minSdk and maxSdk
+    if rest:
+        raise InspectionError(block_error)
+    while attributes:
+        attribute, attributes = take(attributes, 4)
+        if len(attribute) < 4:
+            raise InspectionError(block_error)
+        if int.from_bytes(attribute[:4], "little") == PROOF_OF_ROTATION_ID:
+            raise InspectionError("APK first signer must not contain a rotation lineage")
+    return digest, schemes
+
+
+def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: str, signer: str, predecessor: str | None, predecessor_capabilities: dict[str, bool] | None, rotation_min_sdk: int, release_flags: dict[str, bool], aapt: Path, apkanalyzer: Path, apksigner: Path, environment: dict[str, str] | None = None) -> dict[str, Any]:
     if (
         artifact.name != artifact_name or abi not in SUPPORTED_ABIS
-        or SHA256.fullmatch(signer) is None or SHA256.fullmatch(predecessor) is None
+        or SHA256.fullmatch(signer) is None
+        or (predecessor is not None and SHA256.fullmatch(predecessor) is None)
+        or ((predecessor is None) != (predecessor_capabilities is None))
         or rotation_min_sdk < 1
     ):
         raise InspectionError
@@ -481,25 +564,28 @@ def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: s
         run_tool(apkanalyzer, ["manifest", "permissions", str(artifact)], environment),
         manifest["permissions"],
     )
-    current_output = run_tool(
-        apksigner,
-        ["verify", "--verbose", "--print-certs", "--min-sdk-version", str(rotation_min_sdk), str(artifact)],
-        environment,
-        failure="APK rotation minimum SDK verification failed",
-    )
-    measured_signer, current_schemes = signature_measurement(current_output)
-    # apksigner reports the scheme selected for this SDK range.  Inspect the
-    # ZIP separately so a valid v1 signature cannot hide behind v3 at API 29.
-    current_schemes["v1"] = current_schemes["v1"] or jar_signature_scheme_present(artifact)
-    # API 24--27 selects v2 when it exists, unlike the API-29 v3 verifier.
-    legacy_output = run_tool(apksigner, ["verify", "--verbose", "--print-certs", "--min-sdk-version", "27", str(artifact)], environment)
-    _, legacy_schemes = signature_measurement(legacy_output)
-    legacy_schemes["v1"] = current_schemes["v1"]
-    try:
-        lineage_output = run_tool(apksigner, ["lineage", "--in", str(artifact), "--print-certs"], environment)
-        measured_predecessor, lineage_current, measured_capabilities = lineage_measurement(lineage_output)
-    except InspectionError as error:
-        raise InspectionError("APK signing lineage is missing or invalid") from error
+    if predecessor is None:
+        measured_signer, current_schemes = first_signer_measurement(artifact, apksigner, rotation_min_sdk, environment)
+        legacy_schemes = measured_predecessor = lineage_current = measured_capabilities = None
+    else:
+        current_output = run_tool(
+            apksigner,
+            ["verify", "--verbose", "--print-certs", "--min-sdk-version", str(rotation_min_sdk), str(artifact)],
+            environment,
+            failure="APK rotation minimum SDK verification failed",
+        )
+        measured_signer, current_schemes = signature_measurement(current_output)
+        # Inspect the ZIP separately so v1 cannot hide behind v3 at API 29.
+        current_schemes["v1"] = current_schemes["v1"] or jar_signature_scheme_present(artifact)
+        # API 27 selects v2 when it exists, unlike the API-29 verifier.
+        legacy_output = run_tool(apksigner, ["verify", "--verbose", "--print-certs", "--min-sdk-version", "27", str(artifact)], environment)
+        _, legacy_schemes = signature_measurement(legacy_output)
+        legacy_schemes["v1"] = current_schemes["v1"]
+        try:
+            lineage_output = run_tool(apksigner, ["lineage", "--in", str(artifact), "--print-certs"], environment)
+            measured_predecessor, lineage_current, measured_capabilities = lineage_measurement(lineage_output)
+        except InspectionError as error:
+            raise InspectionError("APK signing lineage is missing or invalid") from error
     # Construct all observations before policy comparisons.  Rejections below
     # must always report tool-measured values, never copied expectations.
     measurements = {
@@ -552,14 +638,14 @@ def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: s
         mismatch("APK foreground-service declarations do not match the release policy", manifest["foregroundServices"], expected["foregroundServices"])
     if not set(expected["requiredPackageQueries"]).issubset(manifest["packageQueries"]):
         mismatch("APK package queries do not match the release policy", manifest["packageQueries"], expected["requiredPackageQueries"])
-    if measured_signer != signer or lineage_current != signer:
+    if measured_signer != signer or (predecessor is not None and lineage_current != signer):
         mismatch("APK signer certificate does not match the release policy", {"signer": measured_signer, "lineageCurrent": lineage_current}, signer)
     if measured_predecessor != predecessor:
         mismatch("APK signing lineage predecessor does not match the release policy", measured_predecessor, predecessor)
     if measured_capabilities != predecessor_capabilities:
         mismatch("APK signing lineage predecessor capabilities do not match the release policy", measured_capabilities, predecessor_capabilities)
-    if current_schemes != {"v1": False, "v2": False, "v3": True} or legacy_schemes != {"v1": False, "v2": False, "v3": True}:
-        mismatch("APK signature schemes do not match the v3-only release policy", {"current": current_schemes, "legacy": legacy_schemes}, {"v1": False, "v2": False, "v3": True})
+    if current_schemes != V3_ONLY or (predecessor is not None and legacy_schemes != V3_ONLY):
+        mismatch("APK signature schemes do not match the v3-only release policy", {"current": current_schemes, "legacy": legacy_schemes}, V3_ONLY)
     for key, label in (("debuggable", "android:debuggable"), ("testOnly", "android:testOnly")):
         if manifest[key] != release_flags[key]:
             mismatch(f"APK {label} does not match the signed-release-apk policy", manifest[key], release_flags[key])
@@ -576,7 +662,8 @@ def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: s
         "predecessorCertificateSha256": measured_predecessor,
         "predecessorCapabilities": measured_capabilities,
         "signatureSchemes": current_schemes,
-        "verificationSettings": {"requiredPackageQueries": expected["requiredPackageQueries"], "rotationMinSdkVersion": rotation_min_sdk},
+        "verificationSettings": {"requiredPackageQueries": expected["requiredPackageQueries"],
+                                 ("verificationMinSdkVersion" if predecessor is None else "rotationMinSdkVersion"): rotation_min_sdk},
         "tools": {name: {"path": path.name, "sha256": sha256_file(path)} for name, path in sorted({"aapt": aapt, "apkanalyzer": apkanalyzer, "apksigner": apksigner}.items())},
     }
 
@@ -600,34 +687,50 @@ def reviewed_contract(path: Path) -> dict[str, Any]:
             raise InspectionError
         value = json.loads(path.read_text(encoding="utf-8"))
         record = value["signerContinuity"]["direct-public"]
-        signer = strict_string(record["certificateSha256"].lower())
-        predecessor = strict_string(record["acceptedPredecessorCertificateSha256"].lower())
+        certificate = record["certificateSha256"]
+        predecessor = record["acceptedPredecessorCertificateSha256"]
         schemes = record["signatureSchemes"]
         capabilities = record["predecessorCapabilities"]
         android = value["android"]
         package = strict_string(android["packageId"])
+        android_keys = {"packageId", "versionSource", "debuggable", "testOnly"}
+        standalone = "displayName" in android
+        label = strict_string(android["displayName"]) if standalone else None
         release_flags = {key: android[key] for key in ("debuggable", "testOnly")}
     except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise InspectionError from error
-    if (
-        value.get("schema") != 1
-        or SHA256.fullmatch(signer) is None
-        or SHA256.fullmatch(predecessor) is None
-        or schemes != {"v1": False, "v2": False, "v3": True, "rotationMinSdkVersion": 29}
-        or set(value["android"]) != {"packageId", "versionSource", "debuggable", "testOnly"}
-        or release_flags != {"debuggable": False, "testOnly": False}
-        or capabilities != {
+    sdk_key = "verificationMinSdkVersion" if standalone else "rotationMinSdkVersion"
+    if standalone:
+        if predecessor is not None or capabilities is not None:
+            raise InspectionError("first-signer policy cannot authorize a predecessor")
+        android_keys.add("displayName")
+    else:
+        if not isinstance(predecessor, str) or SHA256.fullmatch(predecessor.lower()) is None or capabilities != {
             "installedData": True, "permission": True, "sharedUid": False,
             "rollback": False, "auth": False,
-        }
+        }:
+            raise InspectionError
+        predecessor = predecessor.lower()
+    if (
+        value.get("schema") != 1
+        or schemes != {"v1": False, "v2": False, "v3": True, sdk_key: 29}
+        or set(android) != android_keys
+        or android["versionSource"] != "pubspec.yaml"
+        or set(record) != {"certificateSha256", "acceptedPredecessorCertificateSha256", "predecessorCapabilities", "signatureSchemes"}
+        or any(flag is not False for flag in release_flags.values())
     ):
         raise InspectionError
+    if certificate is None:
+        raise InspectionError("production signing certificate is not pinned in the reviewed release contract")
+    if not isinstance(certificate, str) or SHA256.fullmatch(certificate.lower()) is None:
+        raise InspectionError("invalid production signing certificate pin in the reviewed release contract")
     return {
-        "certificateSha256": signer,
+        "certificateSha256": certificate.lower(),
         "acceptedPredecessorCertificateSha256": predecessor,
         "predecessorCapabilities": capabilities,
-        "rotationMinSdkVersion": schemes["rotationMinSdkVersion"],
+        "verificationMinSdkVersion": schemes[sdk_key],
         "packageId": package,
+        "displayName": label,
         "releaseFlags": release_flags,
     }
 
@@ -649,12 +752,14 @@ def main() -> int:
         signer = strict_string(args.expected_signer_sha256.lower())
         contract = reviewed_contract(args.policy)
         expected = expected_facts(args.expected)
-        if signer != contract["certificateSha256"] or expected["package"] != contract["packageId"]:
+        if signer != contract["certificateSha256"] or expected["package"] != contract["packageId"] or (
+            contract["displayName"] is not None and expected["label"] != contract["displayName"]
+        ):
             raise InspectionError
         facts = inspect(
             args.artifact, expected, args.expected_artifact_name,
             args.expected_abi, signer, contract["acceptedPredecessorCertificateSha256"], contract["predecessorCapabilities"],
-            contract["rotationMinSdkVersion"], contract["releaseFlags"],
+            contract["verificationMinSdkVersion"], contract["releaseFlags"],
             resolve_tool(args.aapt), resolve_tool(args.apkanalyzer), resolve_tool(args.apksigner),
         )
         write_exclusive(args.output, facts)

@@ -418,7 +418,7 @@ void main() {
       await tester.tap(blockedAction);
       await tester.pump();
       expect(dashboardCredentialWrites, 0);
-      expect(find.textContaining('Por seguridad, Daeroh no puede'), findsWidgets);
+      expect(find.textContaining('Por seguridad, hconsole no puede'), findsWidgets);
 
       await pumpEditor(
         tester,

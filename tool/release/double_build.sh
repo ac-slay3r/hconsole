@@ -16,7 +16,7 @@ fail() {
 }
 trap fail ERR
 
-[[ $# -eq 9 ]] || fail
+[[ $# -eq 8 ]] || fail
 readonly CHANNEL="$1"
 readonly SOURCE_ROOT="$(readlink -e -- "$2")"
 readonly COMMIT="$3"
@@ -25,7 +25,7 @@ readonly OUTPUT_ROOT="$(readlink -m -- "$5")"
 readonly EXPECTED_CERT_SHA256="${6,,}"
 readonly KEYSTORE="$(readlink -e -- "$7")"
 readonly PASSWORD_FILE="$(readlink -e -- "$8")"
-readonly LINEAGE="$(readlink -e -- "$9")"
+
 [[ "$CHANNEL" == direct-public ]] || fail
 [[ "$COMMIT" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || fail
 [[ "$EXPECTED_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail
@@ -33,9 +33,36 @@ readonly LINEAGE="$(readlink -e -- "$9")"
 [[ -f "$KEY_PROPERTIES" && ! -L "$KEY_PROPERTIES" ]] || fail
 [[ -f "$KEYSTORE" && ! -L "$KEYSTORE" ]] || fail
 [[ -f "$PASSWORD_FILE" && ! -L "$PASSWORD_FILE" ]] || fail
-[[ -s "$LINEAGE" && ! -L "$LINEAGE" ]] || fail
+readonly POLICY="$SCRIPT_ROOT/tool/release/release_contract.json"
+# The CLI digest is a confirmation, not an authority. No build tooling or
+# output is started until trusted source policy contains a reviewed pin.
+PINNED_CERT_SHA256="$(python3 -IB - "$POLICY" <<'PY'
+import sys
+from pathlib import Path
+
+policy = Path(sys.argv[1])
+sys.path.insert(0, str(policy.parent))
+from inspect_public_apk import InspectionError, reviewed_contract
+
+try:
+    contract = reviewed_contract(policy)
+    if contract["acceptedPredecessorCertificateSha256"] is not None:
+        raise InspectionError("this build gate requires a first-signer release contract")
+    print(contract["certificateSha256"])
+except InspectionError as error:
+    print(f"ERROR: {error or 'invalid reviewed release contract'}.", file=sys.stderr)
+    raise SystemExit(1) from None
+PY
+)" || fail
+readonly PINNED_CERT_SHA256
+if [[ "$EXPECTED_CERT_SHA256" != "$PINNED_CERT_SHA256" ]]; then
+  printf 'ERROR: supplied signer does not match the reviewed release contract.\n' >&2
+  fail
+fi
 [[ -z "$(git -C "$SOURCE_ROOT" status --porcelain=v1 --untracked-files=all)" ]] || fail
 [[ "$(git -C "$SOURCE_ROOT" rev-parse HEAD)" == "$COMMIT" ]] || fail
+[[ ! -L "$SOURCE_ROOT/tool/release/release_contract.json" ]] || fail
+cmp -s -- "$POLICY" "$SOURCE_ROOT/tool/release/release_contract.json" || fail
 [[ "$OUTPUT_ROOT" != "$SOURCE_ROOT" && "$OUTPUT_ROOT" != "$SOURCE_ROOT"/* ]] || fail
 [[ ! -e "$OUTPUT_ROOT" ]] || fail
 
@@ -107,18 +134,29 @@ build_replica() {
     )
     # Gradle's configured signer produces the initial split APKs. Re-sign each
     # one before it leaves this replica so comparison, manifest capture and all
-    # downstream consumers bind the final v3-only, lineage-bearing bytes.
+    # downstream consumers bind the final v3-only, standalone-signer bytes.
     local unsigned="$tmp/unsigned"
     mkdir -m 700 -- "$unsigned"
     local apk
     for apk in "$clone"/build/app/outputs/flutter-apk/*-full-release.apk; do
       [[ -f "$apk" && ! -L "$apk" ]] || fail
-      "$APKSIGNER" sign --ks "$KEYSTORE" --ks-key-alias daeroh-release \
-        --ks-pass "file:$PASSWORD_FILE" --lineage "$LINEAGE" \
-        --min-sdk-version 29 --rotation-min-sdk-version 29 \
+      local signed="$unsigned/$(basename -- "$apk")"
+      "$APKSIGNER" sign --ks "$KEYSTORE" --ks-key-alias hconsole-release \
+        --ks-pass "file:$PASSWORD_FILE" --min-sdk-version 29 \
         --v1-signing-enabled false --v2-signing-enabled false \
-        --v3-signing-enabled true --out "$unsigned/$(basename -- "$apk")" "$apk"
-      install -m 600 -- "$unsigned/$(basename -- "$apk")" "$destination/"
+        --v3-signing-enabled true --v4-signing-enabled false --out "$signed" "$apk"
+      "$APKSIGNER" verify --verbose --print-certs --min-sdk-version 29 "$signed" \
+        | python3 -IB -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from inspect_public_apk import InspectionError, V3_ONLY, signature_measurement
+try:
+    if signature_measurement(sys.stdin.read()) != (sys.argv[2], V3_ONLY):
+        raise InspectionError
+except InspectionError:
+    raise SystemExit("ERROR: signed APK does not match the reviewed certificate and v3-only policy.")
+' "$SCRIPT_ROOT/tool/release" "$PINNED_CERT_SHA256"
+      install -m 600 -- "$signed" "$destination/"
     done
   fi
   rm -f -- "$clone/key.properties"

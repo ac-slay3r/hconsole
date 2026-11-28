@@ -171,7 +171,7 @@ enum _Illu { brand, control, profiles, secure }
 
 /// Título localizado de una página de onboarding (brand = nombre propio).
 String _obTitle(Strings s, _Illu k) => switch (k) {
-  _Illu.brand => 'Daeroh',
+  _Illu.brand => 'hconsole',
   _Illu.control => s.obTitleControl,
   _Illu.profiles => s.obTitleProfiles,
   _Illu.secure => s.obTitleSecure,

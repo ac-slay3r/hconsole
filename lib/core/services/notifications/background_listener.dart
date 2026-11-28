@@ -1559,7 +1559,7 @@ class _HermesTaskHandler extends TaskHandler {
         foregroundTaskOptions: BackgroundListener._taskOptions(
           autoRunOnBoot: true,
         ),
-        notificationTitle: 'Hermes Console',
+        notificationTitle: 'hconsole',
         notificationText: t.bgActive,
         notificationIcon: BackgroundListener._serviceNotificationIcon,
         notificationButtons: [NotificationButton(id: 'stop', text: t.bgStop)],
@@ -1731,7 +1731,7 @@ class _HermesTaskHandler extends TaskHandler {
         if (prefs.getBool(BackgroundListener.prefKey) != true) return;
         final t = NotifL10n.of(prefs);
         FlutterForegroundTask.updateService(
-          notificationTitle: 'Hermes Console',
+          notificationTitle: 'hconsole',
           notificationText: keep.isEmpty
               ? t.bgActive
               : t.bgWatching(keep.length),
@@ -2505,11 +2505,11 @@ class BackgroundListener {
   static const String readAloudEndButtonId = 'read_aloud_end';
 
   static const String _serviceIconMeta =
-      'cool.n0thing.daeroh.service.NOTIFICATION_ICON';
+      'cool.n0thing.hcon.service.NOTIFICATION_ICON';
   static const String _voiceActiveIconMeta =
-      'cool.n0thing.daeroh.voice.NOTIFICATION_ICON_ACTIVE';
+      'cool.n0thing.hcon.voice.NOTIFICATION_ICON_ACTIVE';
   static const String _voicePausedIconMeta =
-      'cool.n0thing.daeroh.voice.NOTIFICATION_ICON_PAUSED';
+      'cool.n0thing.hcon.voice.NOTIFICATION_ICON_PAUSED';
 
   static const NotificationIcon _serviceNotificationIcon = NotificationIcon(
     metaDataName: _serviceIconMeta,
@@ -3286,7 +3286,7 @@ class BackgroundListener {
     final result = await FlutterForegroundTask.startService(
       serviceId: 256,
       serviceTypes: _serviceTypesFor(mode),
-      notificationTitle: 'Hermes Console',
+      notificationTitle: 'hconsole',
       notificationText: t.bgActive,
       notificationIcon: _serviceNotificationIcon,
       // A-303 (spec 028): acción de parada directa en la notificación — la
@@ -3438,7 +3438,7 @@ class BackgroundListener {
     final result = await FlutterForegroundTask.startService(
       serviceId: 256,
       serviceTypes: await _voiceServiceTypes(prefs),
-      notificationTitle: 'Hermes Console',
+      notificationTitle: 'hconsole',
       notificationText: t.voiceActive,
       notificationIcon: _voiceNotificationIcon(paused: false),
       notificationButtons: [
@@ -3505,7 +3505,7 @@ class BackgroundListener {
     final result = await FlutterForegroundTask.startService(
       serviceId: 256,
       serviceTypes: await _readAloudServiceTypes(prefs),
-      notificationTitle: 'Hermes Console',
+      notificationTitle: 'hconsole',
       notificationText: paused ? t.readAloudPaused : t.readAloudPlaying,
       notificationIcon: _serviceNotificationIcon,
       notificationButtons: [
@@ -3547,7 +3547,7 @@ class BackgroundListener {
     final prefs = await SharedPreferences.getInstance();
     final t = NotifL10n.of(prefs);
     await FlutterForegroundTask.updateService(
-      notificationTitle: 'Hermes Console',
+      notificationTitle: 'hconsole',
       notificationText: paused ? t.readAloudPaused : t.readAloudPlaying,
       notificationIcon: _serviceNotificationIcon,
       notificationButtons: [
@@ -3580,7 +3580,7 @@ class BackgroundListener {
     final t = NotifL10n.of(prefs);
     final projection = _voiceProjection(t, state);
     await FlutterForegroundTask.updateService(
-      notificationTitle: 'Hermes Console',
+      notificationTitle: 'hconsole',
       notificationText: projection.text,
       notificationIcon: _voiceNotificationIcon(paused: projection.paused),
       notificationButtons: [

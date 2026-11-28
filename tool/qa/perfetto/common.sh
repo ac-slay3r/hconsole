@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly PERFETTO_PACKAGE='cool.n0thing.daeroh.qa'
+readonly PERFETTO_PACKAGE='cool.n0thing.hcon.qa'
 readonly PERFETTO_DEFAULT_SERIAL=''
 
 # These sources are the minimum evidence gate. A capture must not continue if

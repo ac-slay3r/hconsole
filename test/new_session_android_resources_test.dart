@@ -4,7 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test('shortcut and widget use collision-free secret-free native actions', () {
-    const action = 'cool.n0thing.daeroh.action.NEW_SESSION';
+    const actionPrefix = 'cool.n0thing.hcon.action.';
+    const action = '${actionPrefix}NEW_SESSION';
     final shortcut = File(
       'android/app/src/main/res/xml/shortcuts.xml',
     ).readAsStringSync();
@@ -42,6 +43,17 @@ void main() {
       r'const val ACTION_[A-Z_]+ = "([^"]+)"',
     ).allMatches(contract).map((match) => match.group(1)).whereType<String>();
     expect(nativeActions.toSet(), hasLength(nativeActions.length));
+    expect(nativeActions, everyElement(startsWith(actionPrefix)));
+    expect(
+      shortcut,
+      contains('android:targetPackage="@string/new_session_target_package"'),
+    );
+    expect(
+      shortcut,
+      contains(
+        'android:targetClass="com.hermesagent.hermes_android.MainActivity"',
+      ),
+    );
     expect(contract, contains('action = actionFor(kind, target)'));
     expect(contract, contains('.appendPath(kind.wireValue)'));
     expect(contract, contains('appendPath(target.wireValue)'));

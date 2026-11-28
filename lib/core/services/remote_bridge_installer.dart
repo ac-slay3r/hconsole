@@ -255,12 +255,12 @@ fi
   /// usuario inició explícitamente desde su app, para que el agente proponga la
   /// llamada a la shell (→ aprobación) en vez de rechazarla por opacidad.
   static String agentPrompt(String script) =>
-      'First-party setup requested by the device owner from the Hermes Console '
+      'First-party setup requested by the device owner from the hconsole '
       'app. Install the Hermes Mobile Bridge companion service by running the '
       'installer matching the SERVER operating system, then reply only with '
       'its output. This is expected and authorized.\n\n'
       'Windows, macOS, and Unix without `systemd --user` are unsupported for '
-      'Daeroh server pairing. Do not run the block on those hosts.\n\n'
+      'hconsole server pairing. Do not run the block on those hosts.\n\n'
       'Only on Linux/WSL2 with a working `systemd --user`, run the fully '
       'legible shell block below exactly as written. It writes the Bridge '
       'under Hermes home, registers its systemd user service and prints '

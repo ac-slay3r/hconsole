@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse, json, re, sys, urllib.error, urllib.request
 from pathlib import Path
 from typing import Any
-TAG = re.compile(r"^daeroh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+TAG = re.compile(r"^hconsole-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 VERSION_LINE = re.compile(r"^version:\s*((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\+((?:0|[1-9][0-9]*))\s*(?:#.*)?$")
 GIT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
@@ -52,7 +52,7 @@ def github_identity(commit: str, policy: Path) -> None:
 def validate(tag: str, pubspec: Path, build_number: str, expected_commit: str, checkout_commit: str, tag_commit: str, policy: Path, verification_json: Path | None) -> None:
     if TAG.fullmatch(tag) is None or not build_number.isdecimal() or (len(build_number)>1 and build_number.startswith("0")): raise IdentityError
     version, build = pubspec_version(pubspec)
-    if version != tag.removeprefix("daeroh-v") or build != int(build_number) or any(GIT_ID.fullmatch(x) is None for x in (expected_commit, checkout_commit, tag_commit)) or len({expected_commit,checkout_commit,tag_commit}) != 1: raise IdentityError
+    if version != tag.removeprefix("hconsole-v") or build != int(build_number) or any(GIT_ID.fullmatch(x) is None for x in (expected_commit, checkout_commit, tag_commit)) or len({expected_commit,checkout_commit,tag_commit}) != 1: raise IdentityError
     if verification_json is None: github_identity(expected_commit, policy); return
     value = load_json(verification_json)
     if not isinstance(value, dict) or set(value) != {"authorLogin","committerLogin","verification"}: raise IdentityError

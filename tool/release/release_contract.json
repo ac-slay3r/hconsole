@@ -18,20 +18,14 @@
   },
   "signerContinuity": {
     "direct-public": {
-      "certificateSha256": "34144c8e2c8d1d062c96e5a103e0f37e3d3c80c277c46f7b6c6a4d7cd9d28859",
-      "acceptedPredecessorCertificateSha256": "6fdcf87166ea101eeb9a5d205d48dda1fb688db5faad4b42ddf16d26cd62e848",
-      "predecessorCapabilities": {
-        "installedData": true,
-        "permission": true,
-        "sharedUid": false,
-        "rollback": false,
-        "auth": false
-      },
+      "certificateSha256": null,
+      "acceptedPredecessorCertificateSha256": null,
+      "predecessorCapabilities": null,
       "signatureSchemes": {
         "v1": false,
         "v2": false,
         "v3": true,
-        "rotationMinSdkVersion": 29
+        "verificationMinSdkVersion": 29
       }
     }
   },
@@ -117,7 +111,8 @@
     }
   },
   "android": {
-    "packageId": "cool.n0thing.daeroh",
+    "packageId": "cool.n0thing.hcon",
+    "displayName": "hconsole",
     "versionSource": "pubspec.yaml",
     "debuggable": false,
     "testOnly": false
@@ -144,7 +139,7 @@
     },
     "play-private": {
       "availability": "unavailable",
-      "reason": "Daeroh does not distribute through Google Play"
+      "reason": "hconsole does not distribute through Google Play"
     }
   }
 }

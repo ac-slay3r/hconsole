@@ -3387,7 +3387,7 @@ class _AboutCardState extends State<_AboutCard> {
       child: _HistoryCleanupActionRow(
         actionKey: const ValueKey('about-hermes-console'),
         icon: Icons.info_outline,
-        title: 'Daeroh',
+        title: 'hconsole',
         subtitle: Strings.of(
           context,
         ).setClientVersion(_version.isNotEmpty ? _version : '…'),
@@ -3467,7 +3467,7 @@ class _HeaderTitleEditScreenState extends State<_HeaderTitleEditScreen> {
           textCapitalization: TextCapitalization.characters,
           style: TextStyle(color: colors.textPrimary),
           decoration: InputDecoration(
-            hintText: 'HERMES CONSOLE',
+            hintText: kDefaultHeaderTitle,
             hintStyle: TextStyle(color: colors.textDisabled),
             counterStyle: TextStyle(color: colors.textSecondary),
             enabledBorder: UnderlineInputBorder(

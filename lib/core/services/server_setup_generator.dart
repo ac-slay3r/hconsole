@@ -61,7 +61,7 @@ class ServerSetupGenerator {
   );
 
   static const String unsupportedPlatformCommand =
-      'Daeroh server pairing currently supports Linux with systemd user services only.';
+      'hconsole server pairing currently supports Linux with systemd user services only.';
 
   static String setupCommandFor(ServerHostPlatform platform) =>
       platform == ServerHostPlatform.linux
@@ -98,7 +98,7 @@ class ServerSetupGenerator {
       ServerHostPlatform.macos => 'macOS',
       ServerHostPlatform.linux => 'Linux',
     };
-    return 'Read-only setup guidance for Daeroh on $platformName. Explain how '
+    return 'Read-only setup guidance for hconsole on $platformName. Explain how '
         'the owner can prepare an existing Hermes server in a trusted terminal. '
         'Do not run commands, install, repair, configure, restart or expose '
         'services. Do not retrieve links, QR codes, tokens, keys, passwords, '

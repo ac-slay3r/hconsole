@@ -20,7 +20,7 @@
     {"name": "android.permission.WAKE_LOCK"},
     {"name": "android.permission.WRITE_EXTERNAL_STORAGE", "maxSdkVersion": 28},
     {"name": "com.termux.permission.RUN_COMMAND"},
-    {"name": "cool.n0thing.daeroh.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"}
+    {"name": "cool.n0thing.hcon.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"}
   ],
   "forbiddenPermissions": [
     "android.permission.QUERY_ALL_PACKAGES",

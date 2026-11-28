@@ -24,6 +24,8 @@ for inherited_git_variable in (
     os.environ.pop(inherited_git_variable, None)
 
 ROOT = Path(__file__).resolve().parents[1]
+LEGACY_SIGNING_POLICY = ROOT / "test/fixtures/release/legacy-daeroh-signing-policy.json"
+LEGACY_FULL_POLICY = ROOT / "test/fixtures/release/legacy-daeroh-full-policy.json"
 PYTHON = sys.executable
 sys.path.insert(0, str(ROOT / "tool/release"))
 import validate_public_apk_provenance as public_provenance_validator
@@ -913,6 +915,7 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
         policy_value = json.loads(
             (ROOT / "tool/release/release_contract.json").read_text(encoding="utf-8")
         )
+        policy_value.update(json.loads(LEGACY_SIGNING_POLICY.read_text(encoding="utf-8")))
         policy_value["signerContinuity"]["direct-public"]["certificateSha256"] = self.signer
         policy_value["signerContinuity"]["direct-public"]["acceptedPredecessorCertificateSha256"] = self.predecessor
         policy_value["android"]["packageId"] = "dev.example.console"
@@ -1093,7 +1096,7 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
 
     def test_pinned_apkanalyzer_permission_fixture_normalizes_only_documented_compatibility_record(self):
         fixture = ROOT / "test/fixtures/release/apkanalyzer-12.0-full-permissions.txt"
-        policy = json.loads((ROOT / "tool/release/full_release_policy.json").read_text(encoding="utf-8"))
+        policy = json.loads(LEGACY_FULL_POLICY.read_text(encoding="utf-8"))
         declared = inspect_public_apk.normalize_permissions(policy["permissions"])
         expected = [entry["name"] for entry in declared]
         self.assertEqual(
@@ -1108,14 +1111,14 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
 
     def test_real_pinned_aapt_permission_fixture(self):
         fixture = ROOT / "test/fixtures/release/aapt-0.1.17-arm64-badging.txt"
-        policy = json.loads((ROOT / "tool/release/full_release_policy.json").read_text(encoding="utf-8"))
+        policy = json.loads(LEGACY_FULL_POLICY.read_text(encoding="utf-8"))
         expected = inspect_public_apk.normalize_permissions(policy["permissions"])
         expected_names = [entry["name"] for entry in expected]
         fixture_names = inspect_public_apk.parse_aapt(fixture.read_text(encoding="utf-8"))["permissions"]
         self.assertEqual(fixture_names, expected_names)
 
     def test_optional_live_pinned_aapt_matches_policy(self):
-        policy = json.loads((ROOT / "tool/release/full_release_policy.json").read_text(encoding="utf-8"))
+        policy = json.loads(LEGACY_FULL_POLICY.read_text(encoding="utf-8"))
         expected_names = [entry["name"] for entry in inspect_public_apk.normalize_permissions(policy["permissions"])]
         aapt_value = os.environ.get("DAEROH_PINNED_AAPT")
         artifact_value = os.environ.get("DAEROH_HISTORICAL_ARM64_APK")
@@ -1132,10 +1135,11 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
         live = inspect_public_apk.parse_aapt(inspect_public_apk.run_tool(aapt, ["dump", "badging", str(artifact)]))
         self.assertEqual(live["permissions"], expected_names)
 
-    def test_production_provenance_entrypoint_reaches_success_path(self):
+    def test_provenance_entrypoint_dispatches_with_a_reviewed_signer(self):
         output = io.StringIO()
         with (
             mock.patch.object(sys, "argv", ["validate_public_apk_provenance.py", "--archive", "archive", "--asset-directory", "assets", "--trusted-toolchain", "toolchain"]),
+            mock.patch.object(public_provenance_validator, "REVIEWED_POLICY", LEGACY_SIGNING_POLICY),
             mock.patch.object(public_provenance_validator.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
             mock.patch.object(public_provenance_validator, "validate_provenance") as validate,
             contextlib.redirect_stdout(output),
@@ -1307,8 +1311,8 @@ class ReleaseInspectorFieldCompletenessTest(Slice4ArtifactReinspectionTest):
     )
 
     def test_table_covers_constrained_contract_and_policy_keys(self):
-        contract = json.loads((ROOT / "tool/release/release_contract.json").read_text(encoding="utf-8"))
-        policy = json.loads((ROOT / "tool/release/full_release_policy.json").read_text(encoding="utf-8"))
+        contract = json.loads(LEGACY_SIGNING_POLICY.read_text(encoding="utf-8"))
+        policy = json.loads(LEGACY_FULL_POLICY.read_text(encoding="utf-8"))
         signer = contract["signerContinuity"]["direct-public"]
         self.assertEqual(
             set(signer),
@@ -1527,7 +1531,7 @@ class FinalPublicAssetsCliVersionExtractionTest(unittest.TestCase):
         git.git(source, "add", "pubspec.yaml", "tool/release")
         git.git(source, "commit", "-m", "recorded final CLI fixture")
         commit = git.git(source, "rev-parse", "HEAD").stdout.strip()
-        git.git(source, "tag", "daeroh-v0.1.17")
+        git.git(source, "tag", "hconsole-v0.1.17")
 
         public = Slice1PublicAssetAllowlistTest().fixture(root)
         verification = root / "recorded-github-identity.json"
@@ -1565,7 +1569,7 @@ class FinalPublicAssetsCliVersionExtractionTest(unittest.TestCase):
         return subprocess.run(
             [
                 "bash", str(source / "tool/release/validate_public_assets.sh"),
-                str(public), "daeroh-v0.1.17", commit, str(root / "recorded-toolchain.json"),
+                str(public), "hconsole-v0.1.17", commit, str(root / "recorded-toolchain.json"),
             ],
             check=False,
             capture_output=True,
@@ -1632,7 +1636,7 @@ class Slice6ReleaseIdentityTest(unittest.TestCase):
     def run_identity(self, root: Path, **overrides):
         commit = "a" * 40
         values = {
-            "tag": "daeroh-v9.8.7",
+            "tag": "hconsole-v9.8.7",
             "build": "42",
             "expected": commit,
             "checkout": commit,
@@ -1702,7 +1706,7 @@ class Slice6ReleaseIdentityTest(unittest.TestCase):
     def test_tag_build_unsigned_and_wrong_commit_fixtures_fail(self):
         malicious = (
             {"tag": "v9.8.7"},
-            {"tag": "daeroh-v9.8.8"},
+            {"tag": "hconsole-v9.8.8"},
             {"tag": "v9.8.7+42"},
             {"build": "43"},
             {"checkout": "b" * 40},
@@ -2994,7 +2998,7 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
         )
         self.assertEqual(
             policy["android"],
-            {"packageId": "cool.n0thing.daeroh", "versionSource": "pubspec.yaml", "debuggable": False, "testOnly": False},
+            {"packageId": "cool.n0thing.hcon", "displayName": "hconsole", "versionSource": "pubspec.yaml", "debuggable": False, "testOnly": False},
         )
         self.assertEqual(set(policy["channels"]), {"direct-public", "play-private"})
         self.assertEqual(policy["sourceAuthorization"]["forge"], "github.com")
@@ -3023,17 +3027,11 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
             },
         )
         continuity = policy["signerContinuity"]["direct-public"]
-        self.assertEqual(
-            continuity["certificateSha256"],
-            "34144c8e2c8d1d062c96e5a103e0f37e3d3c80c277c46f7b6c6a4d7cd9d28859",
-        )
-        self.assertEqual(
-            continuity["acceptedPredecessorCertificateSha256"],
-            "6fdcf87166ea101eeb9a5d205d48dda1fb688db5faad4b42ddf16d26cd62e848",
-        )
+        self.assertIsNone(continuity["acceptedPredecessorCertificateSha256"])
+        self.assertIsNone(continuity["predecessorCapabilities"])
         self.assertEqual(
             continuity["signatureSchemes"],
-            {"v1": False, "v2": False, "v3": True, "rotationMinSdkVersion": 29},
+            {"v1": False, "v2": False, "v3": True, "verificationMinSdkVersion": 29},
         )
         public_tools = policy["publicInspectionTools"]
         self.assertEqual(public_tools["platform"], "linux-x86_64")
@@ -3106,16 +3104,17 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unavailable for Daeroh", result.stderr)
+        self.assertIn("unavailable for hconsole", result.stderr)
 
-    def test_release_workflow_and_verifiers_require_daeroh_tags(self):
+    def test_release_workflow_and_verifiers_require_hconsole_tags(self):
         workflow = (ROOT / ".github/workflows/build-apk.yml").read_text(encoding="utf-8")
-        self.assertIn("^daeroh-v", workflow)
+        self.assertIn("^hconsole-v", workflow)
         for verifier in (
             "verify_release_identity.py",
+            "validate_public_assets.sh",
         ):
             self.assertIn(
-                "^daeroh-v",
+                "^hconsole-v",
                 (ROOT / "tool/release" / verifier).read_text(encoding="utf-8"),
             )
 
@@ -3141,6 +3140,12 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
             root = Path(temporary)
             source = root / "source"
             source.mkdir()
+            shutil.copy2(ROOT / ".gitignore", source / ".gitignore")
+            shutil.copytree(ROOT / "tool/release", source / "tool/release", ignore=shutil.ignore_patterns("__pycache__"))
+            contract = source / "tool/release/release_contract.json"
+            policy = json.loads(contract.read_text())
+            policy["signerContinuity"]["direct-public"]["certificateSha256"] = "ab" * 32
+            contract.write_text(json.dumps(policy))
             git = Slice3BuildBindingTest()
             git.git(source, "init")
             git.git(source, "config", "user.email", "fixture@example.invalid")
@@ -3181,6 +3186,9 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
             apksigner = tools / "apksigner"
             apksigner.write_text(
                 "#!/usr/bin/env bash\nset -Eeuo pipefail\n"
+                "if [[ $1 == verify ]]; then\n"
+                "  printf 'Verifies\\nVerified using v1 scheme (JAR): false\\nVerified using v2 scheme (APK): false\\nVerified using v3 scheme (APK): true\\nSigner #1 certificate SHA-256 digest: %s\\n' '" + "ab" * 32 + "'\n"
+                "  exit 0\nfi\n"
                 "[[ $1 == sign ]]\nout=''; previous=''\n"
                 "for argument in \"$@\"; do [[ $previous == --out ]] && out=$argument; previous=$argument; done\n"
                 "cat \"${!#}\" > \"$out\"\n",
@@ -3189,15 +3197,13 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
             apksigner.chmod(0o700)
             keystore = root / "throwaway.p12"
             password = root / "throwaway.password"
-            lineage = root / "throwaway.lineage"
             keystore.write_bytes(b"fixture")
             password.write_text("fixture\n", encoding="utf-8")
-            lineage.write_bytes(b"fixture-lineage")
             output = root / "double-output"
             result = subprocess.run(
                 [
                     "bash",
-                    str(ROOT / "tool/release/double_build.sh"),
+                    str(source / "tool/release/double_build.sh"),
                     "direct-public",
                     str(source),
                     commit,
@@ -3206,7 +3212,6 @@ class ReleaseContractAndDoubleBuildTest(unittest.TestCase):
                     "ab" * 32,
                     str(keystore),
                     str(password),
-                    str(lineage),
                 ],
                 check=False,
                 capture_output=True,

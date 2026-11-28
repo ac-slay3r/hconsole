@@ -19,10 +19,10 @@ case "$*" in
   '-s emulator-5554 shell getprop ro.build.version.sdk') printf '37\n' ;;
   '-s emulator-5554 shell getprop ro.kernel.qemu') printf '%s\n' "${FAKE_QEMU:-1}" ;;
   '-s emulator-5554 shell getprop sys.boot_completed') printf '1\n' ;;
-  '-s emulator-5554 shell pm list packages cool.n0thing.daeroh.qa')
-    printf 'package:cool.n0thing.daeroh.qa\n'
+  '-s emulator-5554 shell pm list packages cool.n0thing.hcon.qa')
+    printf 'package:cool.n0thing.hcon.qa\n'
     ;;
-  '-s emulator-5554 shell dumpsys package cool.n0thing.daeroh.qa')
+  '-s emulator-5554 shell dumpsys package cool.n0thing.hcon.qa')
     printf 'versionName=0.1.8-qa\nversionCode=9 minSdk=29\n'
     ;;
   *) printf 'unexpected adb call: %s\n' "$*" >&2; exit 64 ;;
@@ -32,7 +32,7 @@ chmod +x "$scratch/adb"
 
 output="$(ADB_BIN="$scratch/adb" "$guard" doctor)"
 printf '%s\n' "$output" | grep -F 'Guard OK: serial=emulator-5554 avd=Daeroh_API37_x86_64 API=37 qemu=1' >/dev/null
-printf '%s\n' "$output" | grep -F 'Paquete QA: package:cool.n0thing.daeroh.qa version=0.1.8-qa code=9' >/dev/null
+printf '%s\n' "$output" | grep -F 'Paquete QA: package:cool.n0thing.hcon.qa version=0.1.8-qa code=9' >/dev/null
 
 for script in \
   tool/qa/resilience_smoke.sh \
@@ -40,7 +40,7 @@ for script in \
   tool/qa/perfetto/common.sh \
   scripts/voice-log.sh; do
   ! grep -F 'dev.xpetalab.hermesconsole.qa' "$repo_root/$script" >/dev/null
-  grep -F 'cool.n0thing.daeroh.qa' "$repo_root/$script" >/dev/null
+  grep -F 'cool.n0thing.hcon.qa' "$repo_root/$script" >/dev/null
 done
 ! grep -F 'dev.xpetalab.hermesconsole' "$repo_root/tool/qa/release_rehearsal.sh" >/dev/null
 grep -F 'cool.n0thing.daeroh' "$repo_root/tool/qa/release_rehearsal.sh" >/dev/null

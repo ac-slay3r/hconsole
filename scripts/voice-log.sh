@@ -16,7 +16,7 @@
 set -euo pipefail
 
 DEVICE="${HERMES_DEVICE:-}"
-PKG="${HERMES_PACKAGE:-cool.n0thing.daeroh.qa}"
+PKG="${HERMES_PACKAGE:-cool.n0thing.hcon.qa}"
 FILTER='\[VOICE|\[VOICE-PERF|FATAL EXCEPTION|AndroidRuntime'
 
 ADB=(adb)

@@ -32,7 +32,7 @@ class HermesExternalDataSyncService : Service() {
         val notification =
             NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_hermes)
-                .setContentTitle("Daeroh")
+                .setContentTitle(applicationInfo.loadLabel(packageManager))
                 .setContentText(getString(R.string.external_data_sync_active))
                 .setContentIntent(openAppIntent())
                 .addAction(
@@ -135,11 +135,11 @@ class HermesExternalDataSyncService : Service() {
 
     companion object {
         private const val ACTION_START =
-            "cool.n0thing.daeroh.action.START_EXTERNAL_DATA_SYNC"
+            "cool.n0thing.hcon.action.START_EXTERNAL_DATA_SYNC"
         private const val ACTION_STOP_REQUESTED =
-            "cool.n0thing.daeroh.action.STOP_EXTERNAL_DATA_SYNC"
+            "cool.n0thing.hcon.action.STOP_EXTERNAL_DATA_SYNC"
         const val ACTION_OWNER_STOP_REQUIRED =
-            "cool.n0thing.daeroh.action.EXTERNAL_DATA_SYNC_OWNER_STOP_REQUIRED"
+            "cool.n0thing.hcon.action.EXTERNAL_DATA_SYNC_OWNER_STOP_REQUIRED"
         private const val CHANNEL_ID = "hermes_external_data_sync"
         private const val NOTIFICATION_ID = 257
         private const val CONTROL_PREFS = "hermes_external_data_sync_control"

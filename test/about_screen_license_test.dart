@@ -13,8 +13,8 @@ void main() {
     LicenseRegistry.reset();
     addTearDown(LicenseRegistry.reset);
     PackageInfo.setMockInitialValues(
-      appName: 'Daeroh',
-      packageName: 'cool.n0thing.daeroh',
+      appName: 'hconsole',
+      packageName: 'cool.n0thing.hcon',
       version: '1.2.7-qa',
       buildNumber: '914',
       buildSignature: '',
@@ -32,7 +32,7 @@ void main() {
 
     final entries = await LicenseRegistry.licenses.toList();
     final project = entries.singleWhere(
-      (entry) => entry.packages.contains('Daeroh'),
+      (entry) => entry.packages.contains('hconsole'),
     );
     final projectNotice = project.paragraphs
         .map((paragraph) => paragraph.text)
@@ -59,8 +59,8 @@ void main() {
     tester,
   ) async {
     PackageInfo.setMockInitialValues(
-      appName: 'Daeroh',
-      packageName: 'cool.n0thing.daeroh',
+      appName: 'hconsole',
+      packageName: 'cool.n0thing.hcon',
       version: '0.1.0',
       buildNumber: '1',
       buildSignature: '',
@@ -79,7 +79,7 @@ void main() {
     await tester.tap(noteRow);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('daeroh-privacy-note')), findsOneWidget);
-    expect(find.textContaining('Daeroh privacy'), findsWidgets);
+    expect(find.textContaining('hconsole privacy'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 }

@@ -1,8 +1,8 @@
-# Daeroh
+# hconsole
 
 
 
-**Status:** development build, not published. The Android package ID is `cool.n0thing.daeroh`; updates must be signed with Daeroh's own signing key. An inherited upstream installer or release workflow must not be used for Daeroh without review.
+**Status:** hconsole has not been published. Its Android package ID is `cool.n0thing.hcon`. It installs separately from legacy Daeroh (`cool.n0thing.daeroh`); saved connections must be paired again. The first hconsole release requires a separately reviewed signing certificate. See [release and distribution](docs/RELEASE_DISTRIBUTION.md).
 
 The first downstream changes guard app-lock pairing links and restrict cleartext transport to literal private IP addresses, with redirect protection. See [DOWNSTREAM.md](DOWNSTREAM.md) for maintenance boundaries and upstream-sync policy.
 

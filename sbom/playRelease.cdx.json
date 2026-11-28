@@ -11659,7 +11659,7 @@
     "properties": [
       {
         "name": "hermes.input.sha256",
-        "value": "d1cb1c576a980c4a53b910738f06626fb0c78f5a6db9205674bb69aa06d3bd61"
+        "value": "c129b4c24ac6d334993caa42f938ef4db439ba83cbad64b8dc7462bf372e4a1d"
       },
       {
         "name": "hermes.android.variant",
@@ -11671,7 +11671,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:04b0fb32-bcdd-41c7-ab91-017adfeaa808",
+  "serialNumber": "urn:uuid:b9a63843-dbdb-406c-a90b-d29aedadeb7c",
   "specVersion": "1.6",
   "version": 1
 }

@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 readonly EXPECTED_AVD="Daeroh_API37_x86_64"
 readonly EXPECTED_SDK="37"
-readonly QA_PACKAGE="cool.n0thing.daeroh.qa"
+readonly QA_PACKAGE="cool.n0thing.hcon.qa"
 readonly DEFAULT_SERIAL="emulator-5554"
 readonly DEFAULT_APK="build/app/outputs/flutter-apk/app-qa-debug.apk"
 

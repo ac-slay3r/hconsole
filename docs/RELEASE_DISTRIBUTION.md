@@ -1,11 +1,11 @@
 # Release and distribution
 
-Daeroh has three Android flavors built from one reviewed source commit.
+hconsole has three Android flavors built from one reviewed source commit.
 A flavor name is a security boundary, not a rename operation.
 
 | Lane | Flavor | Accepted artifact | Visibility |
 |---|---|---|---|
-| Google Play | `play` | none | unavailable; Daeroh does not distribute through Google Play |
+| Google Play | `play` | none | unavailable; hconsole does not distribute through Google Play |
 | GitHub Releases / Obtainium | `full` | three signed split release APKs | public only in the approved publication |
 | Emulator QA | `qa` | profile/debug APK | internal only; never public or release evidence |
 
@@ -14,8 +14,8 @@ source lock is `pubspec.lock` with SHA-256
 `14328be1a42a6839e16931c8953acacdc2b063ce17672521f6687cc1e2644717`.
 Changing a lock, signer, authorized source actor or inspection-tool digest
 requires a normal source review; release scripts never rewrite those values.
-The reviewed contract anchors the Daeroh public signer continuity and public
-inspection-tool digests.
+The reviewed contract anchors the hconsole package and display name, public
+signer, and public inspection-tool digests.
 
 ## Public-repository CI is verification-only
 
@@ -36,20 +36,24 @@ and an owner-controlled local/private filesystem. No helper in this repository
 uploads or publishes anything. A separate publication operation is permitted
 only after explicit owner approval for the exact channel and exact bytes.
 
-## Reviewed source and signer continuity
+## Reviewed source and first signer
 
 The source identity gate requires GitHub verification and binds the forge
 `authorLogin` to `ac-slay3r` and `committerLogin` to either `ac-slay3r` or
 GitHub's `web-flow` merge committer. `web-flow` never authorizes a different
-author. A valid signature from an unlisted actor is rejected. Daeroh release
-identities use only `daeroh-v*` tags; inherited upstream `v*` tags are never
-Daeroh releases.
+author. A valid signature from an unlisted actor is rejected. hconsole release
+identities use only `hconsole-v*` tags, matching the version in `pubspec.yaml`.
+Historical `daeroh-v*` and inherited upstream `v*` references are not hconsole
+releases and are not renamed or repurposed.
 
-The direct inspector anchors the Daeroh release certificate SHA-256
-`34144c8e2c8d1d062c96e5a103e0f37e3d3c80c277c46f7b6c6a4d7cd9d28859`, accepts
-only the recorded predecessor for v3 rotation, and validates the inspected APK
-package against the reviewed Daeroh package ID. Caller-provided expectations
-cannot replace those reviewed contract values.
+`cool.n0thing.hcon`, displayed as `hconsole`, is an independent Android install;
+it does not update or migrate `cool.n0thing.daeroh` or its app data. The legacy
+Daeroh production/debug keys and rotation lineage do not authorize hconsole.
+The owner must establish a fresh production key and independently confirm its
+leaf certificate SHA-256 for source review. Until
+`signerContinuity.direct-public.certificateSha256` is pinned in the reviewed
+contract, the local build and final provenance gates fail closed. The command's
+digest argument only confirms the reviewed value; it cannot supply trust.
 
 ## Private local double build
 
@@ -65,16 +69,16 @@ bash tool/release/double_build.sh \
   direct-public /absolute/path/to/clean/source COMMIT \
   /absolute/private/key.properties \
   /absolute/private/direct-output \
-  34144c8e2c8d1d062c96e5a103e0f37e3d3c80c277c46f7b6c6a4d7cd9d28859 \
-  /absolute/private/daeroh-release.p12 \
-  /absolute/private/daeroh-release.password \
-  /absolute/private/rotation.lineage
+  REVIEWED_HCONSOLE_CERT_SHA256 \
+  /absolute/private/hconsole-release.p12 \
+  /absolute/private/hconsole-release.password
 ```
 
 The script signs each Gradle-produced split *before* it is copied to the
-replica: it uses the supplied keystore, password file and lineage with v1/v2
-disabled, v3 enabled, and min/rotation SDK 29. Comparison, manifest capture,
-source binding and the final checker therefore consume those same final bytes;
+replica: it uses the `hconsole-release` alias, supplied keystore and password
+file, with only v3 enabled and minimum SDK 29. No lineage file is accepted.
+It verifies each final APK's certificate against the reviewed pin. Comparison,
+manifest capture, source binding and the final checker consume those same bytes;
 do not manually re-sign an output after this command. The script verifies
 required commands, preserves Android/JDK discovery through its clean
 environment, and gives each replica an isolated `HOME`, `PUB_CACHE` and
@@ -100,7 +104,7 @@ has no `distributionSha256Sum`, Gradle/Maven verification metadata and locks are
 absent, and Android packages are not content-pinned as a complete dependency
 set. Equal APK output is only an observed two-build byte identity, not a general reproducible-build claim.
 The observed two-build comparison does not claim rebuildability by unrelated
-builders. Google Play is unavailable for Daeroh; no Play AAB is built, staged,
+builders. Google Play is unavailable for hconsole; no Play AAB is built, staged,
 or published through this policy.
 
 ## SBOM and native-license evidence
@@ -217,7 +221,9 @@ allowed. `tool/release/validate_public_assets.sh` rejects missing files, extras,
 links, directories, checksum drift, signer drift and stale evidence. For the final
 gate it copies the allowlisted files into a private snapshot, runs every
 cryptographic, structural and APK-evidence check against that one snapshot,
-then revalidates and byte-compares the source directory before success.
+then revalidates and byte-compares the source directory before success. The
+`--assets-only` mode checks the layout, hashes, and scans only; it never approves
+an APK's signer, source identity, or provenance.
 
 The final validation command takes only release identity and a runtime manifest
 for the reviewed public inspection toolchain; policy, expectations, signer,
@@ -232,7 +238,7 @@ python3 tool/release/record_trusted_toolchain.py \
   --output /absolute/private/trusted-public-toolchain.json
 bash tool/release/validate_public_assets.sh \
   /absolute/private/release-public \
-  daeroh-v0.1.18 EXACT_RELEASE_COMMIT \
+  HCONSOLE_TAG_MATCHING_PUBSPEC EXACT_RELEASE_COMMIT \
   /absolute/private/trusted-public-toolchain.json
 ```
 

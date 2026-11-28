@@ -54,7 +54,7 @@ void main() {
     tester,
   ) async {
     await openWizard(tester);
-    expect(find.text('Set up Daeroh'), findsOneWidget);
+    expect(find.text('Set up hconsole'), findsOneWidget);
     expect(find.byKey(const ValueKey('wizard-copy-setup')), findsNothing);
     expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
 

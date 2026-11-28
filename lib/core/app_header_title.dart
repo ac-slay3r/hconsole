@@ -10,7 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 final ValueNotifier<String> headerTitleNotifier =
     ValueNotifier<String>(kDefaultHeaderTitle);
 
-const String kDefaultHeaderTitle = 'HERMES CONSOLE';
+const String kDefaultHeaderTitle = 'hconsole';
 const String kHeaderTitlePrefKey = 'header_title';
 
 String _normalize(String? raw) {
