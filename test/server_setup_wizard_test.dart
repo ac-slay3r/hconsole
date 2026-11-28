@@ -45,6 +45,8 @@ Future<void> press(WidgetTester tester, String id) async {
     120,
     scrollable: find.byType(Scrollable).first,
   );
+  await Scrollable.ensureVisible(tester.element(target), alignment: 0.5);
+  await tester.pumpAndSettle();
   await tester.tap(target);
   await tester.pumpAndSettle();
 }
@@ -59,12 +61,12 @@ void main() {
     expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
 
     await press(tester, 'wizard-start');
-    expect(find.textContaining('--setup --show-link'), findsOneWidget);
+    expect(find.byKey(const ValueKey('wizard-copy-setup')), findsOneWidget);
     expect(find.byKey(const ValueKey('wizard-private-output')), findsOneWidget);
     expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
     await press(tester, 'wizard-guided');
-    expect(find.textContaining('--guide'), findsOneWidget);
-    expect(find.textContaining('--setup --show-link'), findsNothing);
+    expect(find.byKey(const ValueKey('wizard-copy-guide')), findsOneWidget);
+    expect(find.byKey(const ValueKey('wizard-copy-setup')), findsNothing);
 
     await press(tester, 'wizard-ready');
     expect(find.text('Step 3 of 3: Pair and check'), findsOneWidget);
@@ -74,7 +76,7 @@ void main() {
     );
     expect(find.byKey(const ValueKey('wizard-scan')), findsOneWidget);
     await press(tester, 'wizard-back');
-    expect(find.textContaining('--guide'), findsOneWidget);
+    expect(find.byKey(const ValueKey('wizard-copy-guide')), findsOneWidget);
   });
 
   testWidgets(
@@ -96,15 +98,15 @@ void main() {
       await press(tester, 'wizard-start');
       await press(tester, 'wizard-copy-setup');
       expect(clipboard.single, contains('sha256sum -c -'));
-      expect(clipboard.single, endsWith(' --setup --show-link'));
+      expect(clipboard.single, endsWith(' --setup --show-link\n)'));
       expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
       await tester.drag(find.byType(Scrollable).first, const Offset(0, 600));
       await tester.pumpAndSettle();
       expect(find.text('Step 2 of 3: Prepare your server'), findsOneWidget);
       await press(tester, 'wizard-guided');
       await press(tester, 'wizard-copy-guide');
-      expect(clipboard.last, endsWith(' --guide'));
-      expect(clipboard.last, isNot(contains(' --setup')));
+      expect(clipboard.last, endsWith(' --guide\n)'));
+      expect(clipboard.last, isNot(contains('raw.githubusercontent.com')));
     },
   );
 

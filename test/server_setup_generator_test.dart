@@ -6,48 +6,34 @@ import 'package:hermes_android/core/services/pairing_link.dart';
 import 'package:hermes_android/core/services/server_setup_generator.dart';
 
 void main() {
-  test('Linux commands download the commit-pinned scripts before execution', () {
-    final commands = [
-      (
-        origin: ServerSetupGenerator.setupScriptOrigin,
-        name: ServerSetupGenerator.setupScriptName,
-        hash: ServerSetupGenerator.setupScriptSha256,
-        command: ServerSetupGenerator.curlCommand,
-      ),
-      (
-        origin: ServerSetupGenerator.pairScriptOrigin,
-        name: ServerSetupGenerator.pairScriptName,
-        hash: ServerSetupGenerator.pairScriptSha256,
-        command: ServerSetupGenerator.pairCommand,
-      ),
-    ];
-
-    for (final entry in commands) {
-      expect(entry.command, contains('${entry.origin}/${entry.name}'));
-      expect(entry.command, contains("--proto '=https'"));
-      expect(entry.command, contains(entry.hash));
-      expect(entry.command, contains('sha256sum -c -'));
+  test('every Linux mode carries the reviewed script without a download', () {
+    for (final (command, name) in [
+      (ServerSetupGenerator.setupCommand, 'hermes-mobile-setup.sh'),
+      (ServerSetupGenerator.guideCommand, 'hermes-mobile-setup.sh'),
+      (ServerSetupGenerator.pairCommand, 'hermes-pair.sh'),
+      (ServerSetupGenerator.pairWithLinkCommand, 'hermes-pair.sh'),
+    ]) {
+      final source = File('scripts/$name').readAsStringSync();
+      expect(command, contains(source));
+      expect(command, isNot(contains('raw.githubusercontent.com')));
       expect(
-        entry.command.indexOf('sha256sum -c -'),
-        lessThan(entry.command.indexOf(r'sh "$file"')),
+        command.indexOf('sha256sum -c -'),
+        lessThan(command.lastIndexOf('&& sh ')),
       );
-      expect(entry.command, isNot(matches(RegExp(r'\|\s*(?:sh|bash)\b'))));
+      expect(command, contains("<<'HCONSOLE_SCRIPT_PAYLOAD'"));
     }
   });
 
-  test('only initial setup opts in to the approval prompt', () {
-    expect(ServerSetupGenerator.curlCommand, endsWith(' --setup --show-link'));
-    expect(ServerSetupGenerator.pairCommand, isNot(contains(' --setup')));
-  });
-
-  test('setup script origin is a raw GitHub URL pinned to a full commit', () {
+  test('only automatic setup asks the helper to change settings', () {
     expect(
-      ServerSetupGenerator.setupScriptOrigin,
-      matches(
-        RegExp(
-          r'^https://raw\.githubusercontent\.com/ac-slay3r/Daeroh/[0-9a-f]{40}/scripts$',
-        ),
-      ),
+      ServerSetupGenerator.setupCommand,
+      endsWith(' --setup --show-link\n)'),
+    );
+    expect(ServerSetupGenerator.guideCommand, endsWith(' --guide\n)'));
+    expect(ServerSetupGenerator.pairCommand, endsWith('&& sh "\$file"\n)'));
+    expect(
+      ServerSetupGenerator.pairWithLinkCommand,
+      endsWith(' --show-link\n)'),
     );
   });
 
@@ -67,42 +53,40 @@ void main() {
     }
   });
 
-  test(
-    'tampered local download fails closed before script execution',
-    () async {
-      final fixture = await Directory.systemTemp.createTemp(
-        'daeroh-setup-tamper-',
-      );
-      addTearDown(() => fixture.delete(recursive: true));
-      final bin = Directory('${fixture.path}/bin')..createSync();
-      final marker = File('${fixture.path}/executed');
-      final curl = File('${bin.path}/curl');
-      curl.writeAsStringSync('''#!/bin/sh
-while [ "\$#" -gt 0 ]; do
-  if [ "\$1" = '-o' ]; then
-    printf 'touch -- "\$DAEROH_TAMPER_MARKER"\\n' > "\$2"
-    exit 0
-  fi
-  shift
-done
-exit 2
-''');
-      await Process.run('chmod', ['700', curl.path]);
+  test('a changed bundled payload cannot run', () async {
+    final fixture = await Directory.systemTemp.createTemp('hconsole-tamper-');
+    addTearDown(() => fixture.delete(recursive: true));
+    final marker = File('${fixture.path}/executed');
+    final command = ServerSetupGenerator.guideCommand.replaceFirst(
+      '#!/bin/sh\n',
+      '#!/bin/sh\ntouch "\$HCONSOLE_TAMPER_MARKER"\n',
+    );
+    final result = await Process.run(
+      'sh',
+      ['-c', command],
+      environment: {
+        ...Platform.environment,
+        'HCONSOLE_TAMPER_MARKER': marker.path,
+      },
+    );
+    expect(result.exitCode, isNonZero);
+    expect(marker.existsSync(), isFalse);
+    expect(result.stdout, contains('FAILED'));
+  });
 
-      final result = await Process.run(
-        'sh',
-        ['-c', ServerSetupGenerator.curlCommand],
-        environment: <String, String>{
-          ...Platform.environment,
-          'PATH': '${bin.path}:${Platform.environment['PATH']}',
-          'DAEROH_TAMPER_MARKER': marker.path,
-        },
-      );
-
-      expect(result.exitCode, isNonZero);
-      expect(marker.existsSync(), isFalse);
-    },
-  );
+  test('the copied guide works without fetching the helper', () async {
+    final result = await Process.run('sh', [
+      '-c',
+      ServerSetupGenerator.guideCommand,
+    ]);
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    expect(result.stdout, contains('OK'));
+    expect(result.stderr, contains('API_SERVER_KEY'));
+    expect(
+      '${result.stdout}${result.stderr}',
+      isNot(contains('hermes://pair?')),
+    );
+  });
 
   test('pair-only script is Linux-only and contains no service mutation', () {
     final source = File('scripts/hermes-pair.sh').readAsStringSync();

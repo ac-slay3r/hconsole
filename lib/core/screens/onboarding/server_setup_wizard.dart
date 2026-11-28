@@ -175,7 +175,7 @@ class _ServerSetupWizardState extends State<_ServerSetupWizard> {
   List<Widget> _server(Strings s, HermesThemeColors colors) {
     final command = _guided
         ? ServerSetupGenerator.guideCommand
-        : ServerSetupGenerator.curlCommand;
+        : ServerSetupGenerator.setupCommand;
     final question = ServerSetupGenerator.agentPromptFor(
       ServerHostPlatform.linux,
     );
@@ -210,8 +210,6 @@ class _ServerSetupWizardState extends State<_ServerSetupWizard> {
         key: const ValueKey('wizard-private-output'),
       ),
       const SizedBox(height: 12),
-      _ArtifactCard(colors: colors, text: command),
-      const SizedBox(height: 10),
       HermesSecondaryButton(
         key: ValueKey(_guided ? 'wizard-copy-guide' : 'wizard-copy-setup'),
         label: _guided ? s.wizardCopyGuide : s.wizardCopySetup,

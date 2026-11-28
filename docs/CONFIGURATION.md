@@ -40,9 +40,15 @@ For an already-configured API, run `sh scripts/hermes-mobile-setup.sh --show-lin
 in a private terminal to pair without changing configuration. The separate
 `hermes-pair.sh` command is read-only as well.
 
-Maintainers: preserve the setup-script commit referenced by the app's download
-URL when merging this change. The commit must be available on GitHub before
-shipping an app build that references it.
+The copied command contains the reviewed Linux helper bundled with the app.
+Copy it in full, review it, and run it in a trusted interactive terminal.
+It verifies the helper's SHA-256 before running it and does not fetch the
+helper from GitHub. For a shorter transfer, use the script paths above from
+a checkout of this app.
+
+Maintainers: after changing either Linux helper, run
+`python3 tool/generate_setup_payload.py` and commit the generated Dart file.
+`python3 tool/generate_setup_payload.py --check` detects drift.
 
 Review setup commands and run them only in a terminal you control. Do not ask an
 LLM or agent to execute them, inspect their output, retrieve files or pairing

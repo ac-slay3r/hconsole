@@ -16,7 +16,7 @@ class PlatformSetupCommands extends StatelessWidget {
     final str = Strings.of(context);
     final command = pairing
         ? ServerSetupGenerator.pairCommand
-        : ServerSetupGenerator.curlCommand;
+        : ServerSetupGenerator.setupCommand;
     return Column(
       children: [
         _PlatformCommand(
@@ -52,6 +52,7 @@ class _PlatformCommand extends StatelessWidget {
           const SizedBox(height: 7),
           SelectableText(
             command,
+            maxLines: 6,
             style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
           ),
           const SizedBox(height: 6),

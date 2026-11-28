@@ -41,6 +41,9 @@ jobs:
         run: flutter pub get --enforce-lockfile
         id: pub_get
 
+      - name: Verify bundled server setup helpers
+        run: python3 tool/generate_setup_payload.py --check
+
       - name: Verify generated localizations
         run: |
           flutter gen-l10n

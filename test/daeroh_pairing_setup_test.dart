@@ -23,13 +23,11 @@ void main() {
     );
   });
 
-  test('Linux command verifies a downloaded script before execution', () {
-    final command = ServerSetupGenerator.curlCommand;
-    expect(command, contains('curl --fail'));
+  test('Linux command checks bundled bytes before running the script', () {
+    final command = ServerSetupGenerator.setupCommand;
     expect(command, contains('sha256sum -c -'));
-    expect(command, contains('sh "\$file"'));
-    expect(command, isNot(contains('| sh "')));
-    expect(command, isNot(contains('http://')));
+    expect(command, contains('&& sh "\$file"'));
+    expect(command, isNot(contains('raw.githubusercontent.com')));
     expect(
       ServerSetupGenerator.setupCommandFor(ServerHostPlatform.windows),
       contains('Linux'),
@@ -371,40 +369,67 @@ void main() {
     await fixture.writeEnv('API_SERVER_KEY=range-token\n'.codeUnits);
     fixture.expectedToken = 'range-token';
     for (final host in [
-      '10.attacker.example', '192.168.1.1.attacker.example',
-      '100.100.100.100.attacker.example', '10.999.999.999', '203.0.113.2',
-      '127.0.0.1', '0.0.0.0', '010.0.0.1', '0x0a.0.0.1', '10.0.0.1.',
-      ' 10.0.0.1', '\n10.0.0.1', '10.0.1', '10.0.0.1.2', '100.63.0.1',
-      '100.128.0.1', '172.15.0.1', '172.32.0.1',
+      '10.attacker.example',
+      '192.168.1.1.attacker.example',
+      '100.100.100.100.attacker.example',
+      '10.999.999.999',
+      '203.0.113.2',
+      '127.0.0.1',
+      '0.0.0.0',
+      '010.0.0.1',
+      '0x0a.0.0.1',
+      '10.0.0.1.',
+      ' 10.0.0.1',
+      '\n10.0.0.1',
+      '10.0.1',
+      '10.0.0.1.2',
+      '100.63.0.1',
+      '100.128.0.1',
+      '172.15.0.1',
+      '172.32.0.1',
     ]) {
       fixture.requests.clear();
       final result = await fixture.run(host: host);
       expect(result.exitCode, isNonZero, reason: host);
-      expect('${result.stdout}${result.stderr}', isNot(contains('hermes://pair?')));
+      expect(
+        '${result.stdout}${result.stderr}',
+        isNot(contains('hermes://pair?')),
+      );
       expect(fixture.requests, isEmpty, reason: host);
     }
-    for (final host in ['10.77.0.1', '172.16.0.1', '192.168.0.1', '100.64.0.1']) {
+    for (final host in [
+      '10.77.0.1',
+      '172.16.0.1',
+      '192.168.0.1',
+      '100.64.0.1',
+    ]) {
       fixture.requests.clear();
       final result = await fixture.run(host: host, showLink: true);
       expect(result.exitCode, 0, reason: '$host: ${result.stderr}');
       expect(_pairingLink(result.stdout).host, host);
-      expect(fixture.requests, ['Bearer daeroh-pairing-wrong-bearer', 'Bearer range-token']);
+      expect(fixture.requests, [
+        'Bearer daeroh-pairing-wrong-bearer',
+        'Bearer range-token',
+      ]);
     }
   });
 
-  test('synthetic key is absent from real Python and QR child argv and environment', () async {
-    final fixture = await _PairingFixture.start();
-    addTearDown(fixture.close);
-    const key = 'synthetic-argv-environment-secret';
-    await fixture.writeEnv('API_SERVER_KEY=$key\n'.codeUnits);
-    fixture.expectedToken = key;
-    final result = await fixture.run(showLink: true, captureChildren: true);
-    expect(result.exitCode, 0, reason: result.stderr.toString());
-    for (final capture in await fixture.childCaptures()) {
-      expect(capture, isNot(contains(key)));
-    }
-    expect(await fixture.qrInput(), contains('token=$key'));
-  });
+  test(
+    'synthetic key is absent from real Python and QR child argv and environment',
+    () async {
+      final fixture = await _PairingFixture.start();
+      addTearDown(fixture.close);
+      const key = 'synthetic-argv-environment-secret';
+      await fixture.writeEnv('API_SERVER_KEY=$key\n'.codeUnits);
+      fixture.expectedToken = key;
+      final result = await fixture.run(showLink: true, captureChildren: true);
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      for (final capture in await fixture.childCaptures()) {
+        expect(capture, isNot(contains(key)));
+      }
+      expect(await fixture.qrInput(), contains('token=$key'));
+    },
+  );
 
   test(
     'dashboard uses api health, rejects redirects, and reports state',
@@ -433,7 +458,9 @@ void main() {
       expect(redirected.exitCode, 0, reason: redirected.stderr.toString());
       expect(_pairingLink(redirected.stdout).dashboardUrl, isNull);
       expect(fixture.dashboardPaths, ['/api/health']);
-      final closed = await fixture.run(dashboardPort: await fixture.closedPort());
+      final closed = await fixture.run(
+        dashboardPort: await fixture.closedPort(),
+      );
       expect(closed.exitCode, 0, reason: closed.stderr.toString());
       expect(
         closed.stderr,
@@ -694,7 +721,6 @@ fi
 }
 
 enum _DashboardMode { ok, redirect }
-
 
 PairingLink _pairingLink(Object value) {
   final match = RegExp(r'hermes://pair\?[^\s\r]+').firstMatch(value.toString());

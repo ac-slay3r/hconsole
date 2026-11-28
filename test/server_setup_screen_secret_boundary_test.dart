@@ -56,7 +56,7 @@ void main() {
         contains('Do not retrieve links, QR codes, tokens, keys'),
       );
       expect(guidance, contains('Never ask the owner to paste them into chat'));
-      expect(guidance, isNot(contains(ServerSetupGenerator.curlCommand)));
+      expect(guidance, isNot(contains(ServerSetupGenerator.setupCommand)));
       expect(guidance, isNot(contains('hermes://pair')));
 
       final next = find.byKey(const ValueKey('wizard-ready'));
