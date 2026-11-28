@@ -19,7 +19,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets(
-    'el setup es manual y la ayuda no entrega secretos ni comandos al LLM',
+    'wizard guidance keeps secrets and commands out of the help prompt',
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
@@ -27,15 +27,15 @@ void main() {
 
       await tester.pumpWidget(_host(ServerSetupScreen(connManager: manager)));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Linux / Termux'));
+      final start = find.byKey(const ValueKey('wizard-start'));
+      await tester.ensureVisible(start);
+      await tester.tap(start);
       await tester.pumpAndSettle();
 
-      expect(find.text('Copia para una terminal de confianza'), findsOneWidget);
+      expect(find.text('Step 2 of 3: Prepare your server'), findsOneWidget);
 
       final scrollable = find.byType(Scrollable).first;
-      final guidanceToggle = find.text(
-        '¿Necesitas contexto? Copiar consulta de solo lectura',
-      );
+      final guidanceToggle = find.byKey(const ValueKey('wizard-agent-help'));
       await tester.scrollUntilVisible(
         guidanceToggle,
         180,
@@ -51,28 +51,27 @@ void main() {
       );
       expect(find.text(guidance), findsOneWidget);
       expect(guidance, contains('Do not run commands'));
-      expect(guidance, contains('Do not retrieve links, QR codes, tokens, keys'));
+      expect(
+        guidance,
+        contains('Do not retrieve links, QR codes, tokens, keys'),
+      );
       expect(guidance, contains('Never ask the owner to paste them into chat'));
       expect(guidance, isNot(contains(ServerSetupGenerator.curlCommand)));
       expect(guidance, isNot(contains('hermes://pair')));
 
+      final next = find.byKey(const ValueKey('wizard-ready'));
+      await tester.scrollUntilVisible(next, 180, scrollable: scrollable);
+      await tester.tap(next);
+      await tester.pumpAndSettle();
       final secretWarning = find.byKey(
         const ValueKey('setup-pairing-secret-at-entry'),
       );
-      await tester.scrollUntilVisible(
-        secretWarning,
-        180,
-        scrollable: scrollable,
-      );
       expect(secretWarning, findsOneWidget);
       expect(
-        find.textContaining('salida de emparejado es una credencial'),
+        find.textContaining('contain your Gateway API key'),
         findsOneWidget,
       );
-      final pasteLabel = find.text('Pegar enlace secreto de emparejado');
-      await tester.scrollUntilVisible(pasteLabel, 180, scrollable: scrollable);
-      await tester.pumpAndSettle();
-      expect(pasteLabel, findsOneWidget);
+      expect(find.byKey(const ValueKey('wizard-paste')), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

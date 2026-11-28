@@ -14,19 +14,24 @@ Lab does not proxy conversations or operate a conversation backend.
 
 ## Recommended pairing flow
 
-1. In the app, choose **Connect server** and **Scan QR code**.
-2. If you do not have a pairing QR yet, open **Prepare server** and run the
-   command yourself in a trusted, interactive terminal on the Linux host.
-   If the Gateway API is not ready, the helper explains the changes before
-   asking you to type `yes`. It binds the API to the host's Tailscale address,
-   keeps an existing API key or creates one, and restarts the existing gateway
-   only if needed. It does not install Hermes or configure Dashboard/Bridge.
-   If it can't verify the systemd unit, key source, or private bind, follow the
-   manual steps instead.
-3. Keep the QR code on the server screen and scan it, or paste the returned
-   `hermes://pair` link directly into Hermes Console.
-4. Hermes Console checks Gateway, Dashboard, and Mobile Bridge before saving
-   the connection.
+1. In Daeroh, choose **Connect server → Prepare server**. The wizard explains
+   what you need before it offers any commands. If you already have a QR code
+   or pairing link, skip straight to **Pair and check**.
+2. For a Linux host with Hermes and Tailscale already running, choose
+   **Automatic setup** or **Guided setup**. Copy the displayed command and run
+   it yourself in a trusted terminal. Automatic setup asks you to type `yes`
+   before making changes. It binds the API to the host's Tailscale address,
+   preserves an existing API key or creates one, and only restarts the existing
+   gateway if needed. The guided command makes no changes and explains how to
+   set up and verify the server yourself.
+3. Connect your phone to the same Tailscale network. Scan the private QR code,
+   paste the `hermes://pair` link directly into Daeroh, or enter your existing
+   Gateway URL and API key manually. Review the connection, run the Gateway
+   check, then save. Send one message to check that the model answers.
+
+The wizard does not install Hermes, sign in to Tailscale, configure a model
+provider, or install Dashboard/Mobile Bridge. Those components are separate;
+Dashboard and Bridge are not required for basic chat and sessions.
 
 Decline the prompt or run `sh scripts/hermes-mobile-setup.sh --guide` from a
 checkout for a step-by-step walkthrough that makes no changes. A

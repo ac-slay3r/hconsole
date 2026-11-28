@@ -47,6 +47,18 @@ class ServerSetupGenerator {
     pairScriptName,
     pairScriptSha256,
   );
+  static final String guideCommand = _verifiedDownloadCommand(
+    setupScriptOrigin,
+    setupScriptName,
+    setupScriptSha256,
+    arguments: ' --guide',
+  );
+  static final String pairWithLinkCommand = _verifiedDownloadCommand(
+    pairScriptOrigin,
+    pairScriptName,
+    pairScriptSha256,
+    arguments: ' --show-link',
+  );
 
   static const String unsupportedPlatformCommand =
       'Daeroh server pairing currently supports Linux with systemd user services only.';

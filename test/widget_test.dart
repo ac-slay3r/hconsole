@@ -415,9 +415,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('preparar va directo a elegir sistema, copiar y escanear', (
-      tester,
-    ) async {
+    testWidgets('prepare server opens the staged setup wizard', (tester) async {
       final manager = await emptyManager();
       await tester.pumpWidget(
         _host(ConnectChooserScreen(connManager: manager)),
@@ -429,38 +427,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(ServerSetupScreen), findsOneWidget);
-      await tester.drag(find.byType(ListView), const Offset(0, -260));
-      await tester.pump();
-      expect(find.text('Linux / Termux'), findsOneWidget);
-      expect(find.text('Windows / WSL2'), findsOneWidget);
-      expect(find.text('¿Cómo accedes a Hermes?'), findsNothing);
-
-      final linuxOption = find.widgetWithText(ChoiceChip, 'Linux / Termux');
-      await tester.ensureVisible(linuxOption);
-      await tester.pumpAndSettle();
-      await tester.tap(linuxOption);
+      final start = find.byKey(const ValueKey('wizard-start'));
+      await tester.scrollUntilVisible(start, 160);
+      await tester.tap(start);
       await tester.pumpAndSettle();
 
-      expect(tester.widget<ChoiceChip>(linuxOption).selected, isTrue);
-      final pageScroll = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text('Copia para una terminal de confianza'),
-        160,
-        scrollable: pageScroll,
-      );
-      expect(find.text('Copia para una terminal de confianza'), findsOneWidget);
-      await tester.scrollUntilVisible(
-        find.textContaining('hermes-mobile-setup.sh'),
-        240,
-        scrollable: pageScroll,
-      );
       expect(find.textContaining('hermes-mobile-setup.sh'), findsOneWidget);
-      await tester.scrollUntilVisible(
-        find.text('Ya veo el QR · abrir cámara'),
-        240,
-        scrollable: pageScroll,
-      );
-      expect(find.text('Ya veo el QR · abrir cámara'), findsOneWidget);
+      expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
