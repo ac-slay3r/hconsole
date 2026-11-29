@@ -82,8 +82,8 @@ readonly APKSIGNER="${DAEROH_APKSIGNER:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/b
 [[ -x "$APKSIGNER" && ! -L "$APKSIGNER" ]] || fail
 [[ -n "$CLEAN_ANDROID_HOME" || -n "$CLEAN_ANDROID_SDK_ROOT" ]] || fail
 [[ -n "$CLEAN_JAVA_HOME" ]] || fail
-readonly WORK="$(mktemp -d "${TMPDIR:-/tmp}/hermes-double-build.XXXXXX")"
 umask 077
+readonly WORK="$(mktemp -d "${TMPDIR:-/tmp}/hermes-double-build.XXXXXX")"
 readonly OUTPUT_PARENT="$(dirname -- "$OUTPUT_ROOT")"
 mkdir -p -- "$OUTPUT_PARENT"
 readonly STAGING_ROOT="$(mktemp -d "$OUTPUT_PARENT/.double-build.XXXXXX")"
@@ -108,6 +108,10 @@ build_replica() {
   local destination="$STAGING_ROOT/replica-$replica"
   rm -rf -- "$clone" "$home" "$pub_cache" "$gradle_home" "$tmp"
   mkdir -m 700 -- "$home" "$pub_cache" "$gradle_home" "$tmp" "$destination"
+  # No reusable build processes may keep writing into the replica's isolated
+  # directories after Flutter returns: the next replica deletes them.
+  printf '%s\n' 'org.gradle.daemon=false' 'kotlin.compiler.execution.strategy=in-process' \
+    > "$gradle_home/gradle.properties"
   git clone --no-local --no-hardlinks --recurse-submodules -- "$SOURCE_ROOT" "$clone" >/dev/null
   git -C "$clone" checkout --detach "$COMMIT" >/dev/null
   git -C "$clone" submodule update --init --recursive >/dev/null

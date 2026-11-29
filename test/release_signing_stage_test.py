@@ -61,6 +61,8 @@ class DoubleBuildSigningStageTest(unittest.TestCase):
             flutter.write_text(
                 "#!/usr/bin/env bash\nset -Eeuo pipefail\n"
                 "if [[ $1 == pub ]]; then exit 0; fi\n"
+                "grep -Fxq 'org.gradle.daemon=false' \"$GRADLE_USER_HOME/gradle.properties\"\n"
+                "grep -Fxq 'kotlin.compiler.execution.strategy=in-process' \"$GRADLE_USER_HOME/gradle.properties\"\n"
                 "mkdir -p build/app/outputs/flutter-apk\n"
                 "for n in app-arm64-v8a-full-release.apk app-armeabi-v7a-full-release.apk app-x86_64-full-release.apk; do printf 'gradle:%s\\n' \"$n\" > build/app/outputs/flutter-apk/$n; done\n"
             )
