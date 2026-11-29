@@ -36,6 +36,7 @@ import '../models/desktop_session_snapshot.dart';
 import '../models/interactive_prompt.dart';
 import '../models/hosted_groups.dart';
 import '../models/profile_pet.dart';
+import '../models/session_activity_history.dart';
 import 'capability_payload_sanitizer.dart';
 import 'connection_manager.dart';
 import 'desktop_control_gateway.dart';
@@ -1620,9 +1621,11 @@ class TuiGatewayClient
     if (_closed) {
       return Future.error(StateError('Hermes Desktop gateway is closed'));
     }
-    if (_connected) return Future.value();
+    // The replacement socket is marked connected before its replay finishes.
+    // Callers must still wait for the dial's replay barrier in that window.
     final inFlight = _connecting;
     if (inFlight != null) return inFlight;
+    if (_connected) return Future.value();
     final future = _connectOnce();
     _connecting = future;
     return future.whenComplete(() {
@@ -3343,6 +3346,147 @@ class TuiGatewayClient
       pagination: null,
       paginationProvided: false,
     );
+  }
+
+  Future<SessionActivityHistoryPage> readSessionActivityHistory({
+    required String sessionId,
+    required String profile,
+    String? cursor,
+    bool Function()? stillCurrent,
+  }) async {
+    if (_closed || stillCurrent?.call() == false) {
+      return SessionActivityHistoryPage.unavailable;
+    }
+    final scopedAuth = await _dashboard.activityHistoryWebSocketAuth(profile);
+    if (_closed || stillCurrent?.call() == false) {
+      return SessionActivityHistoryPage.unavailable;
+    }
+    final auth = scopedAuth ?? await _dashboard.webSocketAuth();
+    if (_closed || stillCurrent?.call() == false) {
+      return SessionActivityHistoryPage.unavailable;
+    }
+    final base = _webSocketUri(auth);
+    final uri = scopedAuth == null
+        ? base
+        : base.replace(
+            queryParameters: {
+              ...base.queryParameters,
+              'profile': profile,
+              'native_dial': 'browser',
+            },
+          );
+    // A disposable socket avoids reattaching, replaying or changing the live
+    // chat. No session ID is sent until this socket's exact profile is proven.
+    final channel =
+        _channelFactory?.call(uri, auth.headers) ??
+        IOWebSocketChannel.connect(
+          uri,
+          headers: auth.headers,
+          customClient: privateWebSocketHttpClient,
+          connectTimeout: const Duration(seconds: 10),
+        );
+    final frames = StreamIterator<dynamic>(channel.stream);
+    var finished = false;
+    bool current() => !finished && !_closed && stillCurrent?.call() != false;
+    Future<JsonRpcWireFrame?> nextFrame() async {
+      while (current() && await frames.moveNext() && current()) {
+        final frame = JsonRpcWireDecoder.decodeTransportFrame(
+          frames.current,
+          replayCapable: false,
+        );
+        if (frame != null) return frame;
+      }
+      return null;
+    }
+
+    var requestId = 0;
+    Future<JsonRpcResponseFrame?> rpc(
+      String method,
+      Map<String, dynamic> params,
+    ) async {
+      if (!current()) return null;
+      final id = ++requestId;
+      channel.sink.add(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'method': method,
+          'params': params,
+        }),
+      );
+      while (true) {
+        final frame = await nextFrame();
+        if (frame == null) return null;
+        if (frame is JsonRpcResponseFrame && frame.id == id) return frame;
+      }
+    }
+
+    Future<SessionActivityHistoryPage> read() async {
+      await channel.ready;
+      var ready = false;
+      while (true) {
+        final frame = await nextFrame();
+        if (frame == null) break;
+        if (frame case JsonRpcEventFrame(
+          event: GlobalGatewayEvent(type: 'gateway.ready', :final payload),
+        )) {
+          ready = payload['session_authority'] == true;
+          break;
+        }
+      }
+      if (!ready || !current()) return SessionActivityHistoryPage.unavailable;
+      if (scopedAuth == null) {
+        // Native Dashboard tickets may be tied to the launch owner, not the
+        // chat profile. Match the server's opaque owner ID to its roster row.
+        final runtime = (await rpc('runtime.describe', const {}))?.result;
+        final owner = runtime is Map ? runtime['profile_id'] : null;
+        if (owner is! String || owner.isEmpty) {
+          return SessionActivityHistoryPage.unavailable;
+        }
+        final roster = (await rpc('profiles.list', const {
+          'include_sessions': false,
+        }))?.result;
+        final profiles = roster is Map ? roster['profiles'] : null;
+        if (profiles is! List) return SessionActivityHistoryPage.unavailable;
+        final matching = profiles
+            .where((row) => row is Map && row['name'] == profile)
+            .toList();
+        if (matching.length != 1 || (matching.single as Map)['path'] != owner) {
+          return SessionActivityHistoryPage.unavailable;
+        }
+      }
+      final reply = await rpc('session.activity.history', {
+        'session_id': sessionId,
+        'cursor': ?cursor,
+        'limit': 50,
+      });
+      if (!current()) return SessionActivityHistoryPage.unavailable;
+      switch (reply?.error) {
+        case {'code': -32601} ||
+            {'code': 4001, 'data': {'reason': 'not_found'}}:
+          return SessionActivityHistoryPage.unavailable;
+      }
+      final result = reply?.result;
+      if (result is! Map<String, dynamic>) {
+        throw StateError('Activity history read failed');
+      }
+      return SessionActivityHistoryPage.fromJson(result);
+    }
+
+    try {
+      return await read().timeout(const Duration(seconds: 15));
+    } catch (_) {
+      // Do not allow a failed WebSocket's ticket-bearing URL onto the surface.
+      throw StateError('Activity history read failed');
+    } finally {
+      finished = true;
+      unawaited(
+        channel.sink
+            .close(TuiGatewayCloseCodes.normal)
+            .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      await frames.cancel();
+    }
   }
 
   static const int _maxGroupListPages = 512;

@@ -42,8 +42,14 @@ class PrivateHttpClient extends http.BaseClient {
               TransportPrivacyClass.publicCleartext) {
         throw http.ClientException('HTTP redirect blocked by transport policy');
       }
-      current = http.Request(request.method, next)
-        ..headers.addAll(request.headers);
+      current = switch (request) {
+        http.AbortableRequest(:final abortTrigger) => http.AbortableRequest(
+          request.method,
+          next,
+          abortTrigger: abortTrigger,
+        ),
+        _ => http.Request(request.method, next),
+      }..headers.addAll(request.headers);
     }
   }
 

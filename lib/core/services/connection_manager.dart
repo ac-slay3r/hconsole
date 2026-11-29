@@ -2362,19 +2362,28 @@ class ApiClient {
   Future<void> streamRunEvents(
     String runId, {
     String? profile,
+    int? lastEventId,
+    Future<void>? abortTrigger,
     required void Function(Map<String, dynamic> event) onEvent,
     required void Function() onDone,
     required void Function(String error) onError,
     Duration? idleTimeout = const Duration(seconds: 90),
   }) async {
+    final finished = Completer<void>();
     try {
-      final request = http.Request(
+      final request = http.AbortableRequest(
         'GET',
         Uri.parse(
           '$baseUrl/${profileEndpoint('v1/runs/${Uri.encodeComponent(runId)}/events', profile: profile)}',
         ),
+        abortTrigger: abortTrigger == null
+            ? finished.future
+            : Future.any([finished.future, abortTrigger]),
       );
       request.headers.addAll(_headers);
+      if (lastEventId != null) {
+        request.headers['Last-Event-ID'] = lastEventId.toString();
+      }
       final response = await _http.send(request).timeout(_requestTimeout);
       if (response.statusCode != 200) {
         onError('HTTP ${response.statusCode}');
@@ -2415,6 +2424,8 @@ class ApiClient {
       onDone();
     } catch (e) {
       onError(e.toString());
+    } finally {
+      finished.complete();
     }
   }
 
@@ -3624,6 +3635,36 @@ class DashboardClient {
       throw const DashboardWebSocketAuthException(
         DashboardWebSocketAuthFailureCode.unavailable,
       );
+    }
+  }
+
+  /// The journal RPC uses the ticket's profile. A caller using ordinary
+  /// Dashboard credentials must prove its socket's profile separately.
+  Future<DashboardWebSocketAuth?> activityHistoryWebSocketAuth(
+    String profile,
+  ) async {
+    if (profile.isEmpty || profile != profile.trim()) {
+      throw const FormatException('Invalid activity history profile');
+    }
+    validateCronProfile(profile);
+    final query = Uri(
+      queryParameters: {'socket': 'gateway', 'profile': profile},
+    ).query;
+    try {
+      final result = await apiPost('webapp/socket-ticket?$query');
+      final ticket = result['ticket'];
+      if (ticket is! String || ticket.trim().isEmpty) {
+        throw const FormatException('Invalid activity history ticket');
+      }
+      final basic = _basicAuthHeader;
+      return DashboardWebSocketAuth(
+        queryName: 'ticket',
+        credential: ticket,
+        headers: {'Authorization': ?basic},
+      );
+    } on DashboardHttpException catch (error) {
+      if (const {404, 405, 501}.contains(error.statusCode)) return null;
+      throw StateError('Activity history ticket unavailable');
     }
   }
 

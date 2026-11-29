@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -127,11 +128,14 @@ Session _session() => Session(
   startedAt: 0,
 );
 
-ApiClient _safeApi() => ApiClient(
-  baseUrl: 'http://192.168.255.254:8642',
-  apiKey: 'test-key',
-  httpClient: MockClient((_) async => http.Response('not found', 404)),
-);
+ApiClient _safeApi([Future<http.Response> Function(http.Request)? handler]) =>
+    ApiClient(
+      baseUrl: 'http://192.168.255.254:8642',
+      apiKey: 'test-key',
+      httpClient: MockClient(
+        handler ?? (_) async => http.Response('not found', 404),
+      ),
+    );
 
 /// T101 (spec 070): línea base del render del chat principal antes y después
 /// de extraer las piezas compartidas (ChatMarkdownBody, ChatMessageFrame,
@@ -251,7 +255,11 @@ void main() {
     });
   });
 
-  Future<void> pumpChat(WidgetTester tester) async {
+  Future<void> pumpChat(
+    WidgetTester tester, {
+    ApiClient? api,
+    bool withDesktop = true,
+  }) async {
     tester.platformDispatcher.localesTestValue = [const Locale('es')];
     addTearDown(tester.platformDispatcher.clearLocalesTestValue);
     await tester.binding.setSurfaceSize(const Size(420, 1400));
@@ -263,12 +271,12 @@ void main() {
     final secureStorage = SecureStorage();
     final activeChats = ActiveChatService();
     final connection = _connection();
-    final gateway = _IdleGateway();
+    final gateway = withDesktop ? _IdleGateway() : null;
     final chat = activeChats.attach(
       connection: connection,
       sessionId: 'sess-md-baseline',
       sessionTitle: 'Baseline markdown',
-      api: _safeApi(),
+      api: api ?? _safeApi(),
       desktopGateway: gateway,
       disableForegroundKeepAlive: true,
     );
@@ -301,7 +309,12 @@ void main() {
     final navigatorContext = tester.element(find.byType(Navigator).first);
     Navigator.of(navigatorContext).push(
       MaterialPageRoute(
-        builder: (_) => ChatScreen(connection: connection, session: _session()),
+        builder: (_) => ChatScreen(
+          connection: connection,
+          session: withDesktop
+              ? _session()
+              : _session().copyWith(profile: 'default'),
+        ),
       ),
     );
     await tester.pump();
@@ -316,6 +329,57 @@ void main() {
 
   HermesThemeColors colorsOf(WidgetTester tester) =>
       Theme.of(tester.element(find.byType(ChatScreen))).hermes;
+
+  testWidgets('REST-only chat explains history authorization without a GET', (
+    tester,
+  ) async {
+    final requests = <http.Request>[];
+    final api = _safeApi((request) async {
+      if (!request.url.path.endsWith('/activity')) {
+        return http.Response('', 404);
+      }
+      requests.add(request);
+      return http.Response(
+        jsonEncode({
+          'events': [
+            {
+              'id': 'a',
+              'seq': 1,
+              'kind': 'tool.complete',
+              'recorded_at': 123.0,
+              'metadata': {'status': 'unknown', 'output': 'PRIVATE'},
+            },
+          ],
+          'coverage': 'recorded_only',
+          'truncated': false,
+          'has_more': false,
+        }),
+        200,
+      );
+    });
+    addTearDown(api.close);
+    await pumpChat(tester, api: api, withDesktop: false);
+    expect(requests, isEmpty);
+    expect(find.text('Activity history'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('chat-control-trigger')));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(requests, isEmpty);
+    await tester.tap(find.text('Activity history'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(requests, isEmpty);
+    expect(
+      find.text(
+        'Activity history requires an authorized Dashboard connection.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Tool ended · Outcome unknown'), findsNothing);
+    expect(find.text('PRIVATE'), findsNothing);
+    await unmount(tester);
+  });
 
   testWidgets('T101 baseline: Markdown del asistente en el chat principal', (
     tester,

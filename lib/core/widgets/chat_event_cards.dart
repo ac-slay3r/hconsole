@@ -1377,6 +1377,7 @@ enum ChatTraceEventKind { reasoning, tool, skill }
 class ChatTraceEvent {
   final String id;
   final String label;
+  final String? toolCallId;
   String status; // running | completed | finished | failed | error
   final String emoji;
   final ChatTraceEventKind kind;
@@ -1398,6 +1399,7 @@ class ChatTraceEvent {
     required this.id,
     required this.label,
     required this.status,
+    this.toolCallId,
     this.emoji = '🔧',
     this.preview = '',
     this.kind = ChatTraceEventKind.tool,

@@ -76,6 +76,8 @@ class _CapturingRunApi extends ApiClient {
   Future<void> streamRunEvents(
     String runId, {
     String? profile,
+    int? lastEventId,
+    Future<void>? abortTrigger,
     required void Function(Map<String, dynamic> event) onEvent,
     required void Function() onDone,
     required void Function(String error) onError,
@@ -230,6 +232,7 @@ Future<void> _waitFor(bool Function() condition) async {
 }
 
 class _ApprovalRaceClient extends http.BaseClient {
+  Map<String, dynamic>? runStatus;
   final events = StreamController<List<int>>();
   final releaseA = Completer<void>();
   final releaseB = Completer<void>();
@@ -241,11 +244,16 @@ class _ApprovalRaceClient extends http.BaseClient {
     if (request.method == 'POST' && path == '/v1/runs') {
       return _response({'run_id': 'run_1'});
     }
+    if (request.method == 'GET' &&
+        path == '/v1/runs/run_1' &&
+        runStatus != null) {
+      return _response(runStatus!);
+    }
     if (request.method == 'GET' && path == '/v1/runs/run_1/events') {
       return http.StreamedResponse(
         events.stream,
         200,
-        headers: {'content-type': 'text/event-stream'},
+        headers: {'content-type': 'text/event-stream; charset=utf-8'},
       );
     }
     if (request.method == 'POST' && path == '/v1/runs/run_1/approval') {
@@ -751,7 +759,301 @@ Session _widgetSession() => const Session(
   cacheWriteTokens: 50,
 );
 
+ActiveChat _restActivityChat(_ApprovalRaceClient sse) {
+  final chat = ActiveChat(
+    compressionRestoreStore: testCompressionRestoreStore(),
+    connection: _conn(),
+    sessionId: 'sess-1',
+    sessionTitle: 'X',
+    notifications: null,
+    onTerminal: () {},
+    api: ApiClient(
+      baseUrl: 'http://127.0.0.1:8642',
+      apiKey: 'k',
+      httpClient: sse,
+    ),
+  );
+  addTearDown(sse.close);
+  addTearDown(chat.dispose);
+  return chat;
+}
+
 void main() {
+  group('REST activity projection', () {
+    test('commentary and stream reconcile with a receipt-only final', () async {
+      final sse = _ApprovalRaceClient();
+      final chat = _restActivityChat(sse);
+      await chat.send(fullText: 'activity', model: 'm', history: const []);
+      await _waitFor(() => chat.currentRunId == 'run_1');
+      sse.emit(const {
+        'event': 'message.delta',
+        'run_id': 'run_1',
+        'delta': 'Checking café',
+      });
+      const seal = {
+        'event': 'message.interim',
+        'run_id': 'run_1',
+        'text': 'Checking café',
+        'already_streamed': true,
+      };
+      sse.emit(seal);
+      sse.emit(seal);
+      sse.emit(const {
+        'event': 'message.interim',
+        'run_id': 'run_1',
+        'text': 'Reviewing results',
+        'already_streamed': false,
+      });
+      sse.emit(const {
+        'event': 'message.interim',
+        'run_id': 'wrong_run',
+        'text': 'Wrong run',
+      });
+      sse.emit(const {
+        'event': 'message.interim',
+        'run_id': 'run_1',
+        'text': 'Private classifier',
+        'role': 'reasoning',
+      });
+      sse.emit(const {
+        'event': 'message.delta',
+        'run_id': 'run_1',
+        'delta': 'Final details',
+      });
+      await _waitFor(() => chat.assistantContent.contains('Final details'));
+      expect(
+        chat.assistantContent,
+        'Checking café\n\nReviewing results\n\nFinal details',
+      );
+      sse.runStatus = const {
+        'run_id': 'run_1',
+        'status': 'completed',
+        'output': 'Reviewing results\n\nFinal details',
+      };
+      await sse.events.close();
+      await _waitFor(() => chat.state == ChatPipelineState.completed);
+      expect(
+        chat.assistantContent,
+        'Checking café\n\nReviewing results\n\nFinal details',
+      );
+    });
+
+    test('same-name calls pair by ID and REST duration is seconds', () async {
+      final sse = _ApprovalRaceClient();
+      final chat = _restActivityChat(sse);
+      await chat.send(fullText: 'activity', model: 'm', history: const []);
+      await _waitFor(() => chat.currentRunId == 'run_1');
+      for (final id in ['call-a', 'call-b']) {
+        sse.emit({
+          'event': 'tool.started',
+          'run_id': 'run_1',
+          'tool': 'read_file',
+          'tool_call_id': id,
+          'preview': 'Sensitive path',
+          'args': {'path': 'Secret path'},
+        });
+      }
+      const completion = {
+        'event': 'tool.completed',
+        'run_id': 'run_1',
+        'tool': 'read_file',
+        'tool_call_id': 'call-a',
+        'error': false,
+        'duration': 1.625,
+      };
+      sse.emit(completion);
+      sse.emit(completion);
+      sse.emit(const {
+        'event': 'tool.completed',
+        'run_id': 'run_1',
+        'tool': 'read_file',
+        'tool_call_id': 'unknown',
+        'error': true,
+        'duration_ms': 250,
+      });
+      await _waitFor(
+        () => chat.messages.any(
+          (m) => '${m[assistantActivityTraceKey]}'.contains('unknown'),
+        ),
+      );
+      final byId = {
+        for (final step in normalizeAssistantActivityTrace(
+          chat.messages.first[assistantActivityTraceKey],
+        ))
+          step['id']: step,
+      };
+      expect(byId['call-a']!['status'], 'completed');
+      expect(byId['call-b']!['status'], 'running');
+      expect(byId['unknown']!['status'], 'failed');
+      expect(
+        (byId['call-a']!['completed_at'] as num) -
+            (byId['call-a']!['timestamp'] as num),
+        1625,
+      );
+      expect(
+        (byId['unknown']!['completed_at'] as num) -
+            (byId['unknown']!['timestamp'] as num),
+        250,
+      );
+      expect(chat.trace.map((step) => step.status), [
+        'completed',
+        'running',
+        'failed',
+      ]);
+      expect(chat.trace.every((step) => step.preview.isEmpty), isTrue);
+      expect('$byId', isNot(contains('Secret path')));
+    });
+
+    test(
+      'a parent terminal leaves an unreported child outcome unknown',
+      () async {
+        final sse = _ApprovalRaceClient();
+        final chat = _restActivityChat(sse);
+        final lease = chat.acquireSubagentForegroundPresentation();
+        addTearDown(() => chat.releaseSubagentForegroundPresentation(lease));
+        await chat.send(fullText: 'activity', model: 'm', history: const []);
+        await _waitFor(() => chat.currentRunId == 'run_1');
+        sse.emit(const {
+          'event': 'subagent.start',
+          'run_id': 'run_1',
+          'subagent_id': 'unfinished',
+        });
+        await _waitFor(() => chat.subagentActivities.isNotEmpty);
+        sse.emit(const {
+          'event': 'run.completed',
+          'run_id': 'run_1',
+          'output': 'Done',
+        });
+        sse.emit(const {
+          'event': 'subagent.complete',
+          'run_id': 'run_1',
+          'subagent_id': 'unfinished',
+          'status': 'completed',
+        });
+        await _waitFor(() => chat.state == ChatPipelineState.completed);
+        expect(chat.activeSubagentCount, 0);
+        expect(chat.subagentActivities.single.phase.name, 'unknown');
+      },
+    );
+
+    for (final child in [true, false]) {
+      test(
+        child
+            ? 'child appears before completion'
+            : 'public commentary appears before completion',
+        () async {
+          final sse = _ApprovalRaceClient();
+          final chat = _restActivityChat(sse);
+          await chat.send(fullText: 'activity', model: 'm', history: const []);
+          await _waitFor(() => chat.currentRunId == 'run_1');
+          final lease = chat.acquireSubagentForegroundPresentation();
+          addTearDown(() => chat.releaseSubagentForegroundPresentation(lease));
+          if (child) {
+            sse.emit(const {
+              'event': 'subagent.start',
+              'run_id': 'wrong_run',
+              'subagent_id': 'wrong-turn',
+              'goal': 'Wrong turn',
+            });
+            sse.emit(const {
+              'event': 'subagent.start',
+              'subagent_id': 'missing-run',
+            });
+          } else {
+            sse.emit(const {
+              'event': 'message.interim',
+              'run_id': 'run_1',
+              'text': '<think>Private content</think>',
+            });
+          }
+          sse.emit(
+            child
+                ? const {
+                    'event': 'subagent.start',
+                    'run_id': 'run_1',
+                    'subagent_id': 'child-one',
+                    'goal': 'Public milestone',
+                  }
+                : const {
+                    'event': 'message.interim',
+                    'run_id': 'run_1',
+                    'text': 'Public commentary',
+                    'already_streamed': false,
+                  },
+          );
+          final parentToolSeen = chat.changes.firstWhere(
+            (e) =>
+                e == ActiveChatEvent.toolProgress &&
+                chat.trace.any((e) => e.id == 'read_file'),
+          );
+          sse.emit(const {
+            'event': 'tool.started',
+            'run_id': 'run_1',
+            'tool': 'read_file',
+          });
+          await parentToolSeen.timeout(const Duration(seconds: 3));
+          expect(chat.isStreaming, isTrue);
+          if (child) {
+            expect(chat.subagentAggregate.activeCount, 1);
+            expect(chat.subagentActivities.single.subagentId, 'child-one');
+            expect(
+              chat.canSteerSubagent(chat.subagentActivities.single),
+              isFalse,
+            );
+            final progress = chat.changes.firstWhere(
+              (e) => e == ActiveChatEvent.subagentActivity,
+            );
+            sse.emit(const {
+              'event': 'subagent.tool',
+              'run_id': 'run_1',
+              'subagent_id': 'child-one',
+              'tool_name': 'read_file',
+              'tool_count': 2,
+              'text': 'Private content',
+              'tool_preview': 'Private arguments',
+            });
+            await progress.timeout(const Duration(seconds: 3));
+            expect(
+              chat.subagentActivities.single.details.activeToolName,
+              'read_file',
+            );
+            expect(
+              chat.subagentActivities.single.details.activeToolPreview,
+              isNull,
+            );
+            expect(
+              chat.subagentActivities.single.details.detailPreview,
+              isNull,
+            );
+            final completed = chat.changes.firstWhere(
+              (e) => e == ActiveChatEvent.subagentActivity,
+            );
+            sse.emit(const {
+              'event': 'subagent.complete',
+              'run_id': 'run_1',
+              'subagent_id': 'child-one',
+              'status': 'completed',
+            });
+            await completed.timeout(const Duration(seconds: 3));
+            expect(chat.subagentAggregate.activeCount, 0);
+            expect(chat.subagentAggregate.terminalCount, 1);
+          } else {
+            expect(
+              chat.messages.any((m) => m['content'] == 'Public commentary'),
+              isTrue,
+            );
+            expect(
+              chat.messages.any(
+                (m) => '${m['content']}'.contains('Private content'),
+              ),
+              isFalse,
+            );
+          }
+        },
+      );
+    }
+  });
+
   group('desktop activity watchdog', () {
     testWidgets('B1 a 120 second foreground tool does not fail the turn', (
       tester,

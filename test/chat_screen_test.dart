@@ -19389,6 +19389,48 @@ void main() {
     },
   );
 
+  testWidgets('chat has no top reconnect banner during a prolonged loss', (
+    tester,
+  ) async {
+    const retainedReply = 'The previous reply stays visible.';
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: _UiRewindGateway(),
+      connection: _remoteConn('conn-no-top-reconnect-banner'),
+      messages: const [
+        {'role': 'assistant', 'content': retainedReply},
+      ],
+    );
+    // Exercise the screen at the transport-status boundary without waiting
+    // for wall-clock time or performing a real socket reconnect.
+    final status =
+        chat.transportStatusListenable as ValueNotifier<ChatTransportStatus>;
+    final since = DateTime.now().subtract(const Duration(minutes: 6));
+    const banner = ValueKey('chat-connection-recovery-row');
+    for (final state in [
+      ChatTransportState.offline,
+      ChatTransportState.reconnecting,
+    ]) {
+      status.value = ChatTransportStatus(state, disconnectedSince: since);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(banner), findsNothing);
+      expect(find.text(retainedReply), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget);
+    }
+
+    final reconnected = find.byKey(
+      const ValueKey('hermes-notice-chat-transport-reconnected'),
+    );
+    status.value = chat.transportStatus;
+    await tester.pump();
+    expect(reconnected, findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(reconnected, findsOneWidget);
+    expect(find.byKey(banner), findsNothing);
+  });
+
   testWidgets(
     'banner de auth Dashboard se cierra y reaparece cuando vuelve a exigirse',
     (tester) async {

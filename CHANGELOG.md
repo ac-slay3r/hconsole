@@ -3,6 +3,19 @@
 All notable public changes are documented here. Internal QA/profile artifacts
 are not releases.
 
+## hconsole 0.1.21 (4025) — private test candidate
+
+- Remove the persistent reconnect banner from chat. Keep send-retry feedback,
+  the Dashboard sign-in warning, and the brief recovery notice.
+- Finish Dashboard event replay before concurrent callers proceed. Resume REST
+  activity for the original run without resending the prompt, and surface
+  unrecoverable activity gaps separately from turn status.
+- Show public assistant updates, tool outcomes, and delegated activity when
+  supplied by Hermes.
+- Open or share recorded Activity History using a Dashboard connection authorized
+  for the exact session and profile. REST-only connections retain live activity
+  but do not grant session-history access. History is not retroactive or complete.
+
 ## hconsole 0.1.20 (4024) — private test candidate
 
 - Clear the chat connection warning after two seconds of healthy connectivity,

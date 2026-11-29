@@ -230,6 +230,17 @@ void main() {
         expect(receipt?.status, 'terminal');
         expect(receipt?.outcome, 'completed');
         expect(receipt?.output, fixtureReply);
+        if (Platform.environment['HCONSOLE_QA_REQUIRE_ACTIVITY_HISTORY'] ==
+            '1') {
+          final history = await client.readSessionActivityHistory(
+            sessionId: session.storedSessionId,
+            profile: 'default',
+          );
+          expect(
+            history.events.map((entry) => entry.label),
+            containsAllInOrder(['Turn started', 'Turn settled']),
+          );
+        }
       }
       expect(resumed.storedSessionId, session.storedSessionId);
       expect(

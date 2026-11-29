@@ -10,6 +10,7 @@ import '../../l10n/app_localizations.dart';
 import '../models/activity_snapshot.dart';
 import '../theme/app_theme.dart';
 import 'activity_pill.dart';
+import 'session_activity_history_view.dart';
 import 'activity_sections.dart';
 
 export 'activity_sections.dart'
@@ -45,6 +46,20 @@ class ActivityPanelBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final tasks = snapshot.showTasks ? snapshot.tasks : null;
     final children = <Widget>[
+      if (actions.openHistory case final open?)
+        TextButton.icon(
+          onPressed: open,
+          icon: const Icon(Icons.history_rounded, size: 18),
+          label: const Text(SessionActivityHistoryView.title),
+        ),
+      if (snapshot.turnActive && snapshot.turnActivityGap)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+            'Some activity events were missed. This view may be incomplete.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ),
       if (tasks != null) ActivityTasksSection(tasks: tasks),
       if (snapshot.turnActive)
         ActivityNowSection(snapshot: snapshot, now: now, sectionKey: nowKey),

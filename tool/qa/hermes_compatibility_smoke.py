@@ -336,6 +336,8 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
                         credential["HCONSOLE_QA_REQUIRE_IDEMPOTENCY"] = "1"
                     if mode == 'shared':
                         credential['HCONSOLE_QA_SHARED_DASHBOARD'] = '1'
+                        if args.require_activity_history:
+                            credential['HCONSOLE_QA_REQUIRE_ACTIVITY_HISTORY'] = '1'
                 client_mode = 'dashboard' if mode == 'shared' else mode
                 with managed_process(
                     [*command, "--name", '^Dashboard: authenticated' if mode == 'shared' else f"^{mode.title()}"], cwd=REPO,
@@ -364,6 +366,8 @@ def main():
                         help='Run only this surface (repeatable; defaults to all)')
     parser.add_argument("--require-dashboard-idempotency", action="store_true",
                         help="Require client_turn_id submission instead of the compatibility turn")
+    parser.add_argument('--require-activity-history', action='store_true',
+                        help='Read the shared Dashboard turn from its durable activity journal')
     args = parser.parse_args()
     if args.require_dashboard_idempotency and args.surface and 'dashboard' not in args.surface:
         parser.error('--require-dashboard-idempotency requires the standalone Dashboard surface')

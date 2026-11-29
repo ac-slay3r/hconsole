@@ -185,6 +185,7 @@ final class ActivitySnapshot {
     this.headline,
     this.waitingForUser = false,
     this.noActivityHint = false,
+    this.turnActivityGap = false,
     this.current,
     this.done = const [],
     this.tasks,
@@ -216,6 +217,7 @@ final class ActivitySnapshot {
   /// Cinco minutos sin actividad del runtime: la acción cede su sitio a
   /// «Sigo trabajando».
   final bool noActivityHint;
+  final bool turnActivityGap;
 
   /// Paso en curso, con su detalle.
   final ActivityStep? current;
@@ -282,6 +284,7 @@ final class ActivitySnapshot {
           headline == other.headline &&
           waitingForUser == other.waitingForUser &&
           noActivityHint == other.noActivityHint &&
+          turnActivityGap == other.turnActivityGap &&
           _stepEquals(current, other.current) &&
           _listEqualsBy(done, other.done, _stepEquals) &&
           _taskListEquals(tasks, other.tasks) &&
@@ -303,6 +306,7 @@ final class ActivitySnapshot {
     headline,
     waitingForUser,
     noActivityHint,
+    turnActivityGap,
     _stepHash(current),
     _listHashBy(done, _stepHash),
     _taskListHash(tasks),
@@ -324,6 +328,7 @@ final class ActivitySnapshot {
     headline: headline,
     waitingForUser: waitingForUser,
     noActivityHint: noActivityHint,
+    turnActivityGap: turnActivityGap,
     current: current,
     done: done,
     tasks: tasks,
@@ -354,6 +359,7 @@ final class ActivitySnapshot {
     headline: headline ?? this.headline,
     waitingForUser: waitingForUser ?? this.waitingForUser,
     noActivityHint: noActivityHint ?? this.noActivityHint,
+    turnActivityGap: turnActivityGap,
     current: current ?? this.current,
     done: done ?? this.done,
     tasks: tasks ?? this.tasks,

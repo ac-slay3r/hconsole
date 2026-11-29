@@ -29,6 +29,7 @@ class ActivityPanelActions {
     this.goalDetails,
     this.openSubagent,
     this.dismissSubagents,
+    this.openHistory,
   });
 
   static const ActivityPanelActions none = ActivityPanelActions();
@@ -51,6 +52,7 @@ class ActivityPanelActions {
   /// subagente; `null` = el primero.
   final void Function(SubagentActivity? activity)? openSubagent;
   final VoidCallback? dismissSubagents;
+  final VoidCallback? openHistory;
 }
 
 String _lang(BuildContext context) =>

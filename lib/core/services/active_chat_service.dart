@@ -44,6 +44,7 @@ import '../models/home_widget_snapshot.dart';
 import '../models/interactive_prompt.dart';
 import '../models/prepared_turn.dart';
 import '../models/session_activity.dart';
+import '../models/session_activity_history.dart';
 import '../models/session_artifact.dart';
 import '../models/subagent_activity.dart';
 import '../models/transcript_privacy_state.dart';
@@ -4361,6 +4362,8 @@ class ActiveChat {
   int _desktopInterimSerial = 0;
   int _localTranscriptProjectionSerial = 0;
   String? _pendingDesktopInterimKey;
+  (int, String)? _restInterimRun;
+  final Set<String> _restInterimSegments = {};
   final _AssistantNarrationProjection _assistantNarration =
       _AssistantNarrationProjection();
   int _desktopSessionEpoch = 0;
@@ -6536,6 +6539,8 @@ class ActiveChat {
       _subagentPublicEligibleKeys.clear();
       _subagentControlAuthority.clear();
       _pendingSubagentInterrupts.clear();
+      final runId = currentRunId;
+      if (runId != null) _publishRestSubagents(_restSubagentScope(runId));
     }
     return token;
   }
@@ -8033,6 +8038,51 @@ class ActiveChat {
   String get serverSessionId =>
       _desktopStoredSessionId ?? _serverSessionOverride ?? sessionId;
 
+  ({String sessionId, String profile})? activityHistoryScope(Session route) {
+    final profile = _sessionProfileOwner;
+    if (_disposed ||
+        _desktopStoredSessionKnownMissing ||
+        profile == null ||
+        route.id != sessionId) {
+      return null;
+    }
+    final stored = _desktopStoredSessionId;
+    final createdHere = stored != null && stored == _createdDraftSessionId;
+    // A preference-derived owner can route live chat, but does not identify a
+    // history target. Require the route's owner or this chat's create binding.
+    if (route.profile != profile && !(route.profile == null && createdHere)) {
+      return null;
+    }
+    if (stored != null) return (sessionId: stored, profile: profile);
+    if (route.isUnpersistedMobileDraft || serverSessionId != route.id) {
+      return null;
+    }
+    return (sessionId: route.id, profile: profile);
+  }
+
+  /// Capture the exact scope for one open view; never take a cursor from one
+  /// transport to another or use a history read to attach a runtime.
+  Future<SessionActivityHistoryPage> Function(String? cursor)
+  activityHistoryReader(Session route, bool Function() isOpen) {
+    final scope = activityHistoryScope(route);
+    final desktop = _desktopGateway;
+    bool current() => isOpen() && activityHistoryScope(route) == scope;
+    return (cursor) async {
+      if (scope == null || desktop is! TuiGatewayClient || !current()) {
+        return SessionActivityHistoryPage.unavailable;
+      }
+      // Independent Dashboard auth is required even if this chat streams live
+      // via REST. The history RPC checks the exact profile and session.
+      final page = await desktop.readSessionActivityHistory(
+        sessionId: scope.sessionId,
+        profile: scope.profile,
+        cursor: cursor,
+        stillCurrent: current,
+      );
+      return current() ? page : SessionActivityHistoryPage.unavailable;
+    };
+  }
+
   /// Reads the same persisted session snapshot used by Session Details.
   ///
   /// This is intentionally on-demand (screen attach / terminal event / context
@@ -8207,6 +8257,10 @@ class ActiveChat {
 
   bool _deliveryUnresolved = false;
   bool _restRunPending = false;
+  int? _restRunActivityGapEpoch;
+
+  /// The current live REST turn is missing part of its event sequence.
+  bool get restRunActivityGap => _restRunActivityGapEpoch == _turnEpoch;
   final Set<String> _unresolvedRestReceipts = {};
   final Map<String, Future<PreparedTurn>> _restReceiptRecoveries = {};
   bool get _restSubmissionBlocked =>
@@ -19444,7 +19498,7 @@ class ActiveChat {
         _upsertRunTool({
           'tool': payload['name'] ?? payload['tool'] ?? payload['tool_id'],
           'preview': payload['preview'] ?? payload['input'] ?? '',
-          'error': payload['error'] != null || payload['status'] == 'error',
+          'error': _toolEventFailed(payload),
         }, running: false);
         _upsertAssistantToolActivity(payload, running: false, startsNew: false);
         _emit(ActiveChatEvent.toolProgress);
@@ -20632,13 +20686,15 @@ class ActiveChat {
       activityIndex = activity.lastIndexWhere(
         (step) =>
             (step['kind'] == 'tool' || step['kind'] == 'skill') &&
+            (id == null || id.isEmpty || step['id'] == null) &&
             step['label'] == label &&
             step['status'] == 'running',
       );
     }
+    if (startsNew && activityIndex >= 0) return;
     final status = running
         ? 'running'
-        : payload['error'] != null || payload['status'] == 'error'
+        : _toolEventFailed(payload)
         ? 'failed'
         : 'completed';
     // Detalle SEGURO para la pastilla/el panel (ejecutable, nombre de archivo,
@@ -20646,17 +20702,18 @@ class ActiveChat {
     // trae además `duration_s`, con lo que el «Hecho» del panel mide de verdad.
     final detail = activityToolDetail(label, payload['args']);
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final durationS = payload['duration_s'];
+    final durationS = _toolDurationSeconds(payload);
     if (activityIndex >= 0) {
       final previous = activity[activityIndex];
       final startedMs = previous['timestamp'];
       final completedAt = running
           ? null
-          : (startedMs is num && durationS is num && durationS.isFinite
+          : (startedMs is num && durationS != null
                 ? startedMs.round() + (durationS * 1000).round()
                 : nowMs);
       activity[activityIndex] = {
         ...previous,
+        if (id != null && id.isNotEmpty) 'id': id,
         'label': label,
         'status': status,
         if (detail != null && previous['detail'] == null) 'detail': detail,
@@ -20670,11 +20727,10 @@ class ActiveChat {
         if (id != null && id.isNotEmpty) 'id': id,
         'detail': ?detail,
         // Un fin sin inicio visto solo se mide si el gateway trae la duración.
-        'timestamp': !running && durationS is num && durationS.isFinite
+        'timestamp': !running && durationS != null
             ? nowMs - (durationS * 1000).round()
             : nowMs,
-        if (!running && durationS is num && durationS.isFinite)
-          'completed_at': nowMs,
+        if (!running && durationS != null) 'completed_at': nowMs,
       });
     }
     _messages[index] = {...message, assistantActivityTraceKey: activity};
@@ -20790,6 +20846,7 @@ class ActiveChat {
   String _settleDesktopInterim(
     String finalText, {
     required bool responsePreviewed,
+    bool alreadyMerged = false,
   }) {
     final key = _pendingDesktopInterimKey;
     _pendingDesktopInterimKey = null;
@@ -20819,13 +20876,16 @@ class ActiveChat {
         (message['_desktopPreserveInterimOnDelta'] == true ||
             message['_desktopInterimWasPreserved'] == true);
     final currentText = ((message['content'] as String?) ?? '').trim();
-    final settledText = preserveInterim
+    final settledText = alreadyMerged
+        ? finalText
+        : preserveInterim
         ? currentText.startsWith(interimBlock) &&
                   currentText.endsWith(trimmedFinal)
               ? currentText
               : '$interimBlock\n\n$trimmedFinal'
         : '$head$finalText';
     final streamFinalTail =
+        !alreadyMerged &&
         currentText == interimBlock &&
         trimmedFinal.startsWith(interimText) &&
         trimmedFinal.length > interimText.length;
@@ -20911,37 +20971,7 @@ class ActiveChat {
       _emit(ActiveChatEvent.connected);
       // SSE silence and EOF are transport signals, not execution outcomes.
       _armActivityWatchdog();
-      var recovering = false;
-      var terminalSeen = false;
-      void reconcile() {
-        if (recovering ||
-            terminalSeen ||
-            !_canRecoverTurn(turnEpoch) ||
-            !_restRunPending) {
-          return;
-        }
-        recovering = true;
-        unawaited(_reconcileRestRun(turnEpoch, runId, profile));
-      }
-
-      _api.streamRunEvents(
-        runId,
-        profile: profile,
-        onEvent: (event) {
-          if (!terminalSeen &&
-              _isCurrentEpoch(turnEpoch) &&
-              (!event.containsKey('run_id') || event['run_id'] == runId)) {
-            terminalSeen = const {
-              'run.completed',
-              'run.failed',
-              'run.cancelled',
-            }.contains(event['event']);
-            _onRunEvent(event);
-          }
-        },
-        onDone: reconcile,
-        onError: (_) => reconcile(),
-      );
+      unawaited(_followRestRun(attemptApi, turnEpoch, runId, profile));
       return true;
     } on RunStartRejected catch (error) {
       if (!_isCurrentEpoch(turnEpoch)) return false;
@@ -20954,6 +20984,116 @@ class ActiveChat {
       if (!_isCurrentEpoch(turnEpoch)) return false;
       _reportUnresolvedDelivery();
       return false;
+    }
+  }
+
+  Future<void> _followRestRun(
+    ApiClient api,
+    int turnEpoch,
+    String runId,
+    String profile,
+  ) async {
+    bool stillCurrent() =>
+        _canRecoverTurn(turnEpoch) && currentRunId == runId && _restRunPending;
+    if (!stillCurrent()) return;
+    final invalidated = _turnEpochInvalidated.future;
+    int? lastSequence;
+    var terminalSeen = false;
+    const retryDelays = [
+      Duration(milliseconds: 250),
+      Duration(milliseconds: 500),
+    ];
+    void noteGap() {
+      if (restRunActivityGap) return;
+      _restRunActivityGapEpoch = turnEpoch;
+      _emit(ActiveChatEvent.toolProgress);
+    }
+
+    for (var attempt = 0; stillCurrent() && !terminalSeen; attempt++) {
+      final requestedSequence = lastSequence;
+      final closeStream = Completer<void>();
+      void close() {
+        if (!closeStream.isCompleted) closeStream.complete();
+      }
+
+      // Bound silence on a reattached stream, not total time spent making
+      // progress. Keepalives, duplicates and rejected records don't count.
+      Timer? replayDeadline;
+      void refreshReplayDeadline() {
+        if (requestedSequence == null) return;
+        replayDeadline?.cancel();
+        replayDeadline = Timer(const Duration(seconds: 5), close);
+      }
+
+      refreshReplayDeadline();
+      await api.streamRunEvents(
+        runId,
+        profile: profile,
+        lastEventId: requestedSequence,
+        abortTrigger: Future.any([invalidated, closeStream.future]),
+        onEvent: (event) {
+          if (!stillCurrent() ||
+              closeStream.isCompleted ||
+              terminalSeen ||
+              (event.containsKey('run_id') && event['run_id'] != runId)) {
+            return;
+          }
+          final type = event['event'];
+          if (type is! String || type.isEmpty) return;
+          if (type == 'replay.truncated') {
+            // This is an advisory, not a sequenced record or run terminal.
+            final oldest = event['oldest_retained_seq'];
+            final requested = event['requested_seq'];
+            if (oldest is int &&
+                oldest > 0 &&
+                (requestedSequence == null
+                    ? requested == null
+                    : requested is int && requested == requestedSequence) &&
+                oldest - 1 > (lastSequence ?? -1)) {
+              noteGap();
+            }
+            return;
+          }
+          final sequence = event['seq'];
+          if (sequence is int && sequence >= 0) {
+            final previous = lastSequence ?? -1;
+            if (sequence <= previous) return;
+            if (sequence > previous + 1) noteGap();
+            lastSequence = sequence;
+            refreshReplayDeadline();
+          } else if (requestedSequence != null || event.containsKey('seq')) {
+            // A server that ignored Last-Event-ID might replay old frames.
+            // Without a sequence we cannot distinguish them from new data.
+            return;
+          }
+          terminalSeen = const {
+            'run.completed',
+            'run.failed',
+            'run.cancelled',
+          }.contains(type);
+          if (terminalSeen) close();
+          _onRunEvent(event);
+        },
+        onDone: () {},
+        onError: (_) {},
+      );
+      replayDeadline?.cancel();
+      close();
+      if (!stillCurrent() || terminalSeen) return;
+      // Do not reattach on legacy streams with no verified replay cursor.
+      if (lastSequence == null || attempt == retryDelays.length) break;
+      if (!await _waitForTerminalReconcileDelay(
+        retryDelays[attempt],
+        invalidated,
+      )) {
+        return;
+      }
+    }
+    if (stillCurrent() && !terminalSeen) {
+      // A receipt can settle execution, but cannot prove we saw the full tail
+      // of a sequenced stream. Keep that activity gap even after settlement.
+      if (lastSequence != null) noteGap();
+      await _reconcileRestRun(turnEpoch, runId, profile);
     }
   }
 
@@ -22640,7 +22780,11 @@ class ActiveChat {
     // SSE se cierre del todo. Si no, un `message.delta` tardío reprogramaría el
     // flush que hace `state = streaming` y resucitaría el estado "respondiendo"
     // (STOP + spinner) pese a estar ya cancelado/fallado.
-    if (_runTerminal) return;
+    if (_runTerminal || _disposed) return;
+    final eventRunId = event['run_id'];
+    if (event.containsKey('run_id') && eventRunId != currentRunId) return;
+    final exactRestRun =
+        _restRunPending && eventRunId is String && eventRunId == currentRunId;
     final type = (event['event'] ?? '').toString();
     _observeRuntimeActivity();
     switch (type) {
@@ -22649,7 +22793,19 @@ class ActiveChat {
           _streamingConfirmed = true;
           ConnectionManager.markStreamingSupported(connection.id);
         }
+        if (_restInterimRun == (_turnEpoch, currentRunId)) {
+          _prepareDesktopPostInterimSegment();
+        }
         _enqueueToken((event['delta'] ?? '').toString());
+      case 'message.interim':
+        if (exactRestRun) _acceptRestInterim(eventRunId, event);
+      case 'subagent.spawn_requested':
+      case 'subagent.start':
+      case 'subagent.thinking':
+      case 'subagent.tool':
+      case 'subagent.progress':
+      case 'subagent.complete':
+        if (exactRestRun) _acceptRestSubagent(eventRunId, type, event);
       case 'reasoning.delta':
       case 'thinking.delta':
         final delta = event['text'] ?? event['delta'];
@@ -22664,18 +22820,9 @@ class ActiveChat {
           _emit(ActiveChatEvent.toolProgress);
         }
       case 'tool.started':
-        _flushTokenBuffer();
-        state = ChatPipelineState.executing;
-        _trackVoiceToolEvent(event, running: true, startsNew: true);
-        _upsertRunTool(event, running: true);
-        _upsertAssistantToolActivity(event, running: true, startsNew: true);
-        _emit(ActiveChatEvent.toolProgress);
       case 'tool.completed':
-        _flushTokenBuffer();
-        _trackVoiceToolEvent(event, running: false, startsNew: false);
-        _upsertRunTool(event, running: false);
-        _upsertAssistantToolActivity(event, running: false, startsNew: false);
-        _emit(ActiveChatEvent.toolProgress);
+      case 'tool.failed':
+        _acceptRestTool(type, event);
       case 'approval.request':
         _flushTokenBuffer();
         _handleApprovalRequest(event);
@@ -22706,32 +22853,226 @@ class ActiveChat {
     }
   }
 
-  /// Adapta un evento tool.started/tool.completed del run a una línea de trace.
-  void _upsertRunTool(Map<String, dynamic> event, {required bool running}) {
-    final tool = (event['tool'] ?? 'herramienta').toString();
-    final failed = event['error'] == true;
-    final status = running ? 'running' : (failed ? 'failed' : 'completed');
-    // Empareja con la última línea abierta de esa herramienta, o crea una nueva.
-    final idx = trace.lastIndexWhere(
-      (e) => e.id == tool && !e.isDone && !e.isFailed,
+  void _acceptRestInterim(String runId, Map<String, dynamic> event) {
+    final rawText = event['text'];
+    if (rawText is! String ||
+        (event.containsKey('role') && event['role'] != 'assistant') ||
+        !_isNarrableDesktopAssistantPayload('message.interim', event)) {
+      return;
+    }
+    final text = streamingPublicAssistantText(rawText).trim();
+    if (text.isEmpty) return;
+    final run = (_turnEpoch, runId);
+    if (_restInterimRun != run) {
+      _restInterimRun = run;
+      _restInterimSegments.clear();
+    }
+    // The seal replaces the current streamed segment when the public text was
+    // already delivered as deltas. Repeated seals must not append another one.
+    if (!_restInterimSegments.add(text)) return;
+    _sealDesktopInterim({'text': text}, narratable: true);
+  }
+
+  String? _settleRestInterim(String? finalOutput) {
+    if (_restInterimRun != (_turnEpoch, currentRunId)) return finalOutput;
+    _restInterimRun = null;
+    final segments = _restInterimSegments.toList();
+    _restInterimSegments.clear();
+    if (finalOutput == null) {
+      _pendingDesktopInterimKey = null;
+      return null; // Preserve what the stream actually delivered.
+    }
+    // Final output may repeat some or all of the commentary. Preserve earlier
+    // sealed public segments and let the authoritative final own the overlap.
+    var firstCovered = segments.length;
+    for (var i = 0; i < segments.length; ++i) {
+      final suffix = segments.skip(i).join('\n\n');
+      if (finalOutput.startsWith(suffix)) {
+        firstCovered = i;
+        break;
+      }
+    }
+    return _settleDesktopInterim(
+      [...segments.take(firstCovered), finalOutput].join('\n\n'),
+      responsePreviewed: true,
+      alreadyMerged: true,
     );
+  }
+
+  SubagentActivityScope _restSubagentScope(String runId) =>
+      _subagentScope('rest-run:$runId');
+
+  static final _restToolNamePattern = RegExp(r'^[a-zA-Z0-9_.:-]{1,128}$');
+
+  void _acceptRestSubagent(
+    String runId,
+    String type,
+    Map<String, dynamic> frame,
+  ) {
+    final scope = _restSubagentScope(runId);
+    final toolName = frame['tool_name'];
+    // Project structure only. Older run streams also send preview, goal,
+    // summary, output_tail and file names; none is needed for public activity.
+    final event = SubagentActivityEvent.tryParseNative(
+      type: type,
+      scope: scope,
+      payload: {
+        for (final key in const [
+          'subagent_id',
+          'delegation_id',
+          'child_session_id',
+          'parent_id',
+          'depth',
+          'task_count',
+          'task_index',
+          'tool_count',
+          'duration_seconds',
+          'status',
+          'event_id',
+          'event_revision',
+        ])
+          if (frame.containsKey(key)) key: frame[key],
+        if (toolName is String && _restToolNamePattern.hasMatch(toolName))
+          'tool_name': toolName,
+        'accepting_steer': false,
+      },
+      eventRevision: frame['seq'] is int ? frame['seq'] as int : null,
+    );
+    // A delegation ID can cover several children. Do not upsert a single
+    // apparent child using only the shared delegation identity.
+    if (event == null ||
+        (event.subagentId == null && event.childSessionId == null) ||
+        !_reduceSubagentActivity(event)) {
+      return;
+    }
+    _publishRestSubagents(scope);
+    _emit(ActiveChatEvent.subagentActivity);
+  }
+
+  void _publishRestSubagents(SubagentActivityScope scope) {
+    final current = _subagentActivities;
+    if (!_subagentForegroundPresentationLeased || current?.scope != scope) {
+      return;
+    }
+    _subagentPublicEligibleKeys.addAll(current!.entries.keys);
+    _subagentPresentationState = _SubagentPresentationState.foregroundCurrent;
+    // Deliberately never grant Dashboard child control from REST evidence.
+    _refreshCurrentSubagentPublicProjection();
+  }
+
+  void _settleRestSubagents() {
+    final runId = currentRunId;
+    final current = _subagentActivities;
+    if (runId == null || current?.scope != _restSubagentScope(runId)) return;
+    if (current!.activities.every((activity) => activity.isTerminal)) return;
+    // The parent terminal stops this run's feed, not necessarily its children.
+    // Retain a neutral card rather than inventing success or a running task.
+    _rememberSubagentHistoricalEvidence(current);
+    _subagentActivities = SubagentActivityState.withEntries(current.scope, {
+      for (final activity in current.activities)
+        if (activity.isTerminal) activity.key: activity,
+    });
+    _subagentMutationGeneration += 1;
+    _refreshCurrentSubagentPublicProjection();
+  }
+
+  void _acceptRestTool(String type, Map<String, dynamic> frame) {
+    final name = frame['tool'] ?? frame['tool_name'];
+    if (name is! String || !_restToolNamePattern.hasMatch(name)) return;
+    final running = type == 'tool.started';
+    final callId = _activityToolCallId(frame);
+    if (callId != null &&
+        trace.any(
+          (step) =>
+              step.toolCallId == callId &&
+              (running || step.isDone || step.isFailed),
+        )) {
+      return;
+    }
+    final durationSeconds = _toolDurationSeconds(frame);
+    final event = <String, dynamic>{
+      'tool': name,
+      'tool_call_id': ?callId,
+      'error': type == 'tool.failed' || _toolEventFailed(frame),
+      'duration_s': ?durationSeconds,
+    };
+    _flushTokenBuffer();
+    if (running) state = ChatPipelineState.executing;
+    _trackVoiceToolEvent(event, running: running, startsNew: running);
+    _upsertRunTool(event, running: running);
+    _upsertAssistantToolActivity(event, running: running, startsNew: running);
+    _emit(ActiveChatEvent.toolProgress);
+  }
+
+  static bool _toolEventFailed(Map<String, dynamic> event) {
+    final error = event['error'];
+    return (error != null && error != false) ||
+        const {'failed', 'error'}.contains(event['status']);
+  }
+
+  static double? _toolDurationSeconds(Map<String, dynamic> event) {
+    for (final key in const ['duration_s', 'duration', 'duration_ms']) {
+      final value = event[key];
+      if (value is num &&
+          value.isFinite &&
+          value >= 0 &&
+          value <= (key == 'duration_ms' ? 604800000 : 604800)) {
+        return key == 'duration_ms' ? value / 1000 : value.toDouble();
+      }
+    }
+    return null;
+  }
+
+  void _upsertRunTool(Map<String, dynamic> event, {required bool running}) {
+    final tool = (event['tool'] ?? 'Tool').toString();
+    final callId = _activityToolCallId(event);
+    final failed = _toolEventFailed(event);
+    final status = running ? 'running' : (failed ? 'failed' : 'completed');
+    final idx = callId == null
+        ? trace.lastIndexWhere(
+            (e) =>
+                e.toolCallId == null &&
+                e.id == tool &&
+                !e.isDone &&
+                !e.isFailed,
+          )
+        : trace.lastIndexWhere((e) => e.toolCallId == callId);
+    if (idx >= 0 && running && callId != null) return;
+    final durationSeconds = _toolDurationSeconds(event);
+    final duration = durationSeconds == null
+        ? null
+        : Duration(milliseconds: (durationSeconds * 1000).round());
     if (!running && idx >= 0) {
-      trace[idx].status = status;
+      final previous = trace[idx];
+      trace[idx] = ChatTraceEvent(
+        id: previous.id,
+        label: previous.label,
+        status: status,
+        toolCallId: previous.toolCallId,
+        preview: previous.preview,
+        startedAt: previous.startedAt,
+        duration: duration ?? previous.duration,
+      );
     } else {
-      // `preview` (el argumento real: query, ruta…) viaja en tool.started y se
-      // conserva solo para la tarjeta técnica. Voz clasifica el NOMBRE del tool
-      // y jamás consume este campo porque puede contener rutas o secretos.
-      final preview = (event['preview'] ?? '').toString();
       trace.add(
         ChatTraceEvent(
           id: tool,
           label: tool,
           status: status,
-          emoji: '🔧',
-          preview: preview,
+          toolCallId: callId,
+          preview: (event['preview'] ?? '').toString(),
+          duration: duration,
         ),
       );
     }
+  }
+
+  static String? _activityToolCallId(Map<String, dynamic> event) {
+    final rawId = event['tool_call_id'] ?? event['call_id'] ?? event['id'];
+    if (rawId is! String || rawId.length > 256 || rawId.trim().isEmpty) {
+      return null;
+    }
+    return rawId.trim();
   }
 
   void _trackVoiceToolEvent(
@@ -22752,7 +23093,8 @@ class ActiveChat {
         : _activeVoiceTools.lastIndexWhere((tool) => tool.callId == callId);
     if (openIndex < 0 && !startsNew) {
       openIndex = _activeVoiceTools.lastIndexWhere(
-        (tool) => tool.label == label,
+        (tool) =>
+            tool.label == label && (callId == null || tool.callId == null),
       );
     }
     if (!running) {
@@ -23944,7 +24286,7 @@ class ActiveChat {
         : invocationPublicOutput;
     _pendingAuthoritativeTerminalEpoch = null;
     _pendingAuthoritativeTerminalOutput = null;
-    final settledFinalOutput = publicFinalOutput?.isNotEmpty == true
+    var settledFinalOutput = publicFinalOutput?.isNotEmpty == true
         ? publicFinalOutput
         : null;
     _observeFirstResponseContent(settledFinalOutput);
@@ -23967,6 +24309,10 @@ class ActiveChat {
     }
     if (!_isCurrentEpoch(completingEpoch)) return;
     _flushTokenBuffer();
+    if (restExecutionConfirmed) {
+      settledFinalOutput = _settleRestInterim(settledFinalOutput);
+      _settleRestSubagents();
+    }
     _settleAssistantActivity(invocationReasoning);
     if (pendingApproval != null) {
       _cancelApprovalNotification(pendingApproval!, terminal: true);
@@ -24663,6 +25009,7 @@ class ActiveChat {
     _clearDesktopCompactingIndicator();
     _messageLoadEpoch += 1;
     _runTerminal = true;
+    _settleRestSubagents();
     _desktopTurnStartedAt = null;
     _turnSubmittedAtMs = null;
     _activityWatchdogTimer?.cancel();
@@ -25458,6 +25805,7 @@ class ActiveChat {
     _clearDesktopCompactingIndicator();
     _messageLoadEpoch += 1;
     _runTerminal = true;
+    _settleRestSubagents();
     _desktopTurnStartedAt = null;
     _turnSubmittedAtMs = null;
     _activityWatchdogTimer?.cancel();

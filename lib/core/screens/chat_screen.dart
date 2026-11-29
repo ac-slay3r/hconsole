@@ -182,6 +182,7 @@ import '../design/modal.dart'
     show showHermesDialog, HermesDialogAction, HermesDialogActionStyle;
 import 'subagent_detail_screen.dart' show SubagentTranscriptPage;
 import '../widgets/activity_panel.dart';
+import '../widgets/session_activity_history_view.dart';
 import '../widgets/activity_task_linger.dart';
 import '../widgets/compaction_dock.dart';
 import '../widgets/platform_setup_commands.dart';
@@ -1006,6 +1007,7 @@ enum _ChatControlAction {
   permissions,
   refresh,
   artifacts,
+  activityHistory,
   details,
   cron,
   recovery,
@@ -5080,6 +5082,7 @@ class _ChatScreenState extends State<ChatScreen>
       headline: turnActive ? _traceHeadline() : null,
       waitingForUser: turnActive && _turnWaitsForUser,
       noActivityHint: turnActive && _chat.noActivityHint,
+      turnActivityGap: turnActive && _chat.restRunActivityGap,
       current: steps.current,
       done: steps.done,
       tasks: _chat.agentTasks,
@@ -5142,6 +5145,7 @@ class _ChatScreenState extends State<ChatScreen>
       },
       openSubagent: _subagentController.open,
       dismissSubagents: _dismissSubagentPill,
+      openHistory: _openActivityHistory,
     );
     _activityActionCapabilities = capabilities;
     return _activityActions = actions;
@@ -9075,6 +9079,38 @@ class _ChatScreenState extends State<ChatScreen>
         state != DesktopGatewayCapabilityState.invalid;
   }
 
+  void _openActivityHistory() {
+    final chat = _chat;
+    final session = widget.session;
+    final scope = chat.activityHistoryScope(session);
+    final connection = widget.connection;
+    final revision = context
+        .findAncestorStateOfType<HermesAppState>()
+        ?.connManager
+        .connectionRevisionFor(connection.id);
+    final openedRevision = revision?.value;
+    bool current() =>
+        mounted &&
+        identical(chat, _chat) &&
+        identical(connection, widget.connection) &&
+        revision?.value == openedRevision &&
+        session.id == widget.session.id &&
+        session.profile == widget.session.profile &&
+        scope == chat.activityHistoryScope(widget.session);
+    late final MaterialPageRoute<void> route;
+    bool open() => current() && route.isActive;
+    final readPage = chat.activityHistoryReader(session, open);
+    route = MaterialPageRoute<void>(
+      builder: (_) => SessionActivityHistoryView(
+        readPage: readPage,
+        isCurrentScope: open,
+        scopeChanges: chat.changes,
+        connectionRevision: revision,
+      ),
+    );
+    unawaited(Navigator.of(context).push(route));
+  }
+
   Future<void> _showChatControlSheet() async {
     final strings = Strings.of(context);
     final policy = context
@@ -9121,6 +9157,7 @@ class _ChatScreenState extends State<ChatScreen>
           onPermissions: () => select(_ChatControlAction.permissions),
           onRefresh: () => select(_ChatControlAction.refresh),
           onArtifacts: () => select(_ChatControlAction.artifacts),
+          onActivityHistory: () => select(_ChatControlAction.activityHistory),
           onDetails: () => select(_ChatControlAction.details),
           onCron: () => select(_ChatControlAction.cron),
           onRecovery:
@@ -9148,6 +9185,8 @@ class _ChatScreenState extends State<ChatScreen>
         unawaited(_fetchMessages());
       case _ChatControlAction.artifacts:
         unawaited(_showSessionArtifacts());
+      case _ChatControlAction.activityHistory:
+        _openActivityHistory();
       case _ChatControlAction.details:
         _showSessionDetails();
       case _ChatControlAction.cron:
@@ -10474,6 +10513,7 @@ class _ChatScreenState extends State<ChatScreen>
                               final authOccurrence =
                                   chat.dashboardAuthOccurrence;
                               return ChatConnectionRecoveryRow(
+                                showStatusRow: false,
                                 status: status,
                                 activeTurn: _chat.isStreaming,
                                 authRequired: _chat.dashboardAuthRequired,

@@ -1327,6 +1327,8 @@ class _RestFallbackApiClient extends ApiClient {
   Future<void> streamRunEvents(
     String runId, {
     String? profile,
+    int? lastEventId,
+    Future<void>? abortTrigger,
     required void Function(Map<String, dynamic> event) onEvent,
     required void Function() onDone,
     required void Function(String error) onError,
