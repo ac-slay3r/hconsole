@@ -3,6 +3,12 @@
 All notable public changes are documented here. Internal QA/profile artifacts
 are not releases.
 
+## hconsole 0.1.20 (4024) — private test candidate
+
+- Clear the chat connection warning after two seconds of healthy connectivity,
+  even while chat updates are repainting the screen.
+- This does not change socket reconnect behavior or live activity reporting.
+
 ## Daeroh 0.1.19 (4023) — private source candidate
 
 - Keep queued messages when leaving Chat and returning while a reply is still
