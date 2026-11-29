@@ -165,6 +165,9 @@ Widget _recoveryHarness({
   required bool activeTurn,
   bool authRequired = false,
   bool appForeground = true,
+  int foregroundGeneration = 0,
+  int authOccurrence = 0,
+  bool Function()? isStillHealthy,
   ThemeData? theme,
   double textScale = 1,
 }) => MaterialApp(
@@ -192,6 +195,9 @@ Widget _recoveryHarness({
           activeTurn: activeTurn,
           authRequired: authRequired,
           appForeground: appForeground,
+          foregroundGeneration: foregroundGeneration,
+          authOccurrence: authOccurrence,
+          isStillHealthy: isStillHealthy,
           offlineLabel: 'Connection lost. You can keep drafting.',
           reconnectingLabel: 'Reconnecting… Your chat stays available.',
           recoveredLabel: 'Reconnected',
@@ -272,6 +278,101 @@ void main() {
       ),
       'Thinking…',
     );
+  });
+
+  testWidgets('chat rebuilds do not delay clearing the recovered banner', (
+    tester,
+  ) async {
+    const row = ValueKey('chat-connection-recovery-row');
+    await tester.pumpWidget(
+      _recoveryHarness(
+        status: _disconnected(
+          ChatTransportState.offline,
+          since: DateTime.now().subtract(const Duration(seconds: 10)),
+        ),
+        activeTurn: true,
+      ),
+    );
+    expect(find.byKey(row), findsOneWidget);
+
+    for (var i = 0; i < 4; i++) {
+      await tester.pumpWidget(
+        _recoveryHarness(
+          status: const ChatTransportStatus(ChatTransportState.connected),
+          activeTurn: true,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    expect(find.byKey(row), findsNothing);
+    expect(find.text('Reconnected'), findsOneWidget);
+  });
+
+  for (final interruption in ['transport', 'foreground', 'auth']) {
+    testWidgets('a coalesced $interruption interruption restarts dismissal', (
+      tester,
+    ) async {
+      const row = ValueKey('chat-connection-recovery-row');
+      const connected = ChatTransportStatus(ChatTransportState.connected);
+
+      await tester.pumpWidget(
+        _recoveryHarness(
+          status: _disconnected(
+            ChatTransportState.offline,
+            since: DateTime.now().subtract(const Duration(seconds: 10)),
+          ),
+          activeTurn: true,
+        ),
+      );
+      await tester.pumpWidget(
+        _recoveryHarness(status: connected, activeTurn: true),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpWidget(
+        _recoveryHarness(
+          status: interruption == 'transport'
+              ? ChatTransportStatus(ChatTransportState.connected)
+              : connected,
+          activeTurn: true,
+          foregroundGeneration: interruption == 'foreground' ? 2 : 0,
+          authOccurrence: interruption == 'auth' ? 1 : 0,
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byKey(row), findsOneWidget);
+      expect(find.text('Reconnected'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byKey(row), findsNothing);
+    });
+  }
+
+  testWidgets('dismissal rechecks live health before the next rebuild', (
+    tester,
+  ) async {
+    const row = ValueKey('chat-connection-recovery-row');
+    await tester.pumpWidget(
+      _recoveryHarness(
+        status: _disconnected(
+          ChatTransportState.offline,
+          since: DateTime.now().subtract(const Duration(seconds: 10)),
+        ),
+        activeTurn: true,
+      ),
+    );
+    var healthy = true;
+    await tester.pumpWidget(
+      _recoveryHarness(
+        status: const ChatTransportStatus(ChatTransportState.connected),
+        activeTurn: true,
+        isStillHealthy: () => healthy,
+      ),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    healthy = false;
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byKey(row), findsOneWidget);
+    expect(find.text('Reconnected'), findsNothing);
   });
 
   testWidgets('short active-turn blip never shows the persistent row', (

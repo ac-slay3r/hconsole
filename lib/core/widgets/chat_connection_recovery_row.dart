@@ -37,6 +37,9 @@ class ChatConnectionRecoveryRow extends StatefulWidget {
     this.idleGrace = chatConnectionIdleGrace,
     this.healthyHysteresis = chatConnectionHealthyHysteresis,
     this.clock,
+    this.foregroundGeneration = 0,
+    this.authOccurrence = 0,
+    this.isStillHealthy,
     super.key,
   });
 
@@ -51,6 +54,9 @@ class ChatConnectionRecoveryRow extends StatefulWidget {
   final Duration idleGrace;
   final Duration healthyHysteresis;
   final DateTime Function()? clock;
+  final int foregroundGeneration;
+  final int authOccurrence;
+  final bool Function()? isStillHealthy;
 
   @override
   State<ChatConnectionRecoveryRow> createState() =>
@@ -74,6 +80,12 @@ class _ChatConnectionRecoveryRowState extends State<ChatConnectionRecoveryRow> {
   @override
   void didUpdateWidget(ChatConnectionRecoveryRow oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.status, widget.status) ||
+        oldWidget.foregroundGeneration != widget.foregroundGeneration ||
+        oldWidget.authOccurrence != widget.authOccurrence) {
+      _leaveTimer?.cancel();
+      _leaveTimer = null;
+    }
     _syncVisibility();
   }
 
@@ -87,8 +99,12 @@ class _ChatConnectionRecoveryRowState extends State<ChatConnectionRecoveryRow> {
   void _syncVisibility() {
     _enterTimer?.cancel();
     _enterTimer = null;
-    _leaveTimer?.cancel();
-    _leaveTimer = null;
+    if (!widget.status.isConnected ||
+        widget.authRequired ||
+        !widget.appForeground) {
+      _leaveTimer?.cancel();
+      _leaveTimer = null;
+    }
 
     if (widget.authRequired) {
       if (_visible) _setVisible(false);
@@ -115,12 +131,15 @@ class _ChatConnectionRecoveryRowState extends State<ChatConnectionRecoveryRow> {
       }
       return;
     }
-    if (!_visible || !widget.appForeground) return;
+    // Chat updates can rebuild the row without interrupting the connection.
+    if (!_visible || !widget.appForeground || _leaveTimer != null) return;
     _leaveTimer = Timer(widget.healthyHysteresis, () {
+      _leaveTimer = null;
       if (!mounted ||
           widget.authRequired ||
           !widget.appForeground ||
-          !widget.status.isConnected) {
+          !widget.status.isConnected ||
+          widget.isStillHealthy?.call() == false) {
         return;
       }
       _setVisible(false);

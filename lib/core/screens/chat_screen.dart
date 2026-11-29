@@ -1478,6 +1478,7 @@ class _ChatScreenState extends State<ChatScreen>
   ForegroundConversationReader? _passiveConversationReader;
   bool _chatRouteVisible = false;
   late bool _appInForeground;
+  int _foregroundGeneration = 0;
   // Relative delays place the follow-up checks at +1.5s and +4s.
   static const _postControlRepairDelays = [
     Duration(milliseconds: 1500),
@@ -6181,6 +6182,7 @@ class _ChatScreenState extends State<ChatScreen>
     final wasInForeground = _appInForeground;
     _appInForeground = state == AppLifecycleState.resumed;
     if (wasInForeground != _appInForeground) {
+      _foregroundGeneration += 1;
       _viewerAttachGeneration += 1;
       _cancelSessionContextBootstrapRetry();
     }
@@ -10465,17 +10467,35 @@ class _ChatScreenState extends State<ChatScreen>
                             ),
                           ValueListenableBuilder<ChatTransportStatus>(
                             valueListenable: _chat.transportStatusListenable,
-                            builder: (_, status, _) =>
-                                ChatConnectionRecoveryRow(
-                                  status: status,
-                                  activeTurn: _chat.isStreaming,
-                                  authRequired: _chat.dashboardAuthRequired,
-                                  appForeground: _appInForeground,
-                                  offlineLabel: str.chaConnectionOffline,
-                                  reconnectingLabel:
-                                      str.chaConnectionReconnecting,
-                                  recoveredLabel: str.chaConnectionRecovered,
-                                ),
+                            builder: (_, status, _) {
+                              final chat = _chat;
+                              final foregroundGeneration =
+                                  _foregroundGeneration;
+                              final authOccurrence =
+                                  chat.dashboardAuthOccurrence;
+                              return ChatConnectionRecoveryRow(
+                                status: status,
+                                activeTurn: _chat.isStreaming,
+                                authRequired: _chat.dashboardAuthRequired,
+                                appForeground: _appInForeground,
+                                foregroundGeneration: foregroundGeneration,
+                                authOccurrence: authOccurrence,
+                                isStillHealthy: () =>
+                                    !_disposed &&
+                                    identical(_chat, chat) &&
+                                    identical(chat.transportStatus, status) &&
+                                    _appInForeground &&
+                                    _foregroundGeneration ==
+                                        foregroundGeneration &&
+                                    chat.dashboardAuthOccurrence ==
+                                        authOccurrence &&
+                                    !chat.dashboardAuthRequired,
+                                offlineLabel: str.chaConnectionOffline,
+                                reconnectingLabel:
+                                    str.chaConnectionReconnecting,
+                                recoveredLabel: str.chaConnectionRecovered,
+                              );
+                            },
                           ),
                           if (_chat.localTranscriptTruncationNoticeVisible)
                             _LocalTranscriptTruncationNotice(

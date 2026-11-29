@@ -7572,6 +7572,7 @@ class ActiveChat {
   /// Cada vez que el Dashboard vuelve a exigir sesión es una aparición nueva
   /// del aviso; cerrarlo no cambia el estado de autenticación.
   int _dashboardAuthOccurrence = 0;
+  int get dashboardAuthOccurrence => _dashboardAuthOccurrence;
   int? _dismissedDashboardAuthOccurrence;
   bool get dashboardAuthNoticeVisible =>
       _dashboardAuthRequired &&
