@@ -25,6 +25,7 @@ import '../tui_gateway_client.dart';
 import 'rich_notifications.dart';
 
 typedef ConnectionResolver = FutureOr<SavedConnection?> Function(String connId);
+
 /// Returns true when a live `ActiveChat` resolved it; false = not attached
 /// here, fall back to the server path.
 typedef ChatApprovalExecutor =
@@ -111,10 +112,9 @@ class GatewayNotificationActionOps implements NotificationActionOps {
   Future<void> roomStop(NotificationActionPayload p) =>
       _withClient(p, (client) async {
         final caps = await client.groupCapabilities();
-        await TuiBotModeGateway(client).stopGroup(
-          p.roomId!,
-          generation: caps.generation,
-        );
+        await TuiBotModeGateway(
+          client,
+        ).stopGroup(p.roomId!, generation: caps.generation);
       });
 
   @override
@@ -198,13 +198,17 @@ class GatewayNotificationActionOps implements NotificationActionOps {
       stored,
       profile: p.profile ?? '',
     )).runtimeSessionId;
-    final idempotent = await _turnIdempotency(p.connId);
+    final idempotent =
+        !client.usesSharedSessionAuthority && await _turnIdempotency(p.connId);
     try {
       if (idempotent) {
         await client.submitPromptIdempotent(runtime, text, clientTurnId);
       } else {
-        // Official gateway: `{status: "streaming"}` is the acceptance.
-        await client.submitPrompt(runtime, text);
+        final target = runtime;
+        await TuiGatewayClient.withSharedSubmissionIdentity(
+          clientTurnId,
+          () => client.submitPrompt(target, text),
+        );
       }
     } catch (error) {
       if (isAmbiguousSubmitFailure(error)) throw AmbiguousDeliveryError(error);

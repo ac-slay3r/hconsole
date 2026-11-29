@@ -16,6 +16,7 @@ import 'dart:math' show Random, min;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 import 'package:web_socket_channel/io.dart';
 import '../utils/private_websocket_client.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -234,6 +235,16 @@ class TuiGatewayEvent {
     this.producerChannel,
     required this.payload,
   });
+}
+
+class _SharedPromptAttempt {
+  _SharedPromptAttempt(this.submissionId, this.profileId, this.selector);
+  final String submissionId;
+  final String profileId;
+  final String? selector;
+  String? admissionId;
+  bool terminal = false;
+  final earlyTerminals = <TuiGatewayEvent>[];
 }
 
 int? _protocolInteger(Object? value, {bool positive = false}) {
@@ -1457,6 +1468,81 @@ class TuiGatewayClient
   String get currentReplayEpoch => _replayEpoch ?? 'legacy:$_socketGeneration';
   bool _connectionReplayCapable = false;
   bool _connectionChangeEvents = false;
+  bool _connectionSessionAuthority = false;
+  Future<({String profileId, bool gui})>? _sessionAuthorityProof;
+  final _sharedSessions = <String, ({String? selector, String profileId})>{};
+  final _sharedPromptBySession = <String, _SharedPromptAttempt>{};
+  static final _sharedSubmissionZoneKey = Object();
+
+  /// Use the outbox identity without treating it as a Desktop idempotency ACK.
+  static Future<void> withSharedSubmissionIdentity(
+    String submissionId,
+    Future<void> Function() send,
+  ) => runZoned(send, zoneValues: {_sharedSubmissionZoneKey: submissionId});
+
+  bool matchesSharedSubmissionTerminal(
+    TuiGatewayEvent event,
+    String submissionId,
+  ) {
+    final attempt = _sharedPromptBySession[event.sessionId];
+    return attempt != null &&
+        attempt.submissionId == submissionId &&
+        attempt.admissionId != null &&
+        event.type == 'message.complete' &&
+        event.payload['admission_id'] == attempt.admissionId;
+  }
+
+  bool hasSharedSubmission(String sessionId, String submissionId) =>
+      _sharedPromptBySession[sessionId]?.submissionId == submissionId;
+
+  /// In-process reconciliation only: the owner looks up the server-issued
+  /// admission ID, not the sender's submission ID.
+  Future<({String status, String? outcome, String? output})?>
+  readSharedPromptReceipt(String sessionId, String submissionId) async {
+    final attempt = _sharedPromptBySession[sessionId];
+    final admissionId = attempt?.admissionId;
+    if (attempt == null ||
+        admissionId == null ||
+        attempt.submissionId != submissionId) {
+      return null;
+    }
+    await _connectForRequest('prompt.receipt');
+    if (!usesSharedSessionAuthority) return null;
+    final generation = _socketGeneration;
+    final result = await _requestConnected('prompt.receipt', {
+      'session_id': sessionId,
+      'admission_id': admissionId,
+      'include_result': true,
+      if (attempt.selector != null) 'profile': attempt.selector,
+    }, timeout: const Duration(seconds: 10));
+    final ref = result['ref'];
+    final status = result['status'];
+    final outcome = result['outcome'];
+    if (generation != _socketGeneration ||
+        !usesSharedSessionAuthority ||
+        !identical(attempt, _sharedPromptBySession[sessionId]) ||
+        result['admission_id'] != admissionId ||
+        ref is! Map ||
+        ref['session_id'] != sessionId ||
+        ref['profile_id'] != attempt.profileId ||
+        status is! String ||
+        !const {'queued', 'started', 'unknown', 'terminal'}.contains(status) ||
+        (status == 'terminal' && (outcome is! String || outcome.isEmpty))) {
+      return null;
+    }
+    if (status == 'terminal') attempt.terminal = true;
+    final value = result['result'];
+    final output = value is Map ? value['final_response'] : null;
+    return (
+      status: status,
+      outcome: outcome is String ? outcome : null,
+      output: output is String ? output : null,
+    );
+  }
+
+  /// Shared Gateway admissions do not implement Desktop `turn.status`.
+  bool get usesSharedSessionAuthority =>
+      _connected && _connectionSessionAuthority;
 
   /// `gateway.ready.change_events` of the current connection: the backend
   /// broadcasts sessions/cron/process changes, so polls can be demoted to slow
@@ -1621,6 +1707,9 @@ class TuiGatewayClient
     }
     _connectionReplayCapable = false;
     _connectionChangeEvents = false;
+    _connectionSessionAuthority = false;
+    _sessionAuthorityProof = null;
+    _sharedSessions.clear();
     final gatewayReady = Completer<void>();
     // Socket callbacks may fail readiness before channel.ready settles. Attach a
     // handler immediately so the original upgrade error remains the connect
@@ -1827,6 +1916,7 @@ class TuiGatewayClient
           _replayEpoch = null;
         }
         _connectionChangeEvents = payload['change_events'] == true;
+        _connectionSessionAuthority = payload['session_authority'] == true;
         if (payload['heartbeat'] == true) _startHeartbeat(generation, channel);
         final ready = _gatewayReadyCompleter;
         if (ready != null && !ready.isCompleted) ready.complete();
@@ -1871,11 +1961,33 @@ class TuiGatewayClient
       );
       if (disposition == ReplayLiveDisposition.dispatch) {
         _observeWatchdogEvent(sessionEvent, _now());
-        if (!_events.isClosed) _events.add(_translateRequestCancel(event));
+        _dispatchSessionEvent(event);
       }
     } catch (_) {
       _handleMalformedFrame(generation, channel);
     }
+  }
+
+  void _dispatchSessionEvent(TuiGatewayEvent event) {
+    if (_events.isClosed) return;
+    final attempt = _connectionSessionAuthority
+        ? _sharedPromptBySession[event.sessionId]
+        : null;
+    if (attempt != null &&
+        !attempt.terminal &&
+        (event.type == 'error' || event.type == 'message.complete')) {
+      // Session sequence does not identify which viewer's turn ended.
+      if (event.type != 'message.complete') return;
+      if (attempt.admissionId == null) {
+        if (attempt.earlyTerminals.length < 16) {
+          attempt.earlyTerminals.add(event);
+        }
+        return;
+      }
+      if (event.payload['admission_id'] != attempt.admissionId) return;
+      attempt.terminal = true;
+    }
+    _events.add(_translateRequestCancel(event));
   }
 
   /// Legacy event type each server request kind used to arrive as. The chat
@@ -2763,6 +2875,19 @@ class TuiGatewayClient
     }
     // Read the feature decision only after the same-socket proof above. A
     // reconnect cannot carry metadata authorized by a retired socket.
+    if (_connectionSessionAuthority &&
+        const {
+          'session.create',
+          'session.resume',
+          'prompt.submit',
+        }.contains(method)) {
+      return _requestSharedSessionMutation(
+        method,
+        params,
+        generation: _socketGeneration,
+        timeout: timeout,
+      );
+    }
     if (method == 'prompt.submit') {
       final language = Zone.current[_replyLanguageZoneKey];
       if (_replyLanguageCapabilityAllowed == true &&
@@ -2771,6 +2896,152 @@ class TuiGatewayClient
       }
     }
     return _requestConnected(method, params, timeout: timeout);
+  }
+
+  Future<({String profileId, bool gui})> _describeSharedAuthority() async {
+    final described = await _requestConnected(
+      'runtime.describe',
+      const {},
+      timeout: const Duration(seconds: 10),
+    );
+    final capabilities = described['capabilities'];
+    final profileId = described['profile_id'];
+    final create = described['session_create'];
+    final sources = create is Map ? create['sources'] : null;
+    if (capabilities is! List ||
+        !capabilities.contains('durable-admission-v1') ||
+        profileId is! String ||
+        profileId.isEmpty) {
+      throw const FormatException(
+        'Shared Gateway did not advertise durable admission',
+      );
+    }
+    return (
+      profileId: profileId,
+      gui: sources is List && sources.contains('gui'),
+    );
+  }
+
+  Future<Map<String, dynamic>> _requestSharedSessionMutation(
+    String method,
+    Map<String, dynamic> params, {
+    required int generation,
+    required Duration timeout,
+  }) async {
+    TuiGatewayRpcError preflight(String message) => TuiGatewayRpcError(
+      method,
+      message,
+      origin: CompressionFailureOrigin.localPreflight,
+    );
+    final pendingProof = _sessionAuthorityProof ??= _describeSharedAuthority();
+    late final ({String profileId, bool gui}) proof;
+    try {
+      proof = await pendingProof;
+    } catch (_) {
+      if (identical(_sessionAuthorityProof, pendingProof)) {
+        _sessionAuthorityProof = null;
+      }
+      throw preflight(
+        'Shared Gateway admission capability could not be verified',
+      );
+    }
+    if (generation != _socketGeneration ||
+        !usesSharedSessionAuthority ||
+        (Zone.current[_compressionAuthorization] as bool Function()?)?.call() ==
+            false) {
+      throw preflight('Shared Gateway connection changed before dispatch');
+    }
+    final wire = {...params};
+    if (method == 'session.create') {
+      if (!proof.gui || wire.containsKey('messages')) {
+        throw preflight(
+          'Shared Gateway does not support this session creation',
+        );
+      }
+      wire['source'] = 'gui';
+    } else if (method == 'session.resume') {
+      wire.remove('source');
+    } else {
+      // Never turn a legacy rewind, interrupted or strict send into a plain queue send.
+      if (wire.keys.any(
+        (key) => !const {'session_id', 'text', 'queued'}.contains(key),
+      )) {
+        throw preflight(
+          'Shared Gateway does not support this prompt submission mode',
+        );
+      }
+      final session = _sharedSessions[wire['session_id']];
+      if (session == null) {
+        throw preflight('Shared Gateway session is not attached');
+      }
+      final sid = wire['session_id'] as String;
+      final previous = _sharedPromptBySession[sid];
+      if (previous != null && !previous.terminal) {
+        throw preflight('The preceding shared Gateway admission is unresolved');
+      }
+      final submissionId =
+          Zone.current[_sharedSubmissionZoneKey] as String? ??
+          const Uuid().v4();
+      final attempt = _SharedPromptAttempt(
+        submissionId,
+        session.profileId,
+        session.selector,
+      );
+      _sharedPromptBySession[sid] = attempt;
+      wire['submission_id'] = submissionId;
+      if (session.selector != null) wire['profile'] = session.selector;
+      late final Map<String, dynamic> result;
+      try {
+        result = await _requestConnected(method, wire, timeout: timeout);
+      } on TuiGatewayRpcError {
+        // 4001 here is not the legacy reconnect-and-resubmit verdict.
+        throw const TuiGatewayRpcError(
+          'prompt.submit',
+          'Shared Gateway did not confirm admission',
+        );
+      }
+      final ref = result['ref'];
+      final admissionId = result['admission_id'];
+      if (result['status'] != 'queued' ||
+          admissionId is! String ||
+          admissionId.isEmpty ||
+          ref is! Map ||
+          ref['session_id'] != wire['session_id'] ||
+          ref['profile_id'] != session.profileId) {
+        throw const TuiGatewayRpcError(
+          'prompt.submit',
+          'Invalid shared Gateway admission receipt',
+        );
+      }
+      attempt.admissionId = admissionId;
+      if (generation == _socketGeneration) {
+        for (final event in attempt.earlyTerminals) {
+          if (event.payload['admission_id'] == admissionId) {
+            _dispatchSessionEvent(event);
+            break;
+          }
+        }
+      }
+      attempt.earlyTerminals.clear();
+      return result;
+    }
+    final result = await _requestConnected(method, wire, timeout: timeout);
+    if (generation == _socketGeneration && usesSharedSessionAuthority) {
+      final sid = result['session_id'];
+      final info = result['info'];
+      final selector = wire['profile'] as String?;
+      final profileId = info is Map ? info['profile_id'] : null;
+      if (sid is String &&
+          sid.isNotEmpty &&
+          result['stored_session_id'] == sid &&
+          (profileId is String && profileId.isNotEmpty || selector == null)) {
+        _sharedSessions[sid] = (
+          selector: selector,
+          profileId: profileId is String ? profileId : proof.profileId,
+        );
+      }
+    }
+    return result;
   }
 
   Future<Map<String, dynamic>> _requestPromptSubmit(
@@ -4709,7 +4980,7 @@ class TuiGatewayClient
         proof.runtimeSessionId,
       )) {
         if (_events.isClosed) break;
-        _events.add(
+        _dispatchSessionEvent(
           TuiGatewayEvent(
             type: held.type,
             sessionId: held.sessionId,
@@ -6055,7 +6326,15 @@ class TuiGatewayClient
     String sessionId,
     String clientTurnId,
   ) async {
-    final result = await _request('turn.status', {
+    await _connectForRequest('turn.status');
+    if (usesSharedSessionAuthority) {
+      throw const TuiGatewayRpcError(
+        'turn.status',
+        'Shared Gateway does not implement Desktop turn status',
+        origin: CompressionFailureOrigin.localPreflight,
+      );
+    }
+    final result = await _requestConnected('turn.status', {
       'session_id': sessionId,
       'client_turn_id': clientTurnId,
     });

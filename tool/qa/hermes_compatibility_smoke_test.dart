@@ -173,8 +173,11 @@ void main() {
       );
       addTearDown(dashboard.close);
       addTearDown(client.close);
+      final shared =
+          Platform.environment['HCONSOLE_QA_SHARED_DASHBOARD'] == '1';
       await client.connect();
       expect(await client.probeNow(), isTrue);
+      expect(client.usesSharedSessionAuthority, shared);
       final session = await client.createForFirstSubmit();
       expect(session.storedSessionId, isNotEmpty);
       final terminal = Completer<TuiGatewayEvent>();
@@ -187,6 +190,7 @@ void main() {
       });
       addTearDown(subscription.cancel);
       const prompt = 'Reply to the Dashboard fixture prompt.';
+      const submissionId = 'hconsole-mount-fixture-turn';
       if (Platform.environment['HCONSOLE_QA_REQUIRE_IDEMPOTENCY'] == '1') {
         const turn = 'hconsole-compatibility-fixture-turn';
         final ack = await client.submitPromptIdempotent(
@@ -196,17 +200,37 @@ void main() {
         );
         expect(ack.clientTurnId, turn);
         expect(ack.serverTurnId, isNotEmpty);
+      } else if (shared) {
+        await TuiGatewayClient.withSharedSubmissionIdentity(
+          submissionId,
+          () => client.submitPrompt(session.runtimeSessionId, prompt),
+        );
       } else {
         await client.submitPrompt(session.runtimeSessionId, prompt);
       }
       final result = await terminal.future.timeout(const Duration(seconds: 25));
       expect(result.payload['status'], 'complete');
       expect(result.payload['text'], fixtureReply);
+      if (shared) {
+        expect(
+          client.matchesSharedSubmissionTerminal(result, submissionId),
+          isTrue,
+        );
+      }
       await client.disconnectIdle();
       expect(client.isConnected, isFalse);
       await client.connect();
       expect(await client.probeNow(), isTrue);
       final resumed = await client.resumeExisting(session.storedSessionId);
+      if (shared) {
+        final receipt = await client.readSharedPromptReceipt(
+          session.storedSessionId,
+          submissionId,
+        );
+        expect(receipt?.status, 'terminal');
+        expect(receipt?.outcome, 'completed');
+        expect(receipt?.output, fixtureReply);
+      }
       expect(resumed.storedSessionId, session.storedSessionId);
       expect(
         resumed.messages.map((message) => message.text),

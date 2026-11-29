@@ -16542,6 +16542,17 @@ class ActiveChat {
                 (item) => item.uploadState != AttachmentUploadState.removed,
               )
               .toList(growable: false);
+      if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
+        // Queue admission can commit before a user row exists. A missing row
+        // cannot authorize a retry or release a successor after process death.
+        delivery?.stageRetryBoundary(const PreparedTurnRetryBoundary.unknown());
+        if (attachmentsForRuntime.isNotEmpty) {
+          throw const TuiGatewayRpcError(
+            'file.attach',
+            'Shared Gateway attachments are not supported by this client',
+          );
+        }
+      }
       if (attachmentsForRuntime.isNotEmpty) {
         final String attachmentRuntimeId = runtimeId;
         final HermesDesktopAttachmentGateway? attachmentGateway =
@@ -16959,10 +16970,27 @@ class ActiveChat {
               await _completeRun();
             }
           } else if (queued && gateway is HermesDesktopQueuedPromptGateway) {
-            await (gateway as HermesDesktopQueuedPromptGateway)
+            Future<void> send() => (gateway as HermesDesktopQueuedPromptGateway)
                 .submitQueuedPrompt(targetRuntimeId, promptText);
+            if (gateway is TuiGatewayClient && delivery != null) {
+              await TuiGatewayClient.withSharedSubmissionIdentity(
+                delivery.current.clientTurnId,
+                send,
+              );
+            } else {
+              await send();
+            }
           } else {
-            await gateway.submitPrompt(targetRuntimeId, promptText);
+            Future<void> send() =>
+                gateway.submitPrompt(targetRuntimeId, promptText);
+            if (gateway is TuiGatewayClient && delivery != null) {
+              await TuiGatewayClient.withSharedSubmissionIdentity(
+                delivery.current.clientTurnId,
+                send,
+              );
+            } else {
+              await send();
+            }
           }
         }
 
@@ -17192,7 +17220,15 @@ class ActiveChat {
       if (!submissionAttempted && sessionConfig.allowTransportFallback) {
         return fallback();
       } else {
-        if (submissionAttempted && !rejectedBeforeAcceptance && queued) {
+        if (submissionAttempted &&
+            !rejectedBeforeAcceptance &&
+            (queued ||
+                (gateway is TuiGatewayClient &&
+                    (gateway.usesSharedSessionAuthority ||
+                        gateway.hasSharedSubmission(
+                          _desktopStoredSessionId ?? serverSessionId,
+                          _activeTurnDelivery?.current.clientTurnId ?? '',
+                        ))))) {
           _reportUnresolvedDelivery();
           return false;
         }
@@ -17655,6 +17691,22 @@ class ActiveChat {
     _emit(ActiveChatEvent.connected);
     try {
       final delivery = _activeTurnDelivery;
+      final storedId = _desktopStoredSessionId ?? serverSessionId;
+      if (gateway is TuiGatewayClient &&
+          delivery != null &&
+          gateway.hasSharedSubmission(
+            storedId,
+            delivery.current.clientTurnId,
+          )) {
+        await _recoverSharedPrompt(
+          gateway,
+          storedId,
+          delivery.current.clientTurnId,
+          turnEpoch,
+          originalError,
+        );
+        return;
+      }
       final HermesDesktopIdempotentGateway? idempotentGateway =
           gateway is HermesDesktopIdempotentGateway
           ? gateway as HermesDesktopIdempotentGateway
@@ -17895,6 +17947,57 @@ class ActiveChat {
       if (_recoveringDesktopTurnEpoch == turnEpoch) {
         _recoveringDesktopTurnEpoch = null;
       }
+    }
+  }
+
+  Future<void> _recoverSharedPrompt(
+    TuiGatewayClient gateway,
+    String sessionId,
+    String submissionId,
+    int turnEpoch,
+    Object originalError,
+  ) async {
+    final invalidated = _turnEpochInvalidated.future;
+    for (
+      var attempt = 0;
+      attempt < 8 && _canRecoverTurn(turnEpoch);
+      attempt++
+    ) {
+      final delay = _atLeastGatewayBackoff(
+        gateway,
+        _desktopRecoveryDelayForAttempt(attempt),
+      );
+      if (delay > Duration.zero &&
+          !await _waitForDesktopRecoveryDelay(delay, invalidated)) {
+        return;
+      }
+      try {
+        final receipt = await _desktopRecoveryOperationBeforeDeadline(
+          gateway.readSharedPromptReceipt(sessionId, submissionId),
+          invalidated,
+        );
+        if (!_canRecoverTurn(turnEpoch)) return;
+        if (receipt == null || receipt.status == 'unknown') break;
+        if (receipt.status != 'terminal') continue;
+        if (receipt.outcome == 'completed') {
+          // Receipt settlement is not proof of which transcript rows we saw.
+          // Use only the structured result stored on this admission.
+          if (receipt.output == null) break;
+          await _completeRun(finalOutput: receipt.output);
+        } else {
+          _failRun('Hermes settled this turn without completing it.');
+        }
+        return;
+      } catch (error) {
+        if (_isDashboardAuthRequired(error)) {
+          _publishDashboardAuthRequired(true);
+          break;
+        }
+      }
+    }
+    if (_canRecoverTurn(turnEpoch)) {
+      debugPrint(activeChatDesktopRecoveryDiagnostic(originalError));
+      _reportUnresolvedDelivery();
     }
   }
 
@@ -18802,7 +18905,9 @@ class ActiveChat {
   Future<void> suspendIdleDesktopConnection() => Future<void>.value();
 
   Future<bool> _canUseTurnIdempotency(HermesDesktopGateway gateway) async {
-    if (_turnIdempotencyInvalid || gateway is! HermesDesktopIdempotentGateway) {
+    if (_turnIdempotencyInvalid ||
+        gateway is! HermesDesktopIdempotentGateway ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority)) {
       return false;
     }
     final cached = _turnIdempotencySupported;
@@ -19228,7 +19333,16 @@ class ActiveChat {
     } else if (isTerminal) {
       final eventClientTurnId = payload['client_turn_id'];
       final activeClientTurnId = _activeTurnDelivery?.current.clientTurnId;
+      final gateway = _desktopGateway;
+      final shared =
+          gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority;
+      final sharedCorrelated =
+          shared &&
+          activeClientTurnId != null &&
+          gateway.matchesSharedSubmissionTerminal(event, activeClientTurnId);
+      if (shared && activeClientTurnId != null && !sharedCorrelated) return;
       final correlated =
+          sharedCorrelated ||
           activeClientTurnId != null && eventClientTurnId == activeClientTurnId;
       if (eventClientTurnId != null &&
           activeClientTurnId != null &&

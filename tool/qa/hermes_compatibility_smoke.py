@@ -3,7 +3,7 @@
 
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -80,10 +80,18 @@ class Inference(BaseHTTPRequestHandler):
 def worker(mode, source, inference_port):
     # For trusted Hermes source only: prevent accidental outbound Python socket
     # access (including to other local services). This is not an OS sandbox.
+    home = Path(os.environ['HERMES_HOME']).resolve()
+    local_ports = {inference_port}
+
     def network_guard(event, args):
+        if event in {"socket.bind", "socket.connect"} and mode in {"shared", "attach"}:
+            address = args[1]
+            if (isinstance(address, (str, bytes))
+                    and Path(os.fsdecode(address)).resolve().is_relative_to(home)):
+                return  # Disposable Gateway control socket, never the installed owner.
         if event == "socket.bind" and args[1] != (LOOPBACK, 0):
             raise PermissionError("fixture workers may only bind ephemeral IPv4 loopback")
-        if event == "socket.connect" and args[1] != (LOOPBACK, inference_port):
+        if event == "socket.connect" and args[1] not in [(LOOPBACK, port) for port in local_ports]:
             raise PermissionError("fixture workers may only connect to the inference fixture")
         if event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr"}:
             if args[0] != LOOPBACK:
@@ -119,8 +127,70 @@ def worker(mode, source, inference_port):
         from hermes_cli.web_server import start_server
 
         start_server(host=LOOPBACK, port=0, open_browser=False, headless=True, isolated=True)
+    elif mode == "shared":
+        from gateway.run import start_gateway
+
+        if not asyncio.run(start_gateway(force=True, idle_exit=True)):
+            raise RuntimeError("disposable Gateway runner did not start")
+    elif mode == "attach":
+        from urllib.parse import urlsplit
+        from hermes_cli.gateway_runtime_attach import attach_gateway
+
+        attached = attach_gateway(home, start=False, timeout=2)
+        endpoint = attached.receipt.endpoint
+        if not attached.ticket or endpoint is None:
+            raise SystemExit(75)
+        origin = urlsplit(endpoint.api_origin)
+        if origin.scheme != 'http' or origin.hostname != LOOPBACK or not origin.port:
+            raise RuntimeError("unsafe shared Gateway origin")
+        local_ports.add(origin.port)
+        asyncio.run(probe_native_gateway(home, endpoint, attached.ticket))
+        print(f"HCONSOLE_SHARED_READY port={origin.port}", flush=True)
     else:
         raise ValueError("unknown fixture worker")
+
+
+async def probe_native_gateway(home, endpoint, ticket):
+    import websockets
+    from hermes_cli.gateway_client import GatewayClient, GATEWAY_WS_PROTOCOL, gateway_ws_target
+    from hermes_cli.gateway_runtime_attach import mint_ticket
+
+
+    @asynccontextmanager
+    async def connect(ticket):
+        url, protocols = gateway_ws_target(endpoint, ticket)
+        async with websockets.connect(url, subprotocols=protocols, proxy=None) as ws:
+            assert ws.subprotocol == GATEWAY_WS_PROTOCOL
+            async with GatewayClient(ws) as client:
+                yield client
+
+    async with connect(ticket) as client:
+        description = await client.rpc('runtime.describe')
+        assert 'durable-admission-v1' in description['capabilities']
+        session = await client.rpc('session.create', source='tui')
+        sid = session['session_id']
+        params = dict(session_id=sid, submission_id='hconsole-native-probe', text='Reply to the native fixture.')
+        receipt = await client.rpc('prompt.submit', **params)
+        assert receipt['status'] == 'queued' and receipt['ref']['session_id'] == sid
+        assert receipt['admission_id']
+
+    async with connect(mint_ticket(home, endpoint)) as client:
+        for _ in range(100):
+            status = await client.rpc('prompt.receipt', session_id=sid, admission_id=receipt['admission_id'])
+            assert status['admission_id'] == receipt['admission_id'] and status['ref'] == receipt['ref']
+            if status['status'] == 'terminal':
+                assert status['outcome'] == 'completed', status['outcome']
+                break
+            await asyncio.sleep(0.2)
+        else:
+            raise RuntimeError('Native Gateway admission did not settle')
+        # Deliberate duplicate on an already confirmed fixture admission, never
+        # a strategy for retrying a lost or malformed acknowledgement.
+        await client.rpc('session.resume', session_id=sid)
+        replay = await client.rpc('prompt.submit', session_id=sid,
+                                  input_id=params['submission_id'], text=params['text'])
+        assert replay['admission_id'] == receipt['admission_id']
+        assert replay['status'] == 'terminal'
 
 
 def archive_source(source, revision, target, env):
@@ -166,7 +236,15 @@ def running_worker(mode, python, source, inference_port, env, root):
     ) as child:
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
-            match = re.search(rb"^" + sentinel + rb" port=([0-9]+)$", logfile.read_bytes(), re.MULTILINE)
+            output = logfile.read_bytes()
+            if mode == 'shared' and child.poll() is None:
+                probe = subprocess.run([str(python), '-IBu', str(SCRIPT), '--worker', 'attach',
+                                        str(source), str(inference_port)], cwd=source, env=env,
+                                       capture_output=True, timeout=60)
+                if probe.returncode not in (0, 75):
+                    raise RuntimeError(f'Shared Gateway native ticket/receipt probe failed (exit={probe.returncode})')
+                output, sentinel = probe.stdout, b'HCONSOLE_SHARED_READY'
+            match = re.search(rb"^" + sentinel + rb" port=([0-9]+)$", output, re.MULTILINE)
             if match and child.poll() is None:
                 yield int(match.group(1))
                 return
@@ -200,12 +278,13 @@ def run_smoke(args):
         root = Path(tmp)
         home = root / "home"
         hermes_home = home / ".hermes"
-        hermes_home.mkdir(parents=True)
+        hermes_home.mkdir(parents=True, mode=0o700)
         scratch = root / "tmp"
         scratch.mkdir()
         # Intentionally do not inherit tokens, profile selectors, proxies, or git config.
         env = {
             "PATH": os.defpath, "HOME": str(home), "HERMES_HOME": str(hermes_home),
+            "HERMES_GATEWAY_LOCK_DIR": str(root / "locks"),
             "TMPDIR": str(scratch), "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_CACHE_HOME": str(home / ".cache"), "XDG_DATA_HOME": str(home / ".local/share"),
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -244,8 +323,8 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
     command = [str(args.flutter), "--no-version-check", "test", "--no-pub", "--reporter", "expanded",
                "tool/qa/hermes_compatibility_smoke_test.dart"]
     failures = []
-    for mode in ("gateway", "dashboard"):
-        # Run Gateway-only with *no* dashboard process, then start Dashboard separately.
+    for mode in args.surface or ('gateway', 'dashboard', 'shared'):
+        # Each surface gets a separate ephemeral listener.
         try:
             with running_worker(mode, args.python, source, inference_port, server_env, root) as port:
                 if mode == "gateway":
@@ -253,11 +332,14 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
                     credential = {"HCONSOLE_QA_GATEWAY_KEY": gateway_key}
                 else:
                     credential = {"HCONSOLE_QA_DASHBOARD_PASSWORD": password}
-                    if args.require_dashboard_idempotency:
+                    if args.require_dashboard_idempotency and mode == 'dashboard':
                         credential["HCONSOLE_QA_REQUIRE_IDEMPOTENCY"] = "1"
+                    if mode == 'shared':
+                        credential['HCONSOLE_QA_SHARED_DASHBOARD'] = '1'
+                client_mode = 'dashboard' if mode == 'shared' else mode
                 with managed_process(
-                    [*command, "--name", f"^{mode.title()}"], cwd=REPO,
-                    env={**client_env, **credential, f"HCONSOLE_QA_{mode.upper()}_PORT": str(port)},
+                    [*command, "--name", '^Dashboard: authenticated' if mode == 'shared' else f"^{mode.title()}"], cwd=REPO,
+                    env={**client_env, **credential, f"HCONSOLE_QA_{client_mode.upper()}_PORT": str(port)},
                 ) as flutter:
                     if (status := flutter.wait(timeout=150)) != 0:
                         raise RuntimeError(f"Flutter tests exited {status}")
@@ -278,9 +360,13 @@ def main():
     parser.add_argument("--python", type=Path, required=True, help="Hermes dependency interpreter, not a Hermes CLI launcher")
     parser.add_argument("--flutter", type=Path, required=True, help="Flutter executable (run flutter pub get first)")
     parser.add_argument("--pub-cache", type=Path, default=Path.home() / ".pub-cache")
+    parser.add_argument('--surface', action='append', choices=('gateway', 'dashboard', 'shared'),
+                        help='Run only this surface (repeatable; defaults to all)')
     parser.add_argument("--require-dashboard-idempotency", action="store_true",
                         help="Require client_turn_id submission instead of the compatibility turn")
     args = parser.parse_args()
+    if args.require_dashboard_idempotency and args.surface and 'dashboard' not in args.surface:
+        parser.error('--require-dashboard-idempotency requires the standalone Dashboard surface')
     # Do not resolve symlinks on a venv interpreter: bin/python may point out of its venv.
     for name in ("source", "python", "flutter", "pub_cache"):
         setattr(args, name, getattr(args, name).expanduser().absolute())

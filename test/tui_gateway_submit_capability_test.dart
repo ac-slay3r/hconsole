@@ -33,6 +33,155 @@ SavedConnection _connectionFor(int port) => SavedConnection(
 );
 
 void main() {
+  for (final scenario in [
+    'unadvertised',
+    'wrong receipt',
+    'shared 4001',
+    'accepted',
+  ]) {
+    test('shared admission: $scenario', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final sends = <Map<String, dynamic>>[];
+      server.listen((request) async {
+        final socket = await WebSocketTransformer.upgrade(request);
+        void event(String type, Map<String, dynamic> payload, [int? seq]) {
+          socket.add(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'method': 'event',
+              'params': {
+                'type': type,
+                if (seq != null) 'session_id': 'fixture-session',
+                'seq': ?seq,
+                'payload': payload,
+              },
+            }),
+          );
+        }
+
+        event('gateway.ready', {
+          'session_authority': true,
+          'replay_epoch': 'fixture-epoch',
+        });
+        await for (final raw in socket) {
+          final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+          final params = frame['params'] as Map<String, dynamic>;
+          final method = frame['method'];
+          if (method == 'session.create') expect(params['source'], 'gui');
+          if (method == 'prompt.submit') {
+            sends.add(params);
+            event('message.complete', {'admission_id': 'prior'}, 1);
+            event('message.complete', {'admission_id': 'current'}, 2);
+          }
+          final result = switch (method) {
+            'gateway.capabilities' => {'per_session_exclusive_submit': true},
+            'runtime.describe' => {
+              'profile_id': 'owner',
+              'capabilities': [
+                if (scenario != 'unadvertised') 'durable-admission-v1',
+              ],
+              'session_create': {
+                'sources': ['gui'],
+              },
+            },
+            'session.create' => {
+              'session_id': 'fixture-session',
+              'stored_session_id': 'fixture-session',
+            },
+            'prompt.submit' => {
+              'status': 'queued',
+              'admission_id': 'current',
+              'ref': {
+                'session_id': 'fixture-session',
+                'profile_id': scenario == 'wrong receipt' ? 'wrong' : 'owner',
+              },
+            },
+            _ => <String, dynamic>{},
+          };
+          socket.add(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': frame['id'],
+              if (method == 'prompt.submit' && scenario == 'shared 4001')
+                'error': {'code': 4001, 'message': 'invalid_params'}
+              else
+                'result': result,
+            }),
+          );
+        }
+      });
+      final client = TuiGatewayClient(
+        _connectionFor(server.port),
+        dashboard: _CapabilityDashboardClient(),
+      );
+      addTearDown(client.close);
+      final terminals = <TuiGatewayEvent>[];
+      final firstTerminal = Completer<void>();
+      final events = client.events
+          .where((e) => e.type == 'message.complete')
+          .listen((event) {
+            terminals.add(event);
+            if (!firstTerminal.isCompleted) firstTerminal.complete();
+          });
+      addTearDown(events.cancel);
+      if (scenario == 'unadvertised') {
+        await expectLater(
+          client.createForFirstSubmit(),
+          throwsA(isA<TuiGatewayRpcError>()),
+        );
+        expect(sends, isEmpty);
+        return;
+      }
+      final session = await client.createForFirstSubmit();
+      await expectLater(
+        client.submitPromptIdempotent(
+          session.runtimeSessionId,
+          'hello',
+          'legacy',
+        ),
+        throwsA(isA<TuiGatewayRpcError>()),
+      );
+      expect(sends, isEmpty);
+      final submission = TuiGatewayClient.withSharedSubmissionIdentity(
+        'outbox-id',
+        () => client.submitPrompt(session.runtimeSessionId, 'hello'),
+      );
+      if (scenario == 'accepted') {
+        await submission;
+        await firstTerminal.future.timeout(const Duration(seconds: 2));
+        expect(terminals.map((e) => e.payload['admission_id']), ['current']);
+        expect(
+          client.matchesSharedSubmissionTerminal(terminals.single, 'outbox-id'),
+          isTrue,
+        );
+      } else {
+        await expectLater(
+          submission,
+          throwsA(
+            isA<TuiGatewayRpcError>().having(
+              (e) => e.code,
+              'legacy retry code',
+              isNull,
+            ),
+          ),
+        );
+        expect(terminals, isEmpty);
+        await expectLater(
+          client.submitPrompt(session.runtimeSessionId, 'follow-up'),
+          throwsA(isA<TuiGatewayRpcError>()),
+        );
+      }
+      expect(sends, [
+        {
+          'session_id': 'fixture-session',
+          'text': 'hello',
+          'submission_id': 'outbox-id',
+        },
+      ]);
+    });
+  }
+
   test(
     'REGRESSION_COMP_PREFLIGHT revalidates after asynchronous admission',
     () async {
