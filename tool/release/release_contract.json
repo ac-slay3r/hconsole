@@ -6,7 +6,7 @@
   },
   "sourceAuthorization": {
     "forge": "github.com",
-    "repository": "ac-slay3r/Daeroh",
+    "repository": "ac-slay3r/hconsole",
     "authorizedActors": [
       "ac-slay3r"
     ],
@@ -18,7 +18,7 @@
   },
   "signerContinuity": {
     "direct-public": {
-      "certificateSha256": null,
+      "certificateSha256": "e834c850a26f4db2e5f25c9ace9de4aeafd1500a8ce404fd476e1d76ba75b275",
       "acceptedPredecessorCertificateSha256": null,
       "predecessorCapabilities": null,
       "signatureSchemes": {

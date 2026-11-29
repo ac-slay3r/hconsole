@@ -182,7 +182,7 @@ class Response:
     def read(self):
         return json.dumps({'sha': os.environ['DAEROH_FIXTURE_COMMIT'], 'author': {'login': 'ac-slay3r'}, 'committer': {'login': 'web-flow'}, 'commit': {'verification': {'verified': True, 'reason': 'valid'}}}).encode()
 def recorded_urlopen(request, *args, **kwargs):
-    if request.full_url == 'https://api.github.com/repos/ac-slay3r/Daeroh/commits/' + os.environ['DAEROH_FIXTURE_COMMIT']:
+    if request.full_url == 'https://api.github.com/repos/ac-slay3r/hconsole/commits/' + os.environ['DAEROH_FIXTURE_COMMIT']:
         return Response()
     raise OSError('recorded fixture refuses other network')
 urllib.request.urlopen = recorded_urlopen

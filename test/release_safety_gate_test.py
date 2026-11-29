@@ -1668,7 +1668,7 @@ class Slice6ReleaseIdentityTest(unittest.TestCase):
                     "schema": 1,
                     "sourceAuthorization": {
                         "forge": "github.com",
-                        "repository": "ac-slay3r/Daeroh",
+                        "repository": "ac-slay3r/hconsole",
                         "authorizedActors": ["ac-slay3r"],
                         "authorizedCommitters": ["ac-slay3r", "web-flow"],
                         "requireAuthorAndCommitter": True,
