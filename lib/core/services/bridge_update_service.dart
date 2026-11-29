@@ -8,6 +8,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/build_features.dart';
 import 'agent_runtime/agent_runtime.dart';
 import 'active_chat_service.dart';
 import 'bridge_client.dart';
@@ -181,8 +182,9 @@ class BridgeUpdateService {
     Future<bool> Function()? enabled,
     BridgeUpdateChecker? checker,
     BridgeUpdater? updater,
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
   }) async {
-    if (conn.readOnly || conn.onDeviceLoopback) {
+    if (!mobileBridgeEnabled || conn.readOnly || conn.onDeviceLoopback) {
       return BridgeMaintenanceResult.skipped;
     }
     // Con una actualización de Hermes en curso no se reinicia ni sustituye el
@@ -230,7 +232,12 @@ class BridgeUpdateService {
           detail: result.detail,
         );
       }
-      final result = await update(conn, target: check.target, automatic: true);
+      final result = await update(
+        conn,
+        target: check.target,
+        automatic: true,
+        mobileBridgeEnabled: mobileBridgeEnabled,
+      );
       return BridgeMaintenanceResult(
         checked: true,
         updated: result.ok,
@@ -248,7 +255,7 @@ class BridgeUpdateService {
   }
 
   static Future<BridgeUpdateCheck> _automaticCheck(SavedConnection conn) {
-    return check(conn, allowRemote: true);
+    return check(conn, allowRemote: true, mobileBridgeEnabled: true);
   }
 
   @visibleForTesting
@@ -284,7 +291,9 @@ class BridgeUpdateService {
     bool allowRemote = false,
     BridgeReleaseTargetResolver? targetResolver,
     BridgeVersionProbe? versionProbe,
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
   }) async {
+    if (!mobileBridgeEnabled) return BridgeUpdateCheck.none;
     final base = await _effectiveBridgeUrl(conn);
     if (base.isEmpty) return BridgeUpdateCheck.none;
     var available = packagedVersion;
@@ -302,7 +311,7 @@ class BridgeUpdateService {
       }
     }
     try {
-      final v = await (versionProbe ?? BridgeClient.probeVersion)(base);
+      final v = await (versionProbe ?? _probeLegacyVersion)(base);
       if (v == null || v.isEmpty) return BridgeUpdateCheck.none;
       return BridgeUpdateCheck(
         installed: v,
@@ -337,12 +346,19 @@ class BridgeUpdateService {
     bool forceRemoteRepair = false,
     Duration verificationTimeout = const Duration(seconds: 90),
     Duration verificationRetryDelay = const Duration(seconds: 2),
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
   }) async {
     if (conn.readOnly) {
       return const BridgeUpdateResult.failure(
         BridgeUpdateFailure.readOnly,
         'La instancia está en modo solo lectura.',
         manualAction: true,
+      );
+    }
+    if (!mobileBridgeEnabled) {
+      return const BridgeUpdateResult.failure(
+        BridgeUpdateFailure.repairUnsupported,
+        mobileBridgeUnavailableMessage,
       );
     }
     final bridgeUrl = await _effectiveBridgeUrl(conn);
@@ -359,7 +375,7 @@ class BridgeUpdateService {
       );
     }
 
-    final probe = versionProbe ?? BridgeClient.probeVersion;
+    final probe = versionProbe ?? _probeLegacyVersion;
     try {
       final installed = await probe(bridgeUrl);
       if (!forceRemoteRepair &&
@@ -420,7 +436,11 @@ class BridgeUpdateService {
         result = await legacyInstaller(release, onProgress);
       } else {
         final api = ApiClient(baseUrl: conn.gatewayUrl, apiKey: conn.apiKey);
-        final remoteInstaller = RemoteBridgeInstaller(api, conn);
+        final remoteInstaller = RemoteBridgeInstaller(
+          api,
+          conn,
+          mobileBridgeEnabled: mobileBridgeEnabled,
+        );
         try {
           final installed = await remoteInstaller.install(
             release: release,
@@ -505,7 +525,11 @@ class BridgeUpdateService {
     // sustituye el secreto del Bridge en Keystore.
     String? provisioned;
     try {
-      provisioned = await BridgeClient.provision(bridgeUrl, conn.apiKey.trim());
+      provisioned = await BridgeClient.provision(
+        bridgeUrl,
+        conn.apiKey.trim(),
+        mobileBridgeEnabled: true,
+      );
     } catch (_) {
       provisioned = null;
     }
@@ -542,7 +566,11 @@ class BridgeUpdateService {
     BridgeRelease release,
     void Function(String message)? onProgress,
   ) async {
-    final client = BridgeClient(baseUrl: bridgeUrl, token: token);
+    final client = BridgeClient(
+      baseUrl: bridgeUrl,
+      token: token,
+      mobileBridgeEnabled: true,
+    );
     var authorized = false;
     var supported = false;
     try {
@@ -614,6 +642,9 @@ class BridgeUpdateService {
   }
 
   /// Espera a que el bridge vuelva anunciando al menos [targetVersion].
+  static Future<String?> _probeLegacyVersion(String baseUrl) =>
+      BridgeClient.probeVersion(baseUrl, mobileBridgeEnabled: true);
+
   static Future<String?> _waitForBridgeVersion(
     SavedConnection conn, {
     required String targetVersion,

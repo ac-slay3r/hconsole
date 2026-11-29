@@ -378,7 +378,7 @@ void main() {
         );
       }
     }
-    for (final locale in ['values', 'values-es']) {
+    for (final locale in ['values']) {
       final strings = read(
         'android/app/src/main/res/$locale/bot_mode_widgets.xml',
       );
@@ -661,13 +661,11 @@ void main() {
     expect(publisher, contains('HermesControlWidgetProvider'));
   });
 
-  test('widget has localized Material You and OLED-safe resources', () {
+  test('widget has English, Material You, and OLED-safe resources', () {
     final strings = File(
       'android/app/src/main/res/values/new_session_widget.xml',
     ).readAsStringSync();
-    final spanish = File(
-      'android/app/src/main/res/values-es/new_session_widget.xml',
-    ).readAsStringSync();
+
     final dynamic = File(
       'android/app/src/main/res/values-v31/new_session_widget.xml',
     ).readAsStringSync();
@@ -679,22 +677,21 @@ void main() {
     ).readAsStringSync();
 
     expect(strings, contains('name="new_session_widget_action"'));
-    expect(spanish, contains('Nueva conversación'));
+    expect(strings, contains('New conversation'));
     expect(strings, contains('name="hermes_widget_session"'));
-    expect(spanish, contains('name="hermes_widget_session"'));
+
     expect(strings, contains('name="hermes_widget_instance"'));
-    expect(spanish, contains('name="hermes_widget_instance"'));
-    expect(spanish, contains('>Instancia</string>'));
+    expect(strings, contains('>Instance</string>'));
     expect(strings, contains('name="hermes_widget_agent"'));
-    expect(spanish, contains('name="hermes_widget_agent"'));
+
     expect(strings, contains('name="hermes_widget_compact_name"'));
     expect(strings, contains('name="hermes_widget_control_name"'));
     expect(strings, contains('name="hermes_widget_dashboard_name"'));
-    expect(spanish, contains('Hermes · Compacto'));
-    expect(spanish, contains('Hermes · Controles'));
-    expect(spanish, contains('Hermes · Panel'));
+    expect(strings, contains('Hermes · Compact'));
+    expect(strings, contains('Hermes · Controls'));
+    expect(strings, contains('Hermes · Dashboard'));
     expect(strings, contains('name="new_session_widget_composer_hint"'));
-    expect(spanish, contains('Escribe a Hermes'));
+    expect(strings, contains('Message Hermes'));
     expect(dynamic, contains('@android:color/system_neutral1_50'));
     expect(dynamic, contains('@android:color/system_accent1_700'));
     expect(dynamicNight, contains('@android:color/black'));

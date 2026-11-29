@@ -13,27 +13,27 @@ DATA_WAS_ENABLED=0
 
 usage() {
   cat <<'USAGE'
-Uso: tool/qa/resilience_smoke.sh <acción> [argumento]
+Usage: tool/qa/resilience_smoke.sh <action> [argument]
 
-Acciones:
-  doctor                 Comprueba ADB, dispositivo y paquete QA (solo lectura).
-  launch                 Abre exclusivamente la aplicación QA.
-  background             Envía el dispositivo a Inicio.
-  force-stop             Fuerza el cierre exclusivamente del paquete QA.
-  relaunch               Fuerza el cierre y vuelve a abrir QA.
-  network-flap [seg]     Corta Wi-Fi/datos y los restaura (1-300 s; 10 por defecto).
-  crash-check            Cuenta errores fatales del PID QA sin imprimir contenido.
-  exit-info              Resume ApplicationExitInfo del paquete QA.
-  meminfo                Resume memoria del proceso QA.
-  menu                   Laboratorio interactivo con restauración al salir.
+Actions:
+  doctor                 Checks ADB, the device, and the QA package (read-only).
+  launch                 Launches only the QA app.
+  background             Returns the device to the Home screen.
+  force-stop             Force-stops only the QA package.
+  relaunch               Force-stops and relaunches QA.
+  network-flap [sec]     Disables Wi-Fi and mobile data and then restores them (1-300 s; default 10).
+  crash-check            Counts fatal errors for the QA PID without printing log contents.
+  exit-info              Summarizes ApplicationExitInfo for the QA package.
+  meminfo                Summarizes QA process memory.
+  menu                   Interactive lab that restores network state on exit.
 
-Variables opcionales:
-  ANDROID_SERIAL         Serial ADB físico; obligatorio y nunca versionado.
-  ADB_BIN                Ejecutable adb; por defecto "adb".
+Environment variables:
+  ANDROID_SERIAL         Required physical-device ADB serial; never tracked in Git.
+  ADB_BIN                ADB executable; defaults to "adb".
 
-El script no borra datos, no desinstala, no instala APKs y no ejecuta comandos
-contra servidores. Todas las mutaciones se limitan al paquete QA o a un corte de
-red temporal cuyo estado anterior se restaura incluso al interrumpir el proceso.
+This script does not clear data, uninstall packages, install APKs, or run
+commands against servers. Changes are limited to the QA package or a temporary
+network interruption. The previous network state is restored even on interruption.
 USAGE
 }
 
@@ -47,18 +47,18 @@ adb_device() {
 }
 
 require_device() {
-  command -v "$ADB_BIN" >/dev/null 2>&1 || fail "adb no está disponible"
+  command -v "$ADB_BIN" >/dev/null 2>&1 || fail "adb is not available"
   [[ -n "$SERIAL" ]] ||
-    fail "define ANDROID_SERIAL con el dispositivo físico autorizado"
+    fail "set ANDROID_SERIAL to the authorized physical device"
   [[ "$(adb_device get-state 2>/dev/null)" == "device" ]] ||
-    fail "el dispositivo $SERIAL no está conectado/autorizado"
+    fail "device $SERIAL is not connected or authorized"
 }
 
 require_qa_package() {
   local installed
   installed="$(adb_device shell pm list packages "$QA_PACKAGE" | tr -d '\r')"
   [[ "$installed" == "package:$QA_PACKAGE" ]] ||
-    fail "no está instalado el paquete QA exacto: $QA_PACKAGE"
+    fail "the exact QA package is not installed: $QA_PACKAGE"
 }
 
 ready() {
@@ -74,19 +74,19 @@ launch_qa() {
   ready
   adb_device shell monkey -p "$QA_PACKAGE" -c android.intent.category.LAUNCHER 1 \
     >/dev/null
-  printf 'QA abierta: %s\n' "$QA_PACKAGE"
+  printf 'QA launched: %s\n' "$QA_PACKAGE"
 }
 
 background_qa() {
   ready
   adb_device shell input keyevent KEYCODE_HOME
-  printf 'Dispositivo enviado a Inicio; datos de QA intactos.\n'
+  printf 'Returned to the Home screen; QA data is unchanged.\n'
 }
 
 force_stop_qa() {
   ready
   adb_device shell am force-stop "$QA_PACKAGE"
-  printf 'Cierre forzado aplicado solo a %s\n' "$QA_PACKAGE"
+  printf 'Force-stopped only %s\n' "$QA_PACKAGE"
 }
 
 setting_is_enabled() {
@@ -121,20 +121,20 @@ restore_network() {
   fi
 
   NETWORK_CAPTURED=0
-  printf 'Red restaurada al estado previo (Wi-Fi=%s, datos=%s).\n' \
+  printf 'Restored previous network state (Wi-Fi=%s, datos=%s).\n' \
     "$WIFI_WAS_ENABLED" "$DATA_WAS_ENABLED"
 }
 
 network_flap() {
   local seconds="${1:-10}"
-  [[ "$seconds" =~ ^[0-9]+$ ]] || fail "la duración debe ser un entero"
-  ((seconds >= 1 && seconds <= 300)) || fail "la duración debe estar entre 1 y 300 s"
+  [[ "$seconds" =~ ^[0-9]+$ ]] || fail "duration must be an integer"
+  ((seconds >= 1 && seconds <= 300)) || fail "duration must be between 1 and 300 s"
   ready
   capture_network_state
   trap restore_network EXIT INT TERM
   adb_device shell svc wifi disable >/dev/null
   adb_device shell svc data disable >/dev/null
-  printf 'Red cortada durante %s s...\n' "$seconds"
+  printf 'Disabling the network for %s s...\n' "$seconds"
   sleep "$seconds"
   restore_network
   trap - EXIT INT TERM
@@ -144,7 +144,7 @@ crash_check() {
   local pid output fatal_count flutter_count
   ready
   pid="$(qa_pid)"
-  [[ -n "$pid" ]] || fail "QA no está en ejecución"
+  [[ -n "$pid" ]] || fail "QA is not running"
   output="$(adb_device logcat -d --pid="$pid" '*:E' 2>/dev/null || true)"
   fatal_count="$(grep -cE 'FATAL EXCEPTION|AndroidRuntime.*FATAL' <<<"$output" || true)"
   flutter_count="$(grep -cE 'FlutterError|Unhandled Exception' <<<"$output" || true)"
@@ -171,7 +171,7 @@ meminfo() {
   local pid output
   ready
   pid="$(qa_pid)"
-  [[ -n "$pid" ]] || fail "QA no está en ejecución"
+  [[ -n "$pid" ]] || fail "QA is not running"
   output="$(adb_device shell dumpsys meminfo "$QA_PACKAGE" 2>/dev/null)"
   printf 'PID=%s\n' "$pid"
   printf '%s\n' "$output" | awk '
@@ -191,8 +191,8 @@ doctor() {
   version="$(adb_device shell dumpsys package "$QA_PACKAGE" | awk -F= '/versionName=/{print $2; exit}' | tr -d '\r')"
   printf 'ADB OK: serial=%s modelo=%s Android=%s API=%s\n' \
     "$SERIAL" "$model" "$release" "$sdk"
-  printf 'Paquete QA exacto instalado: %s version=%s\n' "$QA_PACKAGE" "$version"
-  printf 'Guardas activas: sin clear-data, uninstall, install ni comandos de servidor.\n'
+  printf 'Exact QA package installed: %s version=%s\n' "$QA_PACKAGE" "$version"
+  printf 'Safeguards active: no clear-data, uninstall, install, or server commands.\n'
 }
 
 interactive_menu() {
@@ -201,8 +201,8 @@ interactive_menu() {
   trap restore_network EXIT INT TERM
   while true; do
     printf '\n[1] doctor  [2] launch  [3] background  [4] force-stop\n'
-    printf '[5] relaunch [6] red 10 s [7] crash-check [8] exit-info\n'
-    printf '[9] meminfo  [0] salir\n> '
+    printf '[5] relaunch [6] network flap (10 s) [7] crash-check [8] exit-info\n'
+    printf '[9] meminfo  [0] exit\n> '
     read -r choice
     case "$choice" in
       1) doctor ;;
@@ -215,7 +215,7 @@ interactive_menu() {
       8) exit_info ;;
       9) meminfo ;;
       0) break ;;
-      *) printf 'Opción no válida.\n' >&2 ;;
+      *) printf 'Invalid option.\n' >&2 ;;
     esac
   done
   restore_network
@@ -236,7 +236,7 @@ main() {
     meminfo) meminfo ;;
     menu) interactive_menu ;;
     -h|--help|help) usage ;;
-    *) usage; [[ -z "$action" ]] || fail "acción desconocida: $action" ;;
+    *) usage; [[ -z "$action" ]] || fail "unknown action: $action" ;;
   esac
 }
 

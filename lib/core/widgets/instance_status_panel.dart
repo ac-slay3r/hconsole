@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../../l10n/app_localizations.dart';
 import '../../main.dart';
+import '../config/build_features.dart';
 import '../screens/local_instance_control_screen.dart';
 import '../screens/onboarding/server_setup_screen.dart';
 import '../services/bridge_client.dart';
@@ -31,7 +32,7 @@ Future<void> showInstanceStatusSheet(
     maxHeightFactor: 0.84,
     builder: (_) => InstanceStatusPanel(
       connection: connection,
-      bridgeManager: appState?.bridgeManager,
+      bridgeManager: kMobileBridgeEnabled ? appState?.bridgeManager : null,
       notifications: appState?.notifications,
       connManager: appState?.connManager,
     ),

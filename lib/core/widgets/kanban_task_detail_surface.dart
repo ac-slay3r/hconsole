@@ -150,7 +150,7 @@ class _KanbanTaskDetailSurfaceState extends State<KanbanTaskDetailSurface> {
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     final colors = Theme.of(context).hermes;
-    final copy = _KanbanDetailCopy.forLocale(s.localeName);
+    final copy = const _KanbanDetailCopy();
     final detail = widget.detail;
     final task = detail.task;
     final meta = <String>[
@@ -960,64 +960,47 @@ class _DiagnosticTile extends StatelessWidget {
 }
 
 class _KanbanDetailCopy {
-  final bool spanish;
+  const _KanbanDetailCopy();
 
-  const _KanbanDetailCopy._(this.spanish);
-
-  factory _KanbanDetailCopy.forLocale(String localeName) =>
-      _KanbanDetailCopy._(localeName.toLowerCase().startsWith('es'));
-
-  String get readOnly => spanish
-      ? 'Esta instancia está en modo solo lectura.'
-      : 'This instance is read-only.';
-  String get objective =>
-      spanish ? 'Objetivo · leer completo' : 'Objective · read all';
-  String get result => spanish ? 'Resultado' : 'Result';
-  String get latestSummary => spanish ? 'Último resumen' : 'Latest summary';
-  String get diagnostics => spanish ? 'Diagnósticos' : 'Diagnostics';
-  String get dependencies => spanish ? 'Dependencias' : 'Dependencies';
-  String get parents => spanish ? 'Depende de' : 'Depends on';
-  String get children => spanish ? 'Desbloquea' : 'Unblocks';
-  String get blockedBy => spanish ? 'Bloqueada por' : 'Blocked by';
-  String get blocks => spanish ? 'Bloquea' : 'Blocks';
-  String get childResults => spanish ? 'Subtareas' : 'Child tasks';
-  String get comments => spanish ? 'Comentarios' : 'Comments';
-  String get noComments =>
-      spanish ? 'Todavía no hay comentarios.' : 'No comments yet.';
-  String get someone => spanish ? 'Alguien' : 'Someone';
-  String get addComment => spanish ? 'Añadir comentario' : 'Add a comment';
-  String get messageWorker =>
-      spanish ? 'Enviar una nota al worker' : 'Message the worker';
-  String get send => spanish ? 'Enviar' : 'Send';
-  String get attachments => spanish ? 'Adjuntos' : 'Attachments';
-  String get noAttachments => spanish ? 'No hay adjuntos.' : 'No attachments.';
-  String get uploadAttachment =>
-      spanish ? 'Subir adjunto' : 'Upload attachment';
-  String get download => spanish ? 'Descargar' : 'Download';
-  String get deleteAttachment =>
-      spanish ? 'Eliminar adjunto' : 'Delete attachment';
-  String get runs => spanish ? 'Ejecuciones' : 'Runs';
-  String get run => spanish ? 'Ejecución' : 'Run';
-  String get inspect => spanish ? 'Inspeccionar' : 'Inspect';
-  String get terminate => spanish ? 'Terminar ejecución' : 'Terminate run';
-  String get log => spanish ? 'Log' : 'Log';
-  String get activity => spanish ? 'Actividad' : 'Activity';
-  String get showAll => spanish ? 'Mostrar toda' : 'Show all';
-  String get showLess => spanish ? 'Mostrar menos' : 'Show less';
-  String get operations => spanish ? 'Operaciones' : 'Operations';
-  String get model => spanish ? 'Modelo de esta tarea' : 'Task model';
-  String get inheritModel =>
-      spanish ? 'Heredar del perfil' : 'Inherit from profile';
-  String get reassign => spanish ? 'Reasignar' : 'Reassign';
-  String get reclaim =>
-      spanish ? 'Recuperar y reencolar' : 'Reclaim and requeue';
-  String get specify => spanish ? 'Especificar' : 'Specify';
-  String get decompose => spanish ? 'Descomponer' : 'Decompose';
-  String get notifyWhenDone =>
-      spanish ? 'Avisarme cuando termine' : "Notify me when it's done";
-  String get muteNotifications =>
-      spanish ? 'Silenciar notificaciones' : 'Mute notifications';
-  String get muteNotificationsSub => spanish
-      ? 'No avisar de cambios de estado de esta tarea, aunque los resultados de Kanban estén activados'
-      : "Don't notify status changes for this task, even if Kanban results are enabled";
+  String get readOnly => 'This instance is read-only.';
+  String get objective => 'Objective · read all';
+  String get result => 'Result';
+  String get latestSummary => 'Latest summary';
+  String get diagnostics => 'Diagnostics';
+  String get dependencies => 'Dependencies';
+  String get parents => 'Depends on';
+  String get children => 'Unblocks';
+  String get blockedBy => 'Blocked by';
+  String get blocks => 'Blocks';
+  String get childResults => 'Child tasks';
+  String get comments => 'Comments';
+  String get noComments => 'No comments yet.';
+  String get someone => 'Someone';
+  String get addComment => 'Add a comment';
+  String get messageWorker => 'Message the worker';
+  String get send => 'Send';
+  String get attachments => 'Attachments';
+  String get noAttachments => 'No attachments.';
+  String get uploadAttachment => 'Upload attachment';
+  String get download => 'Download';
+  String get deleteAttachment => 'Delete attachment';
+  String get runs => 'Runs';
+  String get run => 'Run';
+  String get inspect => 'Inspect';
+  String get terminate => 'Terminate run';
+  String get log => 'Log';
+  String get activity => 'Activity';
+  String get showAll => 'Show all';
+  String get showLess => 'Show less';
+  String get operations => 'Operations';
+  String get model => 'Task model';
+  String get inheritModel => 'Inherit from profile';
+  String get reassign => 'Reassign';
+  String get reclaim => 'Reclaim and requeue';
+  String get specify => 'Specify';
+  String get decompose => 'Decompose';
+  String get notifyWhenDone => "Notify me when it's done";
+  String get muteNotifications => 'Mute notifications';
+  String get muteNotificationsSub =>
+      "Don't notify status changes for this task, even if Kanban results are enabled";
 }

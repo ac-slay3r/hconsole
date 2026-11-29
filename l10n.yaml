@@ -1,7 +1,6 @@
-# Configuración de gen-l10n (flutter gen-l10n / build con `generate: true`).
-# ARB base = español; la clase generada es `Strings` (AppLocalizations).
+# Flutter generates Strings from the canonical English message catalog.
 arb-dir: lib/l10n
-template-arb-file: app_es.arb
+template-arb-file: app_en.arb
 output-localization-file: app_localizations.dart
 output-class: Strings
 nullable-getter: false

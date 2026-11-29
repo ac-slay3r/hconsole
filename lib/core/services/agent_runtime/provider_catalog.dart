@@ -47,7 +47,7 @@ class ProviderOption {
 
   /// Pista para el campo de modelo.
   String get modelHint =>
-      models.isEmpty ? 'nombre del modelo' : 'ej. ${models.take(3).join(', ')}';
+      models.isEmpty ? 'model name' : 'e.g. ${models.take(3).join(', ')}';
 }
 
 class ProviderCatalog {
@@ -141,25 +141,25 @@ class ProviderCatalog {
     ProviderOption(
       id: 'nous',
       label: 'Nous Portal',
-      blurb: 'OAuth — cubre modelo + herramientas',
+      blurb: 'OAuth — model and tools',
       auth: ProviderAuth.oauth,
     ),
     ProviderOption(
       id: 'codex',
       label: 'ChatGPT / Codex',
-      blurb: 'OAuth — cuenta OpenAI',
+      blurb: 'OAuth — OpenAI account',
       auth: ProviderAuth.oauth,
     ),
     ProviderOption(
       id: 'minimax-oauth',
       label: 'MiniMax (OAuth)',
-      blurb: 'OAuth — sin API key',
+      blurb: 'OAuth — no API key required',
       auth: ProviderAuth.oauth,
     ),
     ProviderOption(
       id: 'xai-oauth',
       label: 'xAI Grok (OAuth)',
-      blurb: 'OAuth — sin API key',
+      blurb: 'OAuth — no API key required',
       auth: ProviderAuth.oauth,
     ),
   ];
@@ -169,7 +169,7 @@ class ProviderCatalog {
     ProviderOption(
       id: 'ollama',
       label: 'Ollama (local)',
-      blurb: 'Modelos descargados localmente',
+      blurb: 'Locally downloaded models',
       auth: ProviderAuth.local,
     ),
   ];

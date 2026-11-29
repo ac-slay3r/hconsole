@@ -116,18 +116,18 @@ class ProfilePetService {
     // no se registra; el resto sí, sin datos sensibles.
     if (error is TuiGatewayRpcError && error.code == -32601) return;
     debugPrint(
-      '[profile-pet] $method falló (se conserva lo local): ${_kind(error)}',
+      '[profile-pet] $method failed (keeping local data): ${_kind(error)}',
     );
   }
 
   void _logWrite(String method, Object error) {
     if (error is TuiGatewayRpcError && error.code == -32601) return;
     debugPrint(
-      '[profile-pet] $method no aplicado en el servidor: ${_kind(error)}',
+      '[profile-pet] $method was not applied on the server: ${_kind(error)}',
     );
   }
 
   String _kind(Object error) => error is TuiGatewayRpcError
-      ? 'código ${error.code}'
+      ? 'code ${error.code}'
       : error.runtimeType.toString();
 }

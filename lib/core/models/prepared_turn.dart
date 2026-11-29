@@ -141,10 +141,63 @@ class PreparedTurnRetryBoundary {
   }
 }
 
+/// An accepted REST run, scoped to this turn's connection, profile, and
+/// client turn ID by its enclosing outbox record. A route may have a separate
+/// durable server session key. Neither credentials nor response text belong here.
+class PreparedRestRunReceipt {
+  const PreparedRestRunReceipt._(
+    this.runId,
+    this.gatewayBase,
+    this.serverSessionId,
+  );
+
+  final String runId;
+  final String gatewayBase;
+  final String serverSessionId;
+
+  Map<String, String> toJson() => {
+    'run_id': runId,
+    'gateway_base': gatewayBase,
+    'server_session_id': serverSessionId,
+  };
+
+  static PreparedRestRunReceipt? tryCreate({
+    required Object? runId,
+    required Object? gatewayBase,
+    required Object? serverSessionId,
+  }) {
+    bool valid(Object? value) =>
+        value is String &&
+        value.isNotEmpty &&
+        value == value.trim() &&
+        !value.contains(RegExp(r'[\x00-\x1f\x7f]'));
+    if (!valid(runId) ||
+        runId == '.' ||
+        runId == '..' ||
+        !valid(gatewayBase) ||
+        !valid(serverSessionId)) {
+      return null;
+    }
+    return PreparedRestRunReceipt._(
+      runId as String,
+      gatewayBase as String,
+      serverSessionId as String,
+    );
+  }
+
+  static PreparedRestRunReceipt? fromJson(Object? raw) => raw is Map
+      ? tryCreate(
+          runId: raw['run_id'],
+          gatewayBase: raw['gateway_base'],
+          serverSessionId: raw['server_session_id'],
+        )
+      : null;
+}
+
 /// Lote local recuperable de un único envío. Todo el JSON se guarda cifrado;
 /// IDs, texto, nombres y rutas nunca deben copiarse a logs/diagnósticos.
 class PreparedTurn {
-  static const schemaVersion = 5;
+  static const schemaVersion = 6;
 
   final String connectionId;
   final String sessionId;
@@ -174,6 +227,7 @@ class PreparedTurn {
   /// Frontera durable capturada al enviar. `null` = lote anterior a 1.2.13
   /// (sin frontera persistida).
   final PreparedTurnRetryBoundary? retryBoundary;
+  final PreparedRestRunReceipt? restRunReceipt;
 
   const PreparedTurn({
     required this.connectionId,
@@ -196,7 +250,17 @@ class PreparedTurn {
     this.queued = false,
     this.replyLanguage,
     this.retryBoundary,
+    this.restRunReceipt,
   }) : fullText = fullText ?? text;
+
+  bool get isUnsettledRestDelivery =>
+      transport == PreparedTurnTransport.rest &&
+      const {
+        PreparedTurnState.submitting,
+        PreparedTurnState.ambiguous,
+        PreparedTurnState.accepted,
+        PreparedTurnState.running,
+      }.contains(state);
 
   String get storageId =>
       jsonEncode([connectionId, profile, sessionId, clientTurnId]);
@@ -251,6 +315,7 @@ class PreparedTurn {
     bool? queued,
     String? replyLanguage,
     PreparedTurnRetryBoundary? retryBoundary,
+    PreparedRestRunReceipt? restRunReceipt,
   }) => PreparedTurn(
     connectionId: connectionId,
     sessionId: sessionId,
@@ -272,6 +337,7 @@ class PreparedTurn {
     queued: queued ?? this.queued,
     replyLanguage: replyLanguage ?? this.replyLanguage,
     retryBoundary: retryBoundary ?? this.retryBoundary,
+    restRunReceipt: restRunReceipt ?? this.restRunReceipt,
   );
 
   Map<String, dynamic> toJson() => {
@@ -298,6 +364,7 @@ class PreparedTurn {
     if (replyLanguage == 'en' || replyLanguage == 'es')
       'reply_language': replyLanguage,
     if (retryBoundary != null) 'retry_boundary': retryBoundary!.toJson(),
+    if (restRunReceipt != null) 'rest_run_receipt': restRunReceipt!.toJson(),
   };
 
   factory PreparedTurn.fromJson(Map<String, dynamic> json) {
@@ -306,6 +373,7 @@ class PreparedTurn {
         persistedSchema != 2 &&
         persistedSchema != 3 &&
         persistedSchema != 4 &&
+        persistedSchema != 5 &&
         persistedSchema != schemaVersion) {
       throw const FormatException('Unsupported prepared turn schema');
     }
@@ -321,7 +389,9 @@ class PreparedTurn {
       throw const FormatException('Invalid prepared turn timestamps');
     }
     int? queueOrder;
-    if ((persistedSchema == 4 || persistedSchema == schemaVersion) &&
+    if ((persistedSchema == 4 ||
+            persistedSchema == 5 ||
+            persistedSchema == schemaVersion) &&
         json.containsKey('queue_order')) {
       final rawQueueOrder = json['queue_order'];
       if (rawQueueOrder is! int || rawQueueOrder < 0) {
@@ -408,6 +478,9 @@ class PreparedTurn {
           ? 'en'
           : null,
       retryBoundary: PreparedTurnRetryBoundary.fromJson(json['retry_boundary']),
+      restRunReceipt: persistedSchema == schemaVersion
+          ? PreparedRestRunReceipt.fromJson(json['rest_run_receipt'])
+          : null,
     );
   }
 }

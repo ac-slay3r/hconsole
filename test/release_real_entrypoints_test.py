@@ -38,6 +38,7 @@ PYTHON = sys.executable
 sys.path.insert(0, str(ROOT / "tool/release"))
 sys.path.insert(0, str(ROOT / "test"))
 import inspect_public_apk as inspector
+import release_safety_gate_test as fixture_tools
 
 
 def release_tag(root: Path) -> str:
@@ -82,7 +83,7 @@ REAL_ROWS = {
     "permissions (missing)": "APK permissions (missing) does not match",
     "forbidden permissions": "APK forbidden permissions does not match",
     "foreground services": "APK foreground-service declarations do not match",
-    "required package queries": "APK package queries do not match",
+    "retired package queries": "APK declares retired Termux/F-Droid/market package visibility",
     "signer certificate": "APK signer certificate does not match",
     "predecessor certificate": "APK signing lineage predecessor does not match",
     **{f"lineage capability {name}": "APK signing lineage predecessor capabilities do not match" for name in CAPABILITIES},
@@ -300,7 +301,7 @@ urllib.request.urlopen = recorded_urlopen
             "permissions (missing)": {"permissions": [p for p in x["permissions"] if p["name"] != "android.permission.INTERNET"]},
             "forbidden permissions": {"permissions": x["permissions"] + [{"name": "android.permission.READ_PHONE_STATE"}]},
             "foreground services": {"foregroundServices": [{"name": ".WrongService", "types": ["dataSync"]}]},
-            "required package queries": {"requiredPackageQueries": ["org.fdroid.fdroid"]},
+            "retired package queries": {"requiredPackageQueries": ["org.fdroid.fdroid"]},
             "release artifact debuggable": {"debuggable": True},
             "release artifact test-only": {"testOnly": True},
         }
@@ -340,6 +341,7 @@ urllib.request.urlopen = recorded_urlopen
         def tool(path, *args):
             return self.launch(path, *args).stdout
         manifest = inspector.parse_manifest(tool(ANALYZER, "manifest", "print", artifact))
+        manifest.pop("marketQuery")  # Internal policy input, not a sidecar field.
         signer, current = inspector.signature_measurement(tool(APKSIGNER, "verify", "--verbose", "--print-certs", "--min-sdk-version", "29", artifact))
         legacy = None if self.first_signer else inspector.signature_measurement(tool(APKSIGNER, "verify", "--verbose", "--print-certs", "--min-sdk-version", "27", artifact))[1]
         current["v1"] = current["v1"] or inspector.jar_signature_scheme_present(artifact)
@@ -361,8 +363,12 @@ urllib.request.urlopen = recorded_urlopen
         if evidence.exists():
             shutil.rmtree(evidence)
         evidence.mkdir()
-        report = {"schema": 1, "channel": "direct-public", "gatePassed": True, "inputsCryptographicallyPinned": False, "observedTwoBuildByteIdentity": True, "byteReproducible": False, "claim": "observed-two-build-byte-identical", "artifacts": [{"name": n, "byteIdentical": True, "firstSha256": sha(self.public / n), "secondSha256": sha(self.public / n)} for n in APKS]}
-        (evidence / "rebuild-comparison.json").write_bytes(canonical(report))
+        output = self.root.parent / "direct-public-double-output"
+        if output.exists():
+            shutil.rmtree(output)
+        _, self.double_manifest = fixture_tools.Slice3BuildBindingTest().double_output(
+            self.root, [self.public / name for name in APKS], "direct-public", signer=self.signer)
+        shutil.copy2(output / "rebuild-comparison.json", evidence)
         self.archived = {}
         for name in APKS:
             facts = self.measured_sidecar(name)
@@ -372,8 +378,14 @@ urllib.request.urlopen = recorded_urlopen
             common = {"inputFingerprint": self.inputs["buildInputsSha256"], "sourceCommit": self.source["commit"]}
             components = [{"id": "pkg:fixture", "license": "MIT", "evidence": "LICENSE"}]
             assets = [{"path": "assets/fixture", "license": "MIT", "evidence": "LICENSE"}]
-            packaged = [{"path": "lib/fixture.so", "license": "MIT", "evidence": "LICENSE"}]
-            docs = {"public-apk-facts.json": facts, "fullRelease.cdx.json": {"schema": 1, "metadata": common, "components": components}, "fullRelease.artifact.json": {"schema": 1, **common, "artifact": {"name": name, "sha256": sha(self.public / name)}, "packagedEntries": packaged}, "source-assets.json": {"schema": 1, **common, "assets": assets}, "fullRelease.license-review.json": {"schema": 1, "status": "COMPLETE", **common, "dependencyComponents": components, "sourceAssets": assets, "packagedEntries": packaged, "unresolved": []}}
+            member_path = f"lib/{APKS[name]}/libapp.so"
+            with zipfile.ZipFile(self.public / name) as apk:
+                member = apk.read(member_path)
+            packaged = [{"path": member_path, "license": "GPL-3.0-only", "evidence": "LICENSE"}]
+            inventory = [{"path": member_path, "license": "GPL-3.0-only", "licenseEvidence": "LICENSE",
+                          "kind": "native-binary", "reviewedComponent": "hermes-console application native snapshot",
+                          "size": len(member), "sha256": hashlib.sha256(member).hexdigest()}]
+            docs = {"public-apk-facts.json": facts, "fullRelease.cdx.json": {"schema": 1, "metadata": common, "components": components}, "fullRelease.artifact.json": {"schema": 1, **common, "artifact": facts["artifact"], "packagedFiles": inventory}, "source-assets.json": {"schema": 1, **common, "assets": assets}, "fullRelease.license-review.json": {"schema": 1, "status": "COMPLETE", **common, "dependencyComponents": components, "sourceAssets": assets, "packagedEntries": packaged, "unresolved": []}}
             for leaf, value in docs.items():
                 (d / leaf).write_bytes(canonical(value))
         (evidence / "SHA256SUMS").write_text(''.join(f"{sha(p)}  {p.relative_to(evidence).as_posix()}\n" for p in sorted(evidence.rglob('*')) if p.is_file()))
@@ -491,8 +503,7 @@ class ProductionProvenanceCliRealEntrypointsTest(_RealEntrypointMixin, unittest.
         """Real indented generator output must cross the final provenance boundary."""
         f = fixture()
         f.install_variant("control")
-        environment = {**os.environ, "HERMES_LOCAL_AGENT": "true",
-                       "SBOM_GIT_COMMIT": f.commit,
+        environment = {**os.environ, "SBOM_GIT_COMMIT": f.commit,
                        "RELEASE_INPUT_FINGERPRINT": f.inputs["buildInputsSha256"]}
         checked([LAUNCHER, "flutter", "pub", "get"], cwd=f.root, env=environment)
         inputs = f.public.parent / "release-evidence"
@@ -520,7 +531,7 @@ class ProductionProvenanceCliRealEntrypointsTest(_RealEntrypointMixin, unittest.
 
 class FinalPublicAssetsShellRealEntrypointsTest(_RealEntrypointMixin, unittest.TestCase):
     def invoke(self, f):
-        return run(["bash", f.root / "tool/release/validate_public_assets.sh", f.public, f.tag, f.commit, f.toolchain], env=f.environment())
+        return run(["bash", f.root / "tool/release/validate_public_assets.sh", f.public, f.tag, f.commit, f.toolchain, f.double_manifest], env=f.environment())
 
 
 def row_test_name(row):

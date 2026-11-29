@@ -130,7 +130,7 @@ build_replica() {
         ANDROID_SDK_ROOT="$CLEAN_ANDROID_SDK_ROOT" JAVA_HOME="$CLEAN_JAVA_HOME" \
         flutter build apk --release --flavor full --split-per-abi \
           --dart-define=HERMES_FLAVOR=full \
-          --dart-define=HERMES_LOCAL_AGENT=true
+          --dart-define=HERMES_LOCAL_AGENT=false
     )
     # Gradle's configured signer produces the initial split APKs. Re-sign each
     # one before it leaves this replica so comparison, manifest capture and all

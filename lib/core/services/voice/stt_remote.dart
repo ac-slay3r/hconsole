@@ -27,14 +27,16 @@ import 'package:web_socket_channel/status.dart' as ws_status;
 
 import '../../../l10n/app_localizations.dart';
 import '../../../l10n/app_localizations_en.dart';
-import '../../../l10n/app_localizations_es.dart';
 import '../../utils/transport_privacy.dart';
 import 'stt_engine.dart';
 import 'voice_latency_trace.dart';
 
 @visibleForTesting
 String serverSttPublicErrorMessage(Object? _, {String lang = 'en'}) =>
-    (lang == 'es' ? StringsEs() : StringsEn()).voiceSttRecognitionFailed;
+    _sttStrings.voiceSttRecognitionFailed;
+
+// App-owned error copy is independent of the recognition language.
+final Strings _sttStrings = StringsEn();
 
 @visibleForTesting
 Map<String, double>? serverSttPublicMeta(Object? raw) {
@@ -142,7 +144,7 @@ class ServerSttEngine implements SttEngine {
   /// Effective app voice language (resolved by VoiceService via voice_lang.dart).
   final String lang;
 
-  Strings get _strings => lang == 'es' ? StringsEs() : StringsEn();
+  Strings get _strings => _sttStrings;
 
   /// Reporta el nivel de micrófono normalizado (0..1) para el orbe.
   final void Function(double level)? onLevel;
@@ -806,8 +808,8 @@ class ServerSttEngine implements SttEngine {
           '${meta != null ? ' voiced=${meta['voiced_secs']}'
                     ' logprob=${meta['avg_logprob']}'
                     ' nospeech=${meta['no_speech_prob']}' : ''}'
-          '${ghost ? ' → DESCARTADO (pico < $_speechPeakThreshold: sin voz'
-                    ' real, alucinación probable)' : ''}',
+          '${ghost ? ' → DISCARDED (peak < $_speechPeakThreshold: no speech'
+                    ' detected, likely hallucination)' : ''}',
         );
         controller.add(SttResult(ghost ? '' : text, true, meta: meta));
         if (!_persistent) {

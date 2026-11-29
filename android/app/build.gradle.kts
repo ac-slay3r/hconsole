@@ -55,15 +55,9 @@ android {
        }
    }
 
-   // Variantes del mismo código (ver docs/RELEASE_DISTRIBUTION.md):
-   //  · full → app completa con instancia local en Termux (descarga directa).
-   //  · play → solo-remoto, sin la función local ni sus permisos (Google Play).
-   //  · qa   → equivalente remoto para pruebas en emulador en paralelo a Play.
-   // full y play comparten el ID de producción para conservar datos al cambiar
-   // entre esos builds de hconsole. No actualizan instalaciones del ID anterior.
-   // El gating de UI/permisos se hace por manifest (src/play) y
-   // por kLocalAgentEnabled (--dart-define=HERMES_LOCAL_AGENT=true), habilitada
-   // únicamente para el artefacto full.
+   // See docs/RELEASE_DISTRIBUTION.md. Managed Termux is disabled in all lanes.
+   // full is the direct-download flavor; play is reserved (no distribution).
+   // Both use the production ID; qa uses a separate ID for local testing.
    flavorDimensions += "distribution"
    productFlavors {
        create("full") {

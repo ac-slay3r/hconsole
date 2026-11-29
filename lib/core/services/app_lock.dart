@@ -109,7 +109,7 @@ class AppLockService {
     } catch (_) {
       // No conceder intentos nuevos si el estado de seguridad es ilegible.
       _attemptWindowHealthy = false;
-      debugPrint('[app-lock] no se pudo restaurar el límite de PIN');
+      debugPrint('[app-lock] could not restore the PIN attempt limit');
     }
   }
 
@@ -222,7 +222,7 @@ class AppLockService {
       return await _verifyPin(pin);
     } catch (_) {
       _attemptWindowHealthy = false;
-      debugPrint('[app-lock] almacenamiento de PIN no disponible');
+      debugPrint('[app-lock] PIN storage is unavailable');
       return false;
     } finally {
       _verifying = false;
@@ -276,7 +276,7 @@ class AppLockService {
         await _attemptStore.delete(key: _kCooldownUntil);
       } catch (_) {
         _attemptWindowHealthy = false;
-        debugPrint('[app-lock] no se pudo limpiar el límite de PIN');
+        debugPrint('[app-lock] could not reset the PIN attempt limit');
         return false;
       }
       _failedAttempts = 0;
@@ -292,7 +292,7 @@ class AppLockService {
       final canCheck = await _localAuth.canCheckBiometrics;
       return supported && canCheck;
     } catch (e) {
-      debugPrint('[app-lock] excepción silenciada (se asume false): $e');
+      debugPrint('[app-lock] ignored exception (using false): $e');
       return false;
     }
   }
@@ -322,7 +322,7 @@ class AppLockService {
       return true;
     } catch (_) {
       if (clearingWindow) _attemptWindowHealthy = false;
-      debugPrint('[app-lock] no se pudo completar la verificación biométrica');
+      debugPrint('[app-lock] could not complete biometric verification');
       return false;
     } finally {
       authInProgress = false;

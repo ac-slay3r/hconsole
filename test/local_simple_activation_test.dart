@@ -122,6 +122,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:9131',
       token: 'tok',
       httpClient: mock,
+      mobileBridgeEnabled: true,
     );
 
     test('T-REG: payload de chatSimple no tiene tools/tool_choice', () async {

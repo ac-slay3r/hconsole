@@ -89,9 +89,9 @@ function Get-PowerShellExecutable {
 }
 
 function Get-HermesExecutable {
-    # Los runners persistentes usan este layout exacto. No aceptar un shim
-    # global de otra instalación: funcionaría durante el setup pero dejaría
-    # tareas apuntando a un venv distinto o inexistente.
+    # Persistent runners use this exact layout. Do not accept a global shim
+    # from another installation: setup would work, but scheduled tasks could
+    # point to a different or missing virtual environment.
     $candidate = Join-Path $InstallDir "venv\Scripts\hermes.exe"
     if (Test-Path -LiteralPath $candidate) { return $candidate }
     return $null
@@ -396,7 +396,7 @@ function Write-ServiceRunner([string]$Name, [string]$Content) {
         return $path
     }
     if ($AuditOnly) { throw "Runner $Name is missing or outdated." }
-    # Unicode es la codificación nativa y estable de Windows Script Host 5.1.
+    # Unicode is the native, stable encoding for Windows Script Host 5.1.
     [IO.File]::WriteAllText($path, $Content, [Text.Encoding]::Unicode)
     $script:RunnerChanged[$Name] = $true
     return $path
@@ -581,8 +581,8 @@ function Get-PortOwner([int]$Port) {
 function Assert-PortAvailable([int]$Port, [string]$Service) {
     $owner = Get-PortOwner $Port
     if ($owner) {
-        # La línea de comandos puede contener tokens o credenciales. PID y
-        # nombre identifican al propietario sin copiar secretos al registro.
+        # The command line may contain tokens or credentials. PID and process name
+        # identify the owner without copying secrets into the log.
         throw "$Service port $Port is occupied by PID $($owner.Pid) $($owner.Name)."
     }
 }
@@ -821,8 +821,8 @@ function Install-VerifiedBridge([string]$Python) {
             return $false
         }
         $compileLog = Join-Path $AuditDir "bridge-compile.log"
-        # Compila en memoria: misma validación sintáctica que `-m py_compile`
-        # sin crear __pycache__ durante una auditoría de solo lectura.
+        # Compile in memory for the same syntax validation as `-m py_compile`,
+        # without creating __pycache__ during a read-only audit.
         & $Python -c 'import pathlib,sys;compile(pathlib.Path(sys.argv[1]).read_bytes(),sys.argv[1],"exec")' $Path *> $compileLog
         return $LASTEXITCODE -eq 0
     }

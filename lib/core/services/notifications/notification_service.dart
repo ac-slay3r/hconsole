@@ -161,7 +161,7 @@ class NotificationOpen {
         taskId: taskId.isNotEmpty ? taskId : null,
       );
     } catch (e) {
-      debugPrint('[hermes-notif] excepción silenciada (se devuelve null): $e');
+      debugPrint('[hermes-notif] ignored exception (returning null): $e');
       return null;
     }
   }
@@ -799,7 +799,7 @@ class NotificationService
         await android?.deleteNotificationChannel(_legacyChannel);
       } catch (e) {
         debugPrint(
-          '[hermes-notif] excepción silenciada (se ignora sin más): $e',
+          '[hermes-notif] ignored exception: $e',
         );
       }
       // Un canal por tipo (nombres localizados). Aprobaciones y respuestas
@@ -879,7 +879,7 @@ class NotificationService
           }
         } catch (e) {
           debugPrint(
-            '[hermes-notif] excepción silenciada (se ignora sin más): $e',
+            '[hermes-notif] ignored exception: $e',
           );
         }
       }
@@ -890,7 +890,7 @@ class NotificationService
       await _maybeAutoRequestPermission();
     } catch (e) {
       _available = false;
-      _log('init FALLÓ: $e');
+      _log('initialization failed: $e');
     } finally {
       _inited = true;
       _initFuture = null;
@@ -911,7 +911,7 @@ class NotificationService
       final granted = await android?.requestNotificationsPermission();
       _log('POST_NOTIFICATIONS solicitado al arranque → granted=$granted');
     } catch (e) {
-      _log('POST_NOTIFICATIONS request falló: $e');
+      _log('POST_NOTIFICATIONS request failed: $e');
     }
   }
 
@@ -927,7 +927,7 @@ class NotificationService
   }) async {
     final open = _decodePayload(response.payload);
     if (open == null) {
-      _log('tap ignorado: payload sin destino válido');
+      _log('ignored tap: payload has no valid destination');
       return false;
     }
     final fingerprint = '${response.id ?? -1}\u001f${response.payload ?? ''}';
@@ -977,11 +977,11 @@ class NotificationService
         final outcome = await handler(open);
         if (outcome == NavigationDeliveryOutcome.delivered) {
           completePendingOpen(open);
-          _log('tap entregado a la navegación');
+          _log('tap passed to navigation');
           return outcome;
         }
       } catch (error) {
-        _log('navegación del tap no disponible todavía: $error');
+        _log('tap navigation is not ready yet: $error');
       }
     }
     _log('tap conservado para reintento');
@@ -1002,7 +1002,7 @@ class NotificationService
     final pending = _pendingOpen;
     if (pending != null && pending.toPayload() == open.toPayload()) {
       _pendingOpen = null;
-      _log('tap confirmado tras navegación asíncrona');
+      _log('tap confirmed after asynchronous navigation');
     }
   }
 
@@ -1023,7 +1023,7 @@ class NotificationService
       if (response == null) return false;
       return await _handleOpenResponse(response, suppressRecentDuplicate: true);
     } catch (error) {
-      _log('no se pudo recuperar el tap de plataforma: $error');
+      _log('could not retrieve the platform tap: $error');
       return false;
     }
   }
@@ -1129,7 +1129,7 @@ class NotificationService
           ? ChannelStatus.blocked
           : ChannelStatus.active;
     } catch (e) {
-      _log('no se pudo leer el estado del canal $channelId: $e');
+      _log('could not read channel status for $channelId: $e');
       return ChannelStatus.missing;
     }
   }
@@ -1165,7 +1165,7 @@ class NotificationService
         run.isEmpty ||
         version.isEmpty) {
       _log(
-        'approval suprimida: identidad durable incompleta o no autoritativa',
+        'approval suppressed: durable identity is incomplete or not authoritative',
       );
       return;
     }
@@ -1269,7 +1269,7 @@ class NotificationService
         : 'default';
     final run = runId?.trim() ?? '';
     if (connection.isEmpty || run.isEmpty) {
-      _log('run terminal suprimida: identidad durable incompleta');
+      _log('terminal run notification suppressed: incomplete durable identity');
       return;
     }
     final identity = NotificationEventIdentity(
@@ -1344,7 +1344,7 @@ class NotificationService
         : 'default';
     final session = sessionId?.trim() ?? '';
     if (connection.isEmpty || session.isEmpty) {
-      _log('goal transition suprimida: identidad durable incompleta');
+      _log('goal transition suppressed: incomplete durable identity');
       return;
     }
     final identity = NotificationEventIdentity(
@@ -1421,7 +1421,7 @@ class NotificationService
     if (connId.trim().isEmpty ||
         executionId.trim().isEmpty ||
         jobId.trim().isEmpty) {
-      _log('cron suprimida: identidad durable incompleta');
+      _log('cron notification suppressed: incomplete durable identity');
       return;
     }
     final identity = NotificationEventIdentity(
@@ -1584,7 +1584,7 @@ class NotificationService
         task.isEmpty ||
         normalizedProfile.isEmpty ||
         version.isEmpty) {
-      _log('kanban suprimida: identidad durable incompleta');
+      _log('Kanban notification suppressed: incomplete durable identity');
       return;
     }
     final identity = NotificationEventIdentity(
@@ -2375,7 +2375,7 @@ class NotificationService
         ),
       );
     } catch (error) {
-      _log('${kind.name} rica falló (${error.runtimeType})');
+      _log('${kind.name} rich notification failed (${error.runtimeType})');
       return false;
     }
   }
@@ -2427,7 +2427,7 @@ class NotificationService
       }
     }
     if (!_available) {
-      _log('${kind.name} suprimida: servicio no disponible (init falló)');
+      _log('${kind.name} suppressed: service unavailable (initialization failed)');
       return _ShowOutcome.transientFailure;
     }
     if (!await permissionGranted()) {
@@ -2648,7 +2648,7 @@ class NotificationService
           )
           .length;
     } catch (e) {
-      _log('no se pudieron consultar las notificaciones activas: $e');
+      _log('could not query active notifications: $e');
       return 0;
     }
   }
@@ -2668,7 +2668,7 @@ class NotificationService
     final run = runId?.trim() ?? '';
     final request = approvalId?.trim() ?? '';
     if (connection.isEmpty || normalizedProfile.isEmpty || run.isEmpty) {
-      _log('cancelApproval ignorada: scope durable incompleto');
+      _log('cancelApproval ignored: incomplete durable scope');
       return;
     }
     if (request.isNotEmpty) {
@@ -2689,7 +2689,7 @@ class NotificationService
       );
     } else {
       if (request.isEmpty) {
-        _log('cancelApproval ignorada: request durable incompleto');
+        _log('cancelApproval ignored: incomplete durable request');
         return;
       }
       await _delivery.cancelApproval(

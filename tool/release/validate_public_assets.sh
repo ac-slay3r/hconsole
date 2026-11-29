@@ -115,17 +115,21 @@ PY
   )
 }
 
-[[ $# -eq 2 || $# -eq 4 ]] || fail
+if [[ $# -ne 2 && $# -ne 5 ]]; then
+  printf 'Usage: %s ASSETS --assets-only | ASSETS TAG COMMIT TOOLCHAIN PRIVATE_DOUBLE_BUILD_MANIFEST\n' "$0" >&2
+  fail
+fi
 readonly PUBLIC_DIRECTORY="$1"
 validate_asset_directory "$PUBLIC_DIRECTORY"
 
 if [[ "$2" == "--assets-only" ]]; then
   [[ $# -eq 2 ]] || fail
 else
-  [[ $# -eq 4 ]] || fail
+  [[ $# -eq 5 ]] || fail
   readonly RELEASE_TAG="$2"
   readonly RELEASE_COMMIT="${3,,}"
   readonly TRUSTED_TOOLCHAIN="$4"
+  readonly DOUBLE_BUILD_MANIFEST="$5"
   if [[ ! "$RELEASE_TAG" =~ ^hconsole-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
     printf 'ERROR: release tag must use the hconsole-vX.Y.Z namespace.\n' >&2
     exit 1
@@ -171,7 +175,8 @@ PY
   python3 "$ROOT/tool/release/validate_public_apk_provenance.py" \
     --archive "$VALIDATION_DIRECTORY/hermes-console-release-evidence.tar.gz" \
     --asset-directory "$VALIDATION_DIRECTORY" \
-    --trusted-toolchain "$TRUSTED_TOOLCHAIN"
+    --trusted-toolchain "$TRUSTED_TOOLCHAIN" \
+    --double-build-manifest "$DOUBLE_BUILD_MANIFEST"
 
   validate_asset_directory "$PUBLIC_DIRECTORY"
   for expected in "${EXPECTED_ASSETS[@]}"; do

@@ -16,6 +16,7 @@ import 'package:uuid/uuid.dart';
 import '../models/agent_profile.dart';
 import '../models/capability_matrix.dart';
 import '../models/connection.dart';
+import '../config/build_features.dart';
 import '../models/core_read.dart';
 import '../services/sse_frame_buffer.dart';
 import '../utils/transport_privacy.dart';
@@ -30,6 +31,8 @@ import 'bridge_client.dart';
 import 'local_transcript_store.dart';
 import 'chat_preview_store.dart';
 import 'mission_bot_chat_store.dart';
+import 'pairing_save_journal.dart';
+import 'saved_gateway_binding.dart';
 import 'secure_storage.dart';
 import 'turn_outbox_store.dart';
 import 'session_deletion.dart';
@@ -92,8 +95,35 @@ class _ConfigAccessWillChangeNotifier extends ChangeNotifier {
 /// Use [ConnectionManager.create] to initialise; do not call the constructor
 /// directly.
 class ConnectionManager {
-  static const String _key = 'saved_connections';
+  static const String _key = SavedGatewayBinding.connectionsKey;
   static const Uuid _uuid = Uuid();
+
+  // Saved Gateway writes have one UI-isolate authority. Serialize them before
+  // reading metadata so overlapping edits cannot finish each other's fence.
+  static Future<void>? _gatewayMutationTail;
+
+  static Future<void> _mutateGateway(Future<void> Function() operation) async {
+    final previous = _gatewayMutationTail;
+    final done = Completer<void>();
+    final tail = _gatewayMutationTail = done.future;
+    if (previous != null) await previous;
+    try {
+      await operation();
+    } finally {
+      if (identical(_gatewayMutationTail, tail)) _gatewayMutationTail = null;
+      done.complete();
+    }
+  }
+
+  Future<void> _publishSavedGatewayBinding(String id, String? base) =>
+      SavedGatewayBinding.publish(prefs, id, _uuid.v4(), base);
+
+  String? _retainedGatewayBinding(SavedConnection connection) {
+    final revision = SavedGatewayBinding.readRevision(prefs, connection.id);
+    return revision == null
+        ? SavedGatewayBinding.canonicalBase(connection.gatewayUrl)
+        : SavedGatewayBinding.boundBase(revision);
+  }
 
   /// Instancia que el usuario fija como predeterminada: la app arranca SIEMPRE
   /// con ella (ver [applyDefaultOnLaunch]). Distinta de [lastConnKey], que es la
@@ -108,11 +138,129 @@ class ConnectionManager {
   final SharedPreferences prefs;
   final SecureStorage _secure;
   final BridgeClientFactory _bridgeClientFactory;
+  final bool mobileBridgeEnabled;
   final BridgeProvisioner _bridgeProvisioner;
   final DashboardClientFactory _dashboardClientFactory;
   final ClearCancelledTurnsForConnection? _clearCancelledTurns;
   // In-memory cache populated by [_loadApiKeys]. Keeps getConnections() sync.
   final Map<String, String> _apiKeyCache = {};
+  late final _pairingJournal = PairingSaveJournal(
+    prefs,
+    _secure,
+    connectionsKey: _key,
+    activeKey: lastConnKey,
+  );
+  PairingSave? _pendingPairing;
+  bool _pairingBusy = false;
+
+  String? get pendingPairingId => _pendingPairing?.connection.id;
+
+  void _requirePairingIdle() {
+    if (_pairingBusy || _pendingPairing != null) {
+      throw StateError('Resume the pending pairing save first');
+    }
+  }
+
+  Future<void> savePairing(PairingSave save, {int? expectedRevision}) async {
+    _requirePairingIdle();
+    _pairingBusy = true;
+    try {
+      await _mutateGateway(() async {
+        _pendingPairing = await _pairingJournal.read();
+        if (_pendingPairing != null) {
+          throw StateError('Resume the pending pairing save first');
+        }
+        await _dashboardAccessTail;
+        if (expectedRevision != null &&
+            connectionRevisionFor(save.connection.id).value != expectedRevision) {
+          throw StateError('Connection changed before pairing was saved');
+        }
+        try {
+          await _pairingJournal.stage(save);
+        } catch (_) {
+          // A platform call may fail after its write took effect.
+          _pendingPairing = save;
+          _pendingPairing = await _pairingJournal.read();
+          rethrow;
+        }
+        _pendingPairing = save;
+        await _finishPairing();
+      });
+    } finally {
+      _pairingBusy = false;
+    }
+  }
+
+  Future<CapabilityMatrix?> resumePairingSave() async {
+    if (_pairingBusy) throw StateError('Pairing save is already running');
+    final pending = _pendingPairing;
+    if (pending == null) return null;
+    _pairingBusy = true;
+    try {
+      await _mutateGateway(() async {
+        // Resolve an ambiguous staging or cleanup acknowledgement before replay.
+        final persisted = await _pairingJournal.read();
+        if (persisted == null) {
+          await _pairingJournal.stage(pending);
+        } else if (persisted.connection.id != pending.connection.id) {
+          _pendingPairing = persisted;
+          throw StateError('The pending pairing save has changed');
+        }
+        await _finishPairing();
+      });
+      return pending.capabilities;
+    } finally {
+      _pairingBusy = false;
+    }
+  }
+
+  Future<void> _finishPairing() async {
+    final pending = _pendingPairing!;
+    final id = pending.connection.id;
+    final dashboardChange = _beginDashboardPoolChange(id);
+    _publishConnectionWillChange(id);
+    final previous = activeConnectionId.value ?? prefs.getString(lastConnKey);
+    if (pending.activate && previous != null && previous != id) {
+      _publishConnectionWillChange(previous);
+    }
+    try {
+      final gateway = pending.connection;
+      final hasGatewayKey = gateway.apiKey.isNotEmpty;
+      final nextBase = SavedGatewayBinding.canonicalBase(gateway.gatewayUrl);
+      if (hasGatewayKey) {
+        await SavedGatewayBinding.markPending(prefs, id);
+      } else if (SavedGatewayBinding.readRevision(prefs, id) == null) {
+        // Freeze the old credential's owner before publishing new metadata.
+        await _publishSavedGatewayBinding(
+          id,
+          SavedGatewayBinding.currentBase(prefs, id),
+        );
+      }
+      final storedKey = hasGatewayKey
+          ? gateway.apiKey
+          : await _secure.readApiKey(id);
+      await _pairingJournal.replay(
+        pending,
+        beforeCleanup: hasGatewayKey
+            ? () => _publishSavedGatewayBinding(id, nextBase)
+            : null,
+      );
+      if (storedKey != null && storedKey.isNotEmpty) {
+        _apiKeyCache[id] = storedKey;
+      } else {
+        _apiKeyCache.remove(id);
+      }
+      _pendingPairing = null;
+    } finally {
+      dashboardChange();
+      if (_pendingPairing == null && pending.activate) {
+        activeConnectionId.value = id;
+      }
+      _publishConnectionRevision(id);
+      _publishConfigAccessRevision(id);
+      connectionsRevision.value += 1;
+    }
+  }
 
   /// Perfil de agente activo por instancia (NOUS Profile Builder). `null`/vacío
   /// = perfil por defecto (sin scoping). Notifica para que Modelos/Skills y la
@@ -163,13 +311,23 @@ class ConnectionManager {
     this._secure, {
     BridgeClientFactory? bridgeClientFactory,
     BridgeProvisioner? bridgeProvisioner,
+    required this.mobileBridgeEnabled,
     DashboardClientFactory? dashboardClientFactory,
     ClearCancelledTurnsForConnection? clearCancelledTurns,
   }) : _bridgeClientFactory =
            bridgeClientFactory ??
-           (({required baseUrl, required token}) =>
-               BridgeClient(baseUrl: baseUrl, token: token)),
-       _bridgeProvisioner = bridgeProvisioner ?? BridgeClient.provision,
+           (({required baseUrl, required token}) => BridgeClient(
+             baseUrl: baseUrl,
+             token: token,
+             mobileBridgeEnabled: mobileBridgeEnabled,
+           )),
+       _bridgeProvisioner =
+           bridgeProvisioner ??
+           ((base, key) => BridgeClient.provision(
+             base,
+             key,
+             mobileBridgeEnabled: mobileBridgeEnabled,
+           )),
        _dashboardClientFactory = dashboardClientFactory ?? DashboardClient.lazy,
        _clearCancelledTurns = clearCancelledTurns;
 
@@ -295,9 +453,8 @@ class ConnectionManager {
     activeProfile.value = normalized.isEmpty ? null : normalized;
   }
 
-  /// Detiene una tarea programada usando primero el Mobile Bridge (comando
-  /// oficial de Hermes) y conservando el Dashboard como fallback para
-  /// servidores antiguos. Nunca rota ni reconfigura credenciales.
+  /// Deletes a linked cron job through the authenticated Dashboard API.
+  /// Legacy fixtures can opt in to the old Bridge fallback.
   Future<void> deleteLinkedCronJob(
     SavedConnection connection,
     String jobId, {
@@ -314,6 +471,8 @@ class ConnectionManager {
         dashboard.close();
       }
     }
+
+    if (!mobileBridgeEnabled) return deleteWithDashboard();
 
     Object? bridgeError;
     Object? dashboardFirstError;
@@ -456,21 +615,22 @@ class ConnectionManager {
   /// oyentes ([activeConnectionId]) para que se refresquen al instante. Usar
   /// esto en lugar de escribir `lastConnKey` a mano, para que el cambio se
   /// propague aunque se haga desde fuera del home.
-  Future<void> setActiveConnection(String id) async {
-    if (id.isEmpty) return;
+  Future<void> setActiveConnection(String id) => _mutateGateway(() async {
+    if (id.isEmpty || id == pendingPairingId) return;
     final previous = activeConnectionId.value ?? prefs.getString(lastConnKey);
     if (previous != null && previous.isNotEmpty && previous != id) {
       _publishConnectionWillChange(previous);
     }
     await prefs.setString(lastConnKey, id);
     activeConnectionId.value = id;
-  }
+  });
 
   /// Siembra la instancia activa con la predeterminada en el arranque en frío.
   /// Llamar una sola vez en `main()` antes de construir la app: así el home abre
   /// con la predeterminada, pero el cambio de instancia en caliente (que escribe
   /// [lastConnKey]) sigue respetándose durante la sesión.
   Future<void> applyDefaultOnLaunch() async {
+    if (_pendingPairing != null) return;
     final defId = defaultConnectionId;
     if (defId != null) {
       await prefs.setString(lastConnKey, defId);
@@ -487,6 +647,7 @@ class ConnectionManager {
     SharedPreferences prefs, {
     BridgeClientFactory? bridgeClientFactory,
     BridgeProvisioner? bridgeProvisioner,
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
     DashboardClientFactory? dashboardClientFactory,
     ClearCancelledTurnsForConnection? clearCancelledTurns,
   }) async {
@@ -495,16 +656,25 @@ class ConnectionManager {
       SecureStorage(),
       bridgeClientFactory: bridgeClientFactory,
       bridgeProvisioner: bridgeProvisioner,
+      mobileBridgeEnabled: mobileBridgeEnabled,
       dashboardClientFactory: dashboardClientFactory,
       clearCancelledTurns: clearCancelledTurns,
     );
-    await manager._loadApiKeys();
+    await _mutateGateway(() async {
+      manager._pendingPairing = await manager._pairingJournal.read();
+      try {
+        if (manager._pendingPairing != null) await manager._finishPairing();
+      } catch (error) {
+        debugPrint('[connection] pending pairing (${error.runtimeType})');
+      }
+    });
+    await _mutateGateway(manager._loadApiKeys);
     // Poda silenciosa de datos huérfanos de instancias borradas (no toca nada
     // de las conexiones vivas ni ajustes globales). Falla suave.
     try {
-      await manager.pruneOrphanData();
+      if (manager._pendingPairing == null) await manager.pruneOrphanData();
     } catch (e) {
-      debugPrint('[connection] excepción silenciada (se ignora sin más): $e');
+      debugPrint('[connection] ignored exception: $e');
     }
     return manager;
   }
@@ -513,6 +683,7 @@ class ConnectionManager {
     final jsonList = prefs.getStringList(_key) ?? [];
     var needsResave = false;
     final validConnections = <SavedConnection>[];
+    final migratedKeys = <SavedConnection>[];
 
     for (final j in jsonList) {
       final Map<String, dynamic> map;
@@ -542,10 +713,14 @@ class ConnectionManager {
       // Storage failures are not corrupt metadata. Abort initialization before
       // rewriting prefs or pruning anything: migration must not remove the
       // only remaining copy of a key when the Keystore write failed.
+      if (conn.id == pendingPairingId) continue;
       final plainKey = (map['api_key'] as String?) ?? '';
       if (plainKey.isNotEmpty) {
+        if (_pendingPairing != null) continue;
+        await SavedGatewayBinding.markPending(prefs, conn.id);
         await _secure.writeApiKey(conn.id, plainKey);
         _apiKeyCache[conn.id] = plainKey;
+        migratedKeys.add(conn);
         needsResave = true;
       } else {
         final stored = await _secure.readApiKey(conn.id);
@@ -553,24 +728,35 @@ class ConnectionManager {
       }
       validConnections.add(conn);
     }
-    if (needsResave) await _saveAll(validConnections);
+    if (needsResave && _pendingPairing == null) {
+      await _saveAll(validConnections);
+    }
+    for (final conn in migratedKeys) {
+      await _publishSavedGatewayBinding(
+        conn.id,
+        SavedGatewayBinding.canonicalBase(conn.gatewayUrl),
+      );
+    }
   }
 
   /// Returns connections with API keys injected from the in-memory cache.
   List<SavedConnection> getConnections() {
     final jsonList = prefs.getStringList(_key) ?? [];
-    return jsonList.map((j) {
-      final conn = SavedConnection.fromMap(
-        jsonDecode(j) as Map<String, dynamic>,
-      );
-      final cachedKey = _apiKeyCache[conn.id];
-      if (cachedKey != null && cachedKey.isNotEmpty) {
-        // copyWith preserva todos los campos (incluido onDeviceLoopback) al
-        // inyectar la API key cacheada — reconstruir a mano olvidaría campos.
-        return conn.copyWith(apiKey: cachedKey);
-      }
-      return conn;
-    }).toList();
+    return jsonList
+        .map((j) {
+          final conn = SavedConnection.fromMap(
+            jsonDecode(j) as Map<String, dynamic>,
+          );
+          final cachedKey = _apiKeyCache[conn.id];
+          if (cachedKey != null && cachedKey.isNotEmpty) {
+            // copyWith preserva todos los campos (incluido onDeviceLoopback) al
+            // inyectar la API key cacheada — reconstruir a mano olvidaría campos.
+            return conn.copyWith(apiKey: cachedKey);
+          }
+          return conn;
+        })
+        .where((conn) => conn.id != pendingPairingId)
+        .toList();
   }
 
   /// Busca una instancia guardada que apunta al mismo endpoint de Gateway.
@@ -608,7 +794,8 @@ class ConnectionManager {
     String apiKey, {
     InstanceKind? kind,
     bool readOnly = false,
-  }) async {
+  }) => _mutateGateway(() async {
+    _requirePairingIdle();
     final normalized = SavedConnection.normalizeHostAndPort(host, port);
     final conn = SavedConnection(
       id: _uuid.v4(),
@@ -620,22 +807,39 @@ class ConnectionManager {
       readOnly: readOnly,
       kind: kind ?? inferInstanceKind(normalized.host),
     );
+    await SavedGatewayBinding.markPending(prefs, conn.id);
     await _secure.writeApiKey(conn.id, apiKey);
     _apiKeyCache[conn.id] = apiKey;
     final current = getConnections();
     current.insert(0, conn);
     await _saveAll(current, changedConnectionId: conn.id);
-  }
+    await _publishSavedGatewayBinding(
+      conn.id,
+      SavedGatewayBinding.canonicalBase(conn.gatewayUrl),
+    );
+  });
 
-  Future<void> updateApiKey(String connId, String apiKey) async {
-    if (apiKey.trim().isEmpty) return;
-    _publishConnectionWillChange(connId);
-    await _secure.writeApiKey(connId, apiKey);
-    _apiKeyCache[connId] = apiKey;
-    // SharedPrefs metadata does not include api_key — no update needed there
-    _publishConnectionRevision(connId);
-    connectionsRevision.value += 1;
-  }
+  Future<void> updateApiKey(String connId, String apiKey) => _mutateGateway(
+    () async {
+      _requirePairingIdle();
+      if (apiKey.trim().isEmpty) return;
+      final connection = getConnections()
+          .where((c) => c.id == connId)
+          .firstOrNull;
+      if (connection == null) return;
+      _publishConnectionWillChange(connId);
+      await SavedGatewayBinding.markPending(prefs, connId);
+      await _secure.writeApiKey(connId, apiKey);
+      _apiKeyCache[connId] = apiKey;
+      await _publishSavedGatewayBinding(
+        connId,
+        SavedGatewayBinding.canonicalBase(connection.gatewayUrl),
+      );
+      // SharedPrefs metadata does not include api_key — no update needed there
+      _publishConnectionRevision(connId);
+      connectionsRevision.value += 1;
+    },
+  );
 
   /// Updates the metadata (label, host, port, kind) of an existing connection.
   /// The API key is only updated when [apiKey] is non-null and non-empty.
@@ -648,7 +852,8 @@ class ConnectionManager {
     required InstanceKind kind,
     String? apiKey,
     bool? readOnly,
-  }) async {
+  }) => _mutateGateway(() async {
+    _requirePairingIdle();
     final current = getConnections();
     final idx = current.indexWhere((c) => c.id == id);
     if (idx == -1) return;
@@ -667,8 +872,17 @@ class ConnectionManager {
       kind: kind,
     );
     final metadataChanged = !_samePersistedConnection(existing, updated);
+    final bindingBase = _retainedGatewayBinding(existing);
+    final nextBase = SavedGatewayBinding.canonicalBase(updated.gatewayUrl);
+    final endpointChanged =
+        !_sameGatewayEndpoint(existing, updated) ||
+        SavedGatewayBinding.canonicalBase(existing.gatewayUrl) != nextBase;
     final apiKeyChanged =
-        apiKey != null && apiKey.trim().isNotEmpty && apiKey != existing.apiKey;
+        apiKey != null &&
+        apiKey.trim().isNotEmpty &&
+        (apiKey != existing.apiKey ||
+            endpointChanged ||
+            bindingBase != nextBase);
     if (!metadataChanged && !apiKeyChanged) return;
     BotMentionRoster.shared.remove(id);
 
@@ -676,30 +890,52 @@ class ConnectionManager {
     // publica antes de tocar Keystore o prefs para que nunca use el cliente
     // autenticado que corresponde a los metadatos anteriores.
     _publishConnectionWillChange(id);
+    if (apiKeyChanged || endpointChanged) {
+      await SavedGatewayBinding.markPending(prefs, id);
+    }
     if (apiKeyChanged) {
       await _secure.writeApiKey(id, nextApiKey);
       _apiKeyCache[id] = nextApiKey;
     }
-    if (!_sameGatewayEndpoint(existing, updated)) {
+    if (endpointChanged) {
       await prefs.remove(_capsKey(id));
     }
     current[idx] = updated;
     await _saveAll(current, changedConnectionId: id);
-  }
+    if (apiKeyChanged || endpointChanged) {
+      await _publishSavedGatewayBinding(
+        id,
+        apiKeyChanged ? nextBase : bindingBase,
+      );
+    }
+  });
 
   /// Inserta o reemplaza una conexión completa (formato nuevo del editor de
   /// instancias). Los secretos van por separado: la API key del Gateway con
   /// [apiKey] y los del Dashboard con [setDashboardSecrets].
-  Future<void> upsertConnection(SavedConnection conn) async {
+  Future<void> upsertConnection(
+    SavedConnection conn,
+  ) => _mutateGateway(() async {
+    _requirePairingIdle();
     final current = getConnections();
     final idx = current.indexWhere((c) => c.id == conn.id);
     final existing = idx == -1 ? null : current[idx];
     final metadataChanged =
         existing != null && !_samePersistedConnection(existing, conn);
-    final apiKeyChanged =
+    final bindingBase = existing == null
+        ? null
+        : _retainedGatewayBinding(existing);
+    final nextBase = SavedGatewayBinding.canonicalBase(conn.gatewayUrl);
+    final endpointChanged =
         existing != null &&
+        (!_sameGatewayEndpoint(existing, conn) ||
+            SavedGatewayBinding.canonicalBase(existing.gatewayUrl) != nextBase);
+    final apiKeyChanged =
         conn.apiKey.trim().isNotEmpty &&
-        conn.apiKey != existing.apiKey;
+        (existing == null ||
+            conn.apiKey != existing.apiKey ||
+            endpointChanged ||
+            bindingBase != nextBase);
     if (existing != null && !metadataChanged && !apiKeyChanged) return;
 
     if (metadataChanged || apiKeyChanged) {
@@ -708,7 +944,10 @@ class ConnectionManager {
       // autenticado anterior.
       _publishConnectionWillChange(conn.id);
     }
-    if (conn.apiKey.trim().isNotEmpty) {
+    if (existing == null || apiKeyChanged || endpointChanged) {
+      await SavedGatewayBinding.markPending(prefs, conn.id);
+    }
+    if (apiKeyChanged) {
       await _secure.writeApiKey(conn.id, conn.apiKey);
       _apiKeyCache[conn.id] = conn.apiKey;
     }
@@ -717,26 +956,59 @@ class ConnectionManager {
       await prefs.remove(_capsKey(conn.id));
       current.insert(0, conn);
     } else {
-      if (!_sameGatewayEndpoint(current[idx], conn)) {
+      if (endpointChanged) {
         await prefs.remove(_capsKey(conn.id));
       }
       current[idx] = conn;
     }
     await _saveAll(current, changedConnectionId: conn.id);
+    if (existing == null || apiKeyChanged || endpointChanged) {
+      await _publishSavedGatewayBinding(
+        conn.id,
+        apiKeyChanged ? nextBase : bindingBase,
+      );
+    }
+  });
+
+  // ── Secretos del Dashboard (Keystore) ──────────────────────────────────
+
+  Map<String, SavedConnection> _dashboardPoolSavedConnections() {
+    final connections = <String, SavedConnection>{};
+    for (final row in prefs.getStringList(_key) ?? const <String>[]) {
+      try {
+        final connection = SavedConnection.fromMap(
+          jsonDecode(row) as Map<String, dynamic>,
+        );
+        connections.putIfAbsent(connection.id, () => connection);
+      } catch (_) {
+        // Invalid metadata cannot authorize a Dashboard lease.
+      }
+    }
+    return connections;
   }
 
-  // ── Secretos del Dashboard (Keystore) ─────────────────────────────────
+  void Function({bool usable}) _beginDashboardPoolChange(String id) {
+    final state = _DashboardPoolState.forId(id);
+    state.beginChange();
+    return ({bool usable = true}) {
+      final saved = usable && id != pendingPairingId
+          ? _dashboardPoolSavedConnections()[id]
+          : null;
+      state.endChange(saved);
+    };
+  }
 
   Future<DashboardSecrets> getDashboardSecrets(String connId) {
     // Serialize reads too: a login must not observe a new username paired
     // with the old password while a save is between secure-storage writes.
-    final reading = _dashboardAccessTail.then(
-      (_) async => DashboardSecrets(
+    final reading = _dashboardAccessTail.then((_) async {
+      if (connId == pendingPairingId) throw StateError('Pairing save pending');
+      return DashboardSecrets(
         sessionToken: await _secure.readDashboardSecret(connId, 'token'),
         username: await _secure.readDashboardSecret(connId, 'user'),
         password: await _secure.readDashboardSecret(connId, 'pass'),
-      ),
-    );
+      );
+    });
     _dashboardAccessTail = reading.then<void>(
       (_) {},
       onError: (Object _, StackTrace _) {},
@@ -759,42 +1031,47 @@ class ConnectionManager {
       if (password != null && password.isNotEmpty) 'pass': password,
     };
     if (edits.isEmpty) return Future<void>.value();
+    if (connId == pendingPairingId || (_pairingBusy && _pendingPairing == null)) {
+      return Future<void>.error(StateError('Pairing save pending'));
+    }
     // Fence pending authenticated writes synchronously, before queueing any
     // storage access (the settings debounce relies on this boundary).
+    final dashboardChange = _beginDashboardPoolChange(connId);
     _publishConnectionWillChange(connId);
     final saving = _dashboardAccessTail.then((_) async {
-      final previous = <String, String?>{};
-      for (final field in edits.keys) {
-        previous[field] = await _secure.readDashboardSecret(connId, field);
-      }
-      final written = <String>[];
+      var usable = true;
       try {
-        for (final edit in edits.entries) {
-          written.add(edit.key);
-          await _secure.writeDashboardSecret(connId, edit.key, edit.value);
+        final previous = <String, String?>{};
+        for (final field in edits.keys) {
+          previous[field] = await _secure.readDashboardSecret(connId, field);
         }
-      } catch (_) {
-        var restored = true;
-        for (final field in written.reversed) {
-          try {
-            final value = previous[field];
-            if (value == null) {
-              await _secure.deleteDashboardSecret(connId, field);
-            } else {
-              await _secure.writeDashboardSecret(connId, field, value);
-            }
-          } catch (_) {
-            restored = false;
+        final written = <String>[];
+        try {
+          for (final edit in edits.entries) {
+            written.add(edit.key);
+            await _secure.writeDashboardSecret(connId, edit.key, edit.value);
           }
+        } catch (_) {
+          for (final field in written.reversed) {
+            try {
+              final value = previous[field];
+              if (value == null) {
+                await _secure.deleteDashboardSecret(connId, field);
+              } else {
+                await _secure.writeDashboardSecret(connId, field, value);
+              }
+            } catch (_) {
+              usable = false;
+            }
+          }
+          if (!usable) throw StateError('Dashboard credential rollback failed');
+          rethrow;
         }
-        // Invalidate readers even when the storage device rejected rollback.
+      } finally {
+        dashboardChange(usable: usable);
         _publishConnectionRevision(connId);
         connectionsRevision.value += 1;
-        if (!restored) throw StateError('Dashboard credential rollback failed');
-        rethrow;
       }
-      _publishConnectionRevision(connId);
-      connectionsRevision.value += 1;
     });
     _dashboardAccessTail = saving.then<void>(
       (_) {},
@@ -856,19 +1133,19 @@ class ConnectionManager {
   ) => mapEquals(previous.toMap(), next.toMap());
 
   CapabilityMatrix loadCapabilities(String connId) {
+    if (connId == pendingPairingId) return const CapabilityMatrix();
     final raw = prefs.getString(_capsKey(connId));
     if (raw == null) return const CapabilityMatrix();
     try {
       return CapabilityMatrix.fromJson(jsonDecode(raw) as Map<String, dynamic>);
     } catch (e) {
-      debugPrint(
-        '[connection] excepción silenciada (se continúa sin propagar): $e',
-      );
+      debugPrint('[connection] ignored exception: $e');
       return const CapabilityMatrix();
     }
   }
 
   Future<void> saveCapabilities(String connId, CapabilityMatrix matrix) async {
+    if (connId == pendingPairingId) throw StateError('Pairing save pending');
     final serialized = jsonEncode(matrix.toJson());
     if (prefs.getString(_capsKey(connId)) == serialized) return;
     final previous = loadCapabilities(connId);
@@ -896,7 +1173,7 @@ class ConnectionManager {
     try {
       json = jsonDecode(prefs.getString(key) ?? '{}') as Map<String, dynamic>;
     } catch (e) {
-      debugPrint('[connection] excepción silenciada (fallback: json = {}): $e');
+      debugPrint('[connection] ignored exception (fallback: json = {}): $e');
       json = {};
     }
     if (json['streaming_supported'] == 'yes') return;
@@ -956,21 +1233,44 @@ class ConnectionManager {
   /// Borra todas las API keys y secretos de Dashboard del Keystore sin tocar
   /// los metadatos de conexión. Tras esto, cada instancia pedirá la clave de
   /// nuevo.
-  Future<void> wipeAllApiKeys() async {
-    final connectionIds = getConnections().map((connection) => connection.id);
+  Future<void> wipeAllApiKeys() => _mutateGateway(() async {
+    if (_pairingBusy) throw StateError('Pairing save is already running');
+    final connectionIds = {
+      ...getConnections().map((connection) => connection.id),
+      if (pendingPairingId case final String id) id,
+    };
     for (final id in connectionIds) {
       _publishConnectionWillChange(id);
     }
-    await _secure.clearAllConnectionSecrets();
+    for (final id in connectionIds) {
+      await SavedGatewayBinding.markPending(prefs, id);
+    }
+    final dashboardChanges = [
+      for (final id in connectionIds) _beginDashboardPoolChange(id),
+    ];
+    var dashboardCleared = false;
+    try {
+      await _secure.clearAllConnectionSecrets();
+      _pendingPairing = null;
+      if (prefs.containsKey(PairingSaveJournal.markerKey)) {
+        await prefs.remove(PairingSaveJournal.markerKey);
+      }
+      dashboardCleared = true;
+    } finally {
+      for (final finish in dashboardChanges) {
+        finish(usable: dashboardCleared);
+      }
+    }
     _apiKeyCache.clear();
     PrivateRenderCaches.clearAll();
     // Invalida clientes ya hidratados: pueden conservar tokens/cookies aunque
     // el Keystore se haya vaciado correctamente.
     for (final id in connectionIds) {
+      await _publishSavedGatewayBinding(id, null);
       _publishConnectionRevision(id);
     }
     connectionsRevision.value += 1;
-  }
+  });
 
   // Prefijos de claves de SharedPreferences ligadas a UNA conexión (id UUID).
   // Sirven para limpiar todo lo de una instancia al borrarla y para podar
@@ -1036,6 +1336,7 @@ class ConnectionManager {
   /// las conexiones vivas y todos los ajustes globales. Devuelve cuántas quitó.
   Future<int> pruneOrphanData() async {
     final valid = getConnections().map((c) => c.id).toSet();
+    if (pendingPairingId case final String id) valid.add(id);
     var removed = 0;
     for (final k in prefs.getKeys().toList()) {
       final id = _connIdOfKey(k);
@@ -1047,9 +1348,11 @@ class ConnectionManager {
     return removed;
   }
 
-  Future<void> deleteConnection(String id) async {
+  Future<void> deleteConnection(String id) => _mutateGateway(() async {
+    _requirePairingIdle();
     BotMentionRoster.shared.remove(id);
     _publishConnectionWillChange(id);
+    await SavedGatewayBinding.markPending(prefs, id);
     PrivateRenderCaches.clearAll();
     // Cada authority local se limpia de forma independiente: un plugin dañado
     // no puede impedir que los demás stores olviden la conexión.
@@ -1083,12 +1386,17 @@ class ConnectionManager {
     // Credenciales (Keystore): intentar todas aunque falle otra authority.
     // Esperar todos los intentos y propagar el error antes de retirar la
     // conexión, para no anunciar una baja completa si quedan secretos.
-    await Future.wait<void>([
-      _secure.deleteApiKey(id),
-      _secure.deleteDashboardSecrets(id),
-      _secure.deleteBridge(id),
-      _secure.deleteSsh(id),
-    ], eagerError: false);
+    final dashboardChange = _beginDashboardPoolChange(id);
+    try {
+      await Future.wait<void>([
+        _secure.deleteApiKey(id),
+        _secure.deleteDashboardSecrets(id),
+        _secure.deleteBridge(id),
+        _secure.deleteSsh(id),
+      ], eagerError: false);
+    } finally {
+      dashboardChange(usable: false);
+    }
     // Todos los datos con ámbito de esta conexión (caps, perfil activo, runs,
     // aprobaciones, sesiones archivadas/ocultas, borradores de memoria).
     await _removeConnectionPrefs(id);
@@ -1110,6 +1418,7 @@ class ConnectionManager {
     }
     // La baja de la conexión se completa incluso si el cleanup quedó encolado.
     await _saveAll(current);
+    await prefs.remove(SavedGatewayBinding.key(id));
     _disposeConnectionNotifiers(id);
     if (cleanupError != null) {
       debugPrint(
@@ -1117,7 +1426,7 @@ class ConnectionManager {
         '${cleanupError.runtimeType}',
       );
     }
-  }
+  });
 
   void dispose() {
     if (_disposed) return;
@@ -1151,10 +1460,26 @@ class ConnectionManager {
     List<SavedConnection> list, {
     String? changedConnectionId,
   }) async {
-    await prefs.setStringList(
-      _key,
-      list.map((c) => jsonEncode(c.toMap())).toList(),
-    );
+    final previous = _dashboardPoolSavedConnections();
+    final next = {for (final connection in list) connection.id: connection};
+    final changes = [
+      for (final id in {...previous.keys, ...next.keys})
+        if (_DashboardPoolState.scopeOf(previous[id]) !=
+            _DashboardPoolState.scopeOf(next[id]))
+          _beginDashboardPoolChange(id),
+    ];
+    try {
+      if (!await prefs.setStringList(
+        _key,
+        list.map((c) => jsonEncode(c.toMap())).toList(),
+      )) {
+        throw StateError('Could not persist saved connections');
+      }
+    } finally {
+      for (final finish in changes) {
+        finish();
+      }
+    }
     if (changedConnectionId != null) {
       _publishConnectionRevision(changedConnectionId);
     }
@@ -1602,9 +1927,7 @@ class ApiClient {
           .toList();
       return models.isEmpty ? [const ModelInfo(id: 'hermes-agent')] : models;
     } catch (e) {
-      debugPrint(
-        '[connection] excepción silenciada (se continúa sin propagar): $e',
-      );
+      debugPrint('[connection] ignored exception: $e');
       return [const ModelInfo(id: 'hermes-agent')];
     }
   }
@@ -1642,7 +1965,7 @@ class ApiClient {
           .toList();
     } catch (e) {
       debugPrint(
-        '[connection] excepción silenciada (se devuelve lista vacía): $e',
+        '[connection] ignored exception (returning an empty list): $e',
       );
       return const [];
     }
@@ -1678,7 +2001,7 @@ class ApiClient {
           .timeout(const Duration(seconds: 10));
       return sessions.statusCode == 200;
     } catch (e) {
-      debugPrint('[connection] excepción silenciada (se asume false): $e');
+      debugPrint('[connection] ignored exception (using false): $e');
       return false;
     }
   }
@@ -1914,11 +2237,11 @@ class ApiClient {
     List<Map<String, dynamic>>? history,
     String? profile,
   }) async {
-    Map<String, dynamic> buildBody({required bool withHistory}) => {
+    final body = <String, dynamic>{
       'input': input,
       if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
       if (model != null && model.isNotEmpty) 'model': model,
-      if (withHistory && history != null && history.isNotEmpty) ...{
+      if (history != null && history.isNotEmpty) ...{
         // `conversation_history` es el campo que el gateway lee de verdad para
         // reinyectar el hilo; `messages` se manda solo como alias compatible.
         'conversation_history': history,
@@ -1926,38 +2249,44 @@ class ApiClient {
       },
     };
 
-    final hasHistory = history != null && history.isNotEmpty;
-    Map<String, dynamic> data;
-    // 30 s es suficiente para que el gateway procese el POST inicial. Sin este
-    // timeout la petición puede colgar indefinidamente si el servidor está caído
-    // o sobrecargado (el SSE subsiguiente no llega a iniciarse y la UI no avanza).
-    const runStartTimeout = Duration(seconds: 30);
+    final endpoint = profileEndpoint('v1/runs', profile: profile);
     try {
-      data = await apiPost(
-        profileEndpoint('v1/runs', profile: profile),
-        body: buildBody(withHistory: true),
-      ).timeout(runStartTimeout);
-    } catch (e) {
-      // Si un gateway estricto/antiguo rechaza el cuerpo con historial
-      // (400/422), NO reintentamos sin contexto (eso = el agente olvida el
-      // turno previo y "se vuelve tonto"). En su lugar inyectamos el historial
-      // como transcript dentro del propio `input`, que siempre se respeta —
-      // mismo principio que el bridge local con `hermes -z`.
-      final s = e.toString();
-      if (hasHistory && (s.contains('400') || s.contains('422'))) {
-        data = await apiPost(
-          profileEndpoint('v1/runs', profile: profile),
-          body: _buildContextInjectedBody(input, history, sessionId, model),
-        ).timeout(runStartTimeout);
-      } else {
-        rethrow;
-      }
+      return await _postRun(endpoint, body);
+    } on RunStartRejected {
+      if (history == null || history.isEmpty) rethrow;
+      // Compatibility retry is allowed only for an actual validation rejection.
+      return _postRun(
+        endpoint,
+        _buildContextInjectedBody(input, history, sessionId, model),
+      );
     }
-    final runId = data['run_id'] as String?;
-    if (runId == null || runId.isEmpty) {
-      throw Exception('Gateway did not return run_id');
+  }
+
+  Future<String> _postRun(String endpoint, Map<String, dynamic> body) async {
+    try {
+      final response = await _http
+          .post(
+            Uri.parse('$baseUrl/$endpoint'),
+            headers: _headers,
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 30));
+      final status = response.statusCode;
+      if (status == 400 || status == 422) throw RunStartRejected(status);
+      if (status < 200 || status >= 300) throw RunStartUnresolved(status);
+      final data = jsonDecode(response.body);
+      final runId = data is Map<String, dynamic> ? data['run_id'] : null;
+      if (runId is String && runId.trim().isNotEmpty) return runId;
+    } on RunStartRejected {
+      rethrow;
+    } on RunStartUnresolved {
+      rethrow;
+    } catch (_) {
+      // Network failures, timeouts and malformed acknowledgements cannot tell
+      // us whether the Gateway created the run. Do not include response data.
+      throw const RunStartUnresolved();
     }
-    return runId;
+    throw const RunStartUnresolved();
   }
 
   /// Cuerpo de `/v1/runs` con el contexto inyectado dentro de `input` (fallback
@@ -2052,9 +2381,8 @@ class ApiClient {
         return;
       }
       final sseBuffer = SseFrameBuffer();
-      // A-010 (spec 028): callers that need transport expiry retain the
-      // mid-stream timeout. Active chat passes null because model silence is not
-      // terminal; its server remains the liveness authority.
+      // Idle expiry closes only the stream. The caller can reconcile the run
+      // independently; silence is not a server terminal.
       var events = response.stream.transform(utf8.decoder);
       if (idleTimeout != null) {
         events = events.timeout(
@@ -2118,6 +2446,28 @@ class ApiClient {
   );
 
   void close() => _http.close();
+}
+
+/// The Gateway explicitly rejected the run request before execution.
+final class RunStartRejected implements Exception {
+  const RunStartRejected(this.statusCode);
+
+  final int statusCode;
+
+  @override
+  String toString() => 'Run request rejected (HTTP $statusCode)';
+}
+
+/// The request may have reached the Gateway, but no usable receipt is known.
+final class RunStartUnresolved implements Exception {
+  const RunStartUnresolved([this.statusCode]);
+
+  final int? statusCode;
+
+  @override
+  String toString() => statusCode == null
+      ? 'Run acceptance could not be confirmed'
+      : 'Run acceptance could not be confirmed (HTTP $statusCode)';
 }
 
 typedef ToolProgressCallback = void Function(Map<String, dynamic> progress);
@@ -2207,7 +2557,7 @@ class GatewayChatClient {
         }
       }
     } catch (e) {
-      debugPrint('[connection] excepción silenciada (se devuelve null): $e');
+      debugPrint('[connection] ignored exception (returning null): $e');
       return null;
     }
     return null;
@@ -2270,7 +2620,7 @@ class GatewayChatClient {
               'HTTP ${response.statusCode}';
         } catch (e) {
           debugPrint(
-            '[connection] no se pudo parsear el error del servidor, se usa el código HTTP: $e',
+            '[connection] could not parse the server error; using the HTTP status code: $e',
           );
           errorMsg = 'HTTP ${response.statusCode}';
         }
@@ -2494,6 +2844,95 @@ class _DashboardSharedPasswordSession {
   int loginFailures = 0;
 }
 
+typedef _DashboardPoolScope = ({String base, AuthMode authMode});
+
+class _DashboardPoolState extends ChangeNotifier {
+  static final _states = <String, _DashboardPoolState>{};
+
+  static _DashboardPoolState forId(String id) =>
+      _states.putIfAbsent(id, _DashboardPoolState.new);
+
+  static _DashboardPoolScope? scopeOf(SavedConnection? connection) {
+    if (connection == null) return null;
+    try {
+      return (
+        base: DashboardClient.baseForConnection(connection),
+        authMode: connection.dashboardAuthMode,
+      );
+    } on ArgumentError {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  late var revision = DashboardPoolRevision._(this);
+  _DashboardPoolScope? _scope;
+  bool _managed = false;
+  int _pending = 0;
+
+  void beginChange() {
+    _pending++;
+    revision = DashboardPoolRevision._(this);
+    notifyListeners();
+  }
+
+  void endChange(SavedConnection? connection) {
+    _scope = scopeOf(connection);
+    _managed = true;
+    _pending--;
+  }
+}
+
+/// An isolate-local lease authorization that is revoked before saved
+/// Dashboard settings or credentials change. It never contains a secret.
+class DashboardPoolRevision {
+  DashboardPoolRevision._(this._state);
+
+  final _DashboardPoolState _state;
+  final _passwordSessions = <String, _DashboardSharedPasswordSession>{};
+
+  static DashboardPoolRevision capture(SavedConnection connection) {
+    final state = _DashboardPoolState.forId(connection.id);
+    final scope = _DashboardPoolState.scopeOf(connection);
+    if (state._pending != 0 ||
+        scope == null ||
+        (state._managed && state._scope != scope)) {
+      throw StateError('Dashboard connection changed or is unavailable');
+    }
+    return state.revision;
+  }
+
+  bool get isCurrent =>
+      identical(_state.revision, this) && _state._pending == 0;
+
+  void addInvalidationListener(VoidCallback listener) =>
+      _state.addListener(listener);
+
+  void removeInvalidationListener(VoidCallback listener) =>
+      _state.removeListener(listener);
+}
+
+/// Guard each dispatch (including redirect hops) after any asynchronous auth
+/// or request preparation. Revocation cannot recall an already-sent request.
+class _DashboardRevisionHttpClient extends http.BaseClient {
+  _DashboardRevisionHttpClient(this._inner, this._revision);
+
+  final http.Client _inner;
+  final DashboardPoolRevision _revision;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!_revision.isCurrent) {
+      throw http.ClientException('Dashboard client is closed');
+    }
+    return _inner.send(request);
+  }
+
+  @override
+  void close() => _inner.close();
+}
+
 class DashboardClient {
   static final Map<String, _DashboardSharedPasswordSession>
   _sharedPasswordSessions = {};
@@ -2506,6 +2945,8 @@ class DashboardClient {
   final http.Client _http;
   final String _baseUrl;
   final String? _connectionId;
+  final DashboardPoolRevision? _poolRevision;
+  final AuthMode? _authMode;
   final DateTime Function() _now;
   String? _manualToken;
   String? _basicUser;
@@ -2555,6 +2996,23 @@ class DashboardClient {
 
   String get baseUrl => _baseUrl;
 
+  /// The Dashboard mount point, without a trailing separator. Keep path case
+  /// intact; two mounts on the same origin can be different backends.
+  static String baseForConnection(SavedConnection connection) {
+    final effective = connection.effectiveDashboardUrl;
+    final uri = Uri.parse(
+      effective.contains('://') ? effective : 'http://$effective',
+    );
+    if ((uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      throw ArgumentError('Invalid Dashboard base URL');
+    }
+    return uri.toString().replaceFirst(RegExp(r'/+$'), '');
+  }
+
   DashboardClient({
     required String host,
     int port = 9119,
@@ -2565,14 +3023,41 @@ class DashboardClient {
     String? basicPass,
     http.Client? httpClientOverride,
     @visibleForTesting DateTime Function()? nowOverride,
-  }) : _baseUrl = TransportPrivacy.requireAllowed(
+  }) : this._(
          '${useHttps ? 'https' : 'http'}://$host:$port',
-       ),
+         manualToken: manualToken,
+         connectionId: connectionId,
+         basicUser: basicUser,
+         basicPass: basicPass,
+         httpClientOverride: httpClientOverride,
+         nowOverride: nowOverride,
+       );
+
+  DashboardClient._(
+    String baseUrl, {
+    String? manualToken,
+    String? connectionId,
+    String? basicUser,
+    String? basicPass,
+    http.Client? httpClientOverride,
+    DateTime Function()? nowOverride,
+    DashboardPoolRevision? poolRevision,
+    AuthMode? authMode,
+  }) : _baseUrl = TransportPrivacy.requireAllowed(baseUrl),
        _manualToken = manualToken,
        _connectionId = connectionId,
        _basicUser = basicUser,
        _basicPass = basicPass,
-       _http = PrivateHttpClient(httpClientOverride ?? http.Client()),
+       _poolRevision = poolRevision,
+       _authMode = authMode,
+       _http = PrivateHttpClient(
+         poolRevision == null
+             ? httpClientOverride ?? http.Client()
+             : _DashboardRevisionHttpClient(
+                 httpClientOverride ?? http.Client(),
+                 poolRevision,
+               ),
+       ),
        _now = nowOverride ?? DateTime.now;
 
   /// Cliente que respeta el modo de auth de la instancia, leyendo los
@@ -2581,13 +3066,14 @@ class DashboardClient {
   factory DashboardClient.lazy(
     SavedConnection conn, {
     http.Client? httpClientOverride,
+    DashboardPoolRevision? poolRevision,
   }) {
-    final client = DashboardClient(
-      host: conn.dashboardHost,
-      port: conn.dashboardPort,
-      useHttps: conn.dashboardUseHttps,
+    final client = DashboardClient._(
+      baseForConnection(conn),
       connectionId: conn.id,
       httpClientOverride: httpClientOverride,
+      poolRevision: poolRevision,
+      authMode: conn.dashboardAuthMode,
     );
     if (conn.dashboardAuthMode == AuthMode.sessionToken ||
         conn.dashboardAuthMode == AuthMode.basicAuth ||
@@ -2605,6 +3091,7 @@ class DashboardClient {
           // credenciales generadas y guardadas en Keystore sin exigir que el
           // usuario cambie manualmente el modo de la conexión.
           self._basicUser = await secure.readDashboardSecret(conn.id, 'user');
+          self._requireOpen();
           self._basicPass = await secure.readDashboardSecret(conn.id, 'pass');
         }
       };
@@ -2627,7 +3114,9 @@ class DashboardClient {
   }
 
   Future<void> _loadSecretsOnce() async {
+    _requireOpen();
     await _secretsLoader?.call(this);
+    _requireOpen();
   }
 
   /// Construye el cliente desde la configuración de la instancia,
@@ -2637,10 +3126,8 @@ class DashboardClient {
     DashboardSecrets? secrets,
     http.Client? httpClientOverride,
   }) {
-    return DashboardClient(
-      host: conn.dashboardHost,
-      port: conn.dashboardPort,
-      useHttps: conn.dashboardUseHttps,
+    return DashboardClient._(
+      baseForConnection(conn),
       connectionId: conn.id,
       manualToken: conn.dashboardAuthMode == AuthMode.sessionToken
           ? secrets?.sessionToken
@@ -2665,11 +3152,11 @@ class DashboardClient {
   /// vía Mobile Bridge. Los secretos se persisten por separado en Keystore.
   void usePasswordCredentials(String username, String password) {
     if (_hasPasswordCreds) {
-      _sharedPasswordSessions.remove(_passwordSessionKey);
+      _passwordSessions.remove(_passwordSessionKey);
     }
     _basicUser = username;
     _basicPass = password;
-    _sharedPasswordSessions.remove(_passwordSessionKey);
+    _passwordSessions.remove(_passwordSessionKey);
     _token = null;
     _cookies.clear();
     _secretsLoaded = true;
@@ -2679,6 +3166,7 @@ class DashboardClient {
 
   Future<String> _getToken() async {
     await _ensureSecrets();
+    _requireOpen();
     final manual = _manualToken;
     if (manual != null && manual.isNotEmpty) return manual;
     if (_token != null) return _token!;
@@ -2745,13 +3233,17 @@ class DashboardClient {
   String get _passwordSessionKey => sha256
       .convert(
         utf8.encode(
-          '$_baseUrl\u0000${_basicUser ?? ''}\u0000${_basicPass ?? ''}',
+          '$_baseUrl\u0000${_poolRevision == null ? '' : _authMode?.storageKey}\u0000'
+          '${_basicUser ?? ''}\u0000${_basicPass ?? ''}',
         ),
       )
       .toString();
 
+  Map<String, _DashboardSharedPasswordSession> get _passwordSessions =>
+      _poolRevision?._passwordSessions ?? _sharedPasswordSessions;
+
   _DashboardSharedPasswordSession get _sharedPasswordSession =>
-      _sharedPasswordSessions.putIfAbsent(
+      _passwordSessions.putIfAbsent(
         _passwordSessionKey,
         _DashboardSharedPasswordSession.new,
       );
@@ -2840,6 +3332,7 @@ class DashboardClient {
   /// rate-limit (429); marca el login como no soportado en 404 (Dashboard sin
   /// el endpoint) para que el llamante caiga al camino heredado.
   Future<void> _passwordLogin() async {
+    _requireOpen();
     final res = await _http
         .post(
           Uri.parse('$_baseUrl/auth/password-login'),
@@ -4372,7 +4865,9 @@ class DashboardClient {
   }
 
   void _requireOpen() {
-    if (_closed) throw http.ClientException('Dashboard client is closed');
+    if (_closed || _poolRevision?.isCurrent == false) {
+      throw http.ClientException('Dashboard client is closed');
+    }
   }
 
   void close() {

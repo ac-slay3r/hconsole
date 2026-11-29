@@ -83,6 +83,18 @@ jobs:
           ./tool/sbom/generate.sh
           git diff --exit-code -- sbom
 
+      - name: Verify merged full Android manifest
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt" ]]; then
+            sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          fi
+          flutter_dir="$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")"
+          printf 'flutter.sdk=%s\n' "$flutter_dir" > android/local.properties
+          (cd android && ./gradlew :app:processFullDebugManifest)
+          python3 tool/release/check_full_android_manifest.py \
+            build/app/intermediates/merged_manifests/fullDebug/processFullDebugManifest/AndroidManifest.xml
+
       - name: Run Python security and SBOM tests
         run: python3 -m unittest discover -s test -p '*_test.py'
 

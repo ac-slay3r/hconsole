@@ -811,7 +811,7 @@ class VoiceService {
     final frozen = _voiceRouteSnapshot;
     if (_voiceConversationActive && frozen != null) {
       debugPrint(
-        '[voice-stab] cambio de ruta ignorado durante conversación activa '
+        '[voice-stab] route change ignored during an active conversation '
         'current=${frozen.kind.name} requested=server',
       );
       return false;
@@ -837,7 +837,7 @@ class VoiceService {
     final frozen = _voiceRouteSnapshot;
     if (_voiceConversationActive && frozen != null) {
       debugPrint(
-        '[voice-stab] cambio de ruta ignorado durante conversación activa '
+        '[voice-stab] route change ignored during an active conversation '
         'current=${frozen.kind.name} requested=phone',
       );
       return false;
@@ -854,7 +854,7 @@ class VoiceService {
     final frozen = _voiceRouteSnapshot;
     if (!force && _voiceConversationActive && frozen != null) {
       debugPrint(
-        '[voice-stab] cierre de ruta ignorado durante conversación activa '
+        '[voice-stab] route closure ignored during an active conversation '
         'current=${frozen.kind.name}',
       );
       return false;
@@ -891,7 +891,7 @@ class VoiceService {
       release();
     } catch (error) {
       debugPrint(
-        '[voice-stab] cierre de sesión nativa omitido '
+        '[voice-stab] skipped closing native voice session '
         '(${error.runtimeType})',
       );
     }
@@ -991,7 +991,7 @@ class VoiceService {
   ) async {
     final transcribe = _nativeTranscribe;
     if (transcribe == null) {
-      throw StateError('Modo de voz nativo inactivo.');
+      throw StateError('Native voice mode is inactive.');
     }
     try {
       final result = await transcribe(dataUrl, mimeType);
@@ -1008,7 +1008,7 @@ class VoiceService {
   /// phoneme is preserved without opening a second recorder.
   Future<String> transcribeNativeWav(Uint8List wavBytes) async {
     if (!nativeVoiceActive || wavBytes.isEmpty) {
-      throw StateError('Modo de voz nativo inactivo.');
+      throw StateError('Native voice mode is inactive.');
     }
     final response = await _guardedNativeTranscribe(
       'data:audio/wav;base64,${base64Encode(wavBytes)}',
@@ -1042,7 +1042,7 @@ class VoiceService {
   Future<Map<String, dynamic>> _guardedNativeSpeak(String text) async {
     final speak = _nativeSpeak;
     if (speak == null) {
-      throw StateError('Modo de voz nativo inactivo.');
+      throw StateError('Native voice mode is inactive.');
     }
     try {
       final result = await speak(text);
@@ -1059,7 +1059,7 @@ class VoiceService {
     if (session == null) return;
     session.noteFailure();
     debugPrint(
-      '[voice-stab] fallo de voz Hermes; se conserva la ruta de servidor '
+      '[voice-stab] Hermes voice failed; keeping the server route '
       'consecutive=${session.consecutiveFailures}',
     );
   }
@@ -1091,12 +1091,12 @@ class VoiceService {
     if (_heavyModelUseActive) {
       _memoryPressureEvictionPending = true;
       debugPrint(
-        '[voice-stab] presión de memoria: evacuación aplazada por audio activo',
+        '[voice-stab] memory pressure: eviction deferred while audio is active',
       );
       return;
     }
     _memoryPressureEvictionPending = false;
-    debugPrint('[voice-stab] presión de memoria: serialización reactivada');
+    debugPrint('[voice-stab] memory pressure: serialization re-enabled');
     await _evictIdleHeavyModels(reason: 'memory_pressure');
   }
 
@@ -1193,13 +1193,13 @@ class VoiceService {
       if (legacyFallbackRevoked) {
         await legacyRevocationDisposal;
         debugPrint(
-          '[voice-stab] fallback legacy revocado durante conversación activa',
+          '[voice-stab] legacy fallback revoked during an active conversation',
         );
       } else {
         // La conversación actual conserva su snapshot. Exit ya libera STT/TTS;
         // las preferencias recién guardadas se resolverán en la siguiente entrada.
         debugPrint(
-          '[voice-stab] ajustes de motores aplazados hasta la próxima conversación',
+          '[voice-stab] engine settings deferred until the next conversation',
         );
       }
       return;
@@ -2132,7 +2132,7 @@ class VoiceService {
       _speechFailureStackTrace = stackTrace;
       _speechQueue.clear();
       debugPrint(
-        '[hermes-voice] cola detenida por fallo de ruta '
+        '[hermes-voice] queue stopped after a route failure '
         'error=${error.runtimeType}',
       );
     } finally {
@@ -2216,28 +2216,28 @@ class VoiceService {
               : await _ttsEngine();
           if (!_speechItemIsCurrent(item)) return;
           final route = item.local
-              ? 'aviso'
+              ? 'local notice'
               : strictServerRoute
-              ? 'servidor-hermes'
+              ? 'Hermes server'
               : effectiveConversationTtsEngine.id;
           debugPrint(
-            '[hermes-voice] hablando ($route) '
+            '[hermes-voice] speaking ($route) '
             'chars=${t.runes.length}'
             // Los avisos funcionales son frases NUESTRAS, fijas y sin
             // contenido del usuario ni del agente: registrarlas es seguro y
             // ahorra tener que adivinar qué dijo por su longitud. La respuesta
             // del agente NUNCA se registra.
-            '${item.local ? ' texto="$t"' : ''}',
+            '${item.local ? ' text="$t"' : ''}',
           );
           await engine
               .speak(t)
               .timeout(item.local ? _localSpeechTimeout : _responseTimeout(t));
-          debugPrint('[hermes-voice] frase OK');
+          debugPrint('[hermes-voice] phrase finished');
         } on TimeoutException {
           // El motor se colgó (p.ej. el servicio TextToSpeech de Android se
           // desconectó y su `onDone` nunca llegó). Lo reciclamos; solo las rutas
           // no estrictas pueden intentar después el fallback on-device.
-          debugPrint('[hermes-voice] TTS colgado (timeout): reciclando motor');
+          debugPrint('[hermes-voice] TTS timed out; recycling the engine');
           await _resetTtsEngine(local: item.local);
           rethrow;
         }
@@ -2246,7 +2246,7 @@ class VoiceService {
         try {
           if (!_speechItemIsCurrent(item)) return;
           debugPrint(
-            '[hermes-voice] motor principal falló → fallback a ONNX/sistema',
+            '[hermes-voice] primary engine failed; falling back to ONNX or system TTS',
           );
           final sys =
               await _buildOnnxEngine(); // ONNX si hay modelo instalado, sistema si no
@@ -2371,7 +2371,7 @@ class VoiceService {
       ]);
     } on TimeoutException {
       debugPrint(
-        '[hermes-voice] stop() del TTS no respondió: reciclando motor',
+        '[hermes-voice] TTS stop() did not respond; recycling the engine',
       );
       unawaited(_resetTtsEngine());
       unawaited(_resetTtsEngine(local: true));
@@ -2396,7 +2396,7 @@ class VoiceService {
     try {
       await engine.speak(text).timeout(timeout);
     } on TimeoutException {
-      debugPrint('[hermes-voice] la prueba TTS agotó el tiempo de espera');
+      debugPrint('[hermes-voice] TTS test timed out');
       try {
         await engine.stop().timeout(const Duration(seconds: 2));
       } catch (_) {
@@ -2870,7 +2870,7 @@ class VoiceService {
         !_sttNativeVoice &&
         (_sttKind == SttEngineKind.sherpaLive ||
             _sttKind == SttEngineKind.whisper)) {
-      debugPrint('[voice-stab] cancelDictation: stop con modelo residente');
+      debugPrint('[voice-stab] cancelDictation: stopping capture while keeping the model loaded');
       try {
         await engine.stop();
       } catch (_) {

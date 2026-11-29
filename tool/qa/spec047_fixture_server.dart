@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-/// Fixture local y sintético para el recorrido manual de Spec 047.
+/// Local synthetic fixture for the Spec 047 manual walkthrough.
 ///
-/// No contiene secretos ni registra prompts/respuestas. Expone únicamente los
-/// contratos HTTP/JSON-RPC que necesita el emulador de revisión. Se ejecuta en
-/// el host y Android lo alcanza mediante 10.0.2.2.
+/// It contains no secrets and logs no prompts or replies. It exposes only the
+/// HTTP/JSON-RPC contracts required by the review emulator. It runs on the host;
+/// Android reaches it at 10.0.2.2.
 final class Spec047Fixture {
   Spec047Fixture({required this.gatewayPort, required this.dashboardPort});
 
@@ -358,7 +358,7 @@ final class Spec047Fixture {
         }
       }
     } on WebSocketException {
-      // El emulador cerró el recorrido. El siguiente socket puede continuar.
+      // The emulator closed the walkthrough. The next socket can continue.
     } on FormatException {
       await socket.close(WebSocketStatus.invalidFramePayloadData);
     }

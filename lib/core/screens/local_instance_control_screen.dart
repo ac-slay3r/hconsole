@@ -168,7 +168,7 @@ class _LocalInstanceControlScreenState extends State<LocalInstanceControlScreen>
     try {
       log = await _termux.readBridgeLog();
     } catch (e) {
-      log = 'No se pudo leer el log: $e';
+      log = 'Could not read the log: $e';
     }
     if (!mounted) return;
     setState(() => _bridgeBusy = false);
@@ -179,8 +179,8 @@ class _LocalInstanceControlScreenState extends State<LocalInstanceControlScreen>
           title: Strings.of(context).bridgeLogTitle,
           text:
               log ??
-              'Sin log todavía (~/.hermes/bridge.out vacío o Termux no '
-                  'respondió). Pulsa "Install & start" y vuelve a intentarlo.',
+              'No log yet (~/.hermes/bridge.out is empty or Termux did not '
+                  'respond). Tap "Install & start" and try again.',
         ),
       ),
     );
@@ -813,19 +813,19 @@ class _LocalInstanceControlScreenState extends State<LocalInstanceControlScreen>
                       _diagRow(
                         'URL',
                         _bridgeState!.url.isEmpty
-                            ? '(sin URL)'
+                            ? '(no URL)'
                             : _bridgeState!.url,
                         colors,
                       ),
                       _diagRow(
                         'Token',
-                        _bridgeState!.hasToken ? 'sí' : 'no',
+                        _bridgeState!.hasToken ? 'Yes' : 'No',
                         colors,
                       ),
                       if (_bridgeState!.errorDetail.isNotEmpty)
-                        _diagRow('Causa', _bridgeState!.errorDetail, colors),
+                        _diagRow('Cause', _bridgeState!.errorDetail, colors),
                       if (_bridgeMsg != null && _bridgeMsg!.isNotEmpty)
-                        _diagRow('Último', _bridgeMsg!, colors),
+                        _diagRow('Latest', _bridgeMsg!, colors),
                       const SizedBox(height: 4),
                       Align(
                         alignment: Alignment.centerLeft,

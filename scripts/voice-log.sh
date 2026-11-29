@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Captura un log LIMPIO del modo voz desde el móvil para depurar.
+# Capture a filtered voice-mode log from the phone for debugging.
 #
-# Uso:
-#   scripts/voice-log.sh            # imprime en pantalla en vivo
-#   scripts/voice-log.sh -f         # además guarda a voice-<fecha>.log
+# Usage:
+#   scripts/voice-log.sh            # prints live output
+#   scripts/voice-log.sh -f         # also saves to voice-<date>.log
 #
-# Filtra solo lo relevante:
-#   [VOICE]       — eventos del ciclo de voz (ENTER/EXIT, ruta, acuse,
-#                   full-duplex: STT listo/eco/barge-in/WS caído).
-#   [VOICE-PERF]  — latencias por turno (endpointing, first token, TTS).
-#   FATAL/crash   — errores duros.
+# Keeps only relevant entries:
+#   [VOICE]       — voice lifecycle events (ENTER/EXIT, route, acknowledgment,
+#                   full-duplex: STT ready/echo/barge-in/WS disconnected).
+#   [VOICE-PERF]  — per-turn latency (endpointing, first token, TTS).
+#   FATAL/crash   — fatal errors.
 #
-# Sugerencia: ejecuta esto, entra al modo voz en la app y habla; al terminar
-# corta con Ctrl-C y pásame el .log (o el texto de pantalla).
+# Start this script, enter voice mode in the app, and speak. When finished,
+# press Ctrl-C and share the .log or terminal output.
 set -euo pipefail
 
 DEVICE="${HERMES_DEVICE:-}"
@@ -29,9 +29,9 @@ fi
 save=""
 [[ "${1:-}" == "-f" ]] && save="voice-$(date +%Y%m%d-%H%M%S).log"
 
-echo "» Limpiando buffer y capturando de $device_label ($PKG)…"
-echo "» Entra al modo voz y habla. Corta con Ctrl-C cuando termines."
-[[ -n "$save" ]] && echo "» Guardando en: $save"
+echo "» Clearing the buffer and capturing from $device_label ($PKG)…"
+echo "» Enter voice mode and speak. Press Ctrl-C when finished."
+[[ -n "$save" ]] && echo "» Saving to: $save"
 echo "────────────────────────────────────────────────────────"
 
 "${ADB[@]}" logcat -c || true

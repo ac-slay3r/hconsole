@@ -7,13 +7,13 @@
 // autodetecta el agente sondeando http://127.0.0.1:8642/health.
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show gzip;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
+
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
 
+import '../../config/build_features.dart';
 import '../bridge_client.dart';
 import '../connection_manager.dart';
 import '../../utils/private_http_client.dart';
@@ -23,9 +23,13 @@ import 'agent_runtime.dart';
 class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   final AppBridge apps;
   final http.Client _http;
+  final bool managedTermuxAgentEnabled;
 
-  LocalTermuxAgentProvider({required this.apps, http.Client? client})
-    : _http = PrivateHttpClient(client ?? http.Client());
+  LocalTermuxAgentProvider({
+    required this.apps,
+    http.Client? client,
+    this.managedTermuxAgentEnabled = kManagedTermuxAgentEnabled,
+  }) : _http = PrivateHttpClient(client ?? http.Client());
 
   @override
   String get id => 'local-termux';
@@ -44,6 +48,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
 
   @override
   Future<AgentRuntimeStatus> status() async {
+    if (!managedTermuxAgentEnabled) return AgentRuntimeStatus.unavailable;
     // 1) ¿Vivo en :9119? ⇒ listo. Y, de paso, queda EVIDENCIA de que existe:
     //    persistimos la marca de instalado para futuros arranques en frío.
     if (await isAgentRunning()) {
@@ -70,7 +75,10 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// Permite la detección binaria honesta cuando no hay marca persistida ni el
   /// agente está corriendo.
   Future<bool?> probeAgentInstalled() async {
-    final out = await apps.probeTermux(AgentRuntimeConsts.detectInstalledCommand);
+    if (!managedTermuxAgentEnabled) return null;
+    final out = await apps.probeTermux(
+      AgentRuntimeConsts.detectInstalledCommand,
+    );
     if (out == null) return null;
     if (out.contains('@@HERMES_INSTALLED')) return true;
     if (out.contains('@@HERMES_ABSENT')) return false;
@@ -83,34 +91,42 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// Intenta lanzar el instalador del agente dentro de Termux (RUN_COMMAND).
   /// Best-effort: devuelve false si Termux no lo permite (la UI cae a "copiar
   /// comando y abrir Termux").
-  Future<bool> runInstaller() =>
-      apps.runInTermux(AgentRuntimeConsts.installCommand);
+  Future<bool> runInstaller() => managedTermuxAgentEnabled
+      ? apps.runInTermux(AgentRuntimeConsts.installCommand)
+      : Future.value(false);
 
   /// El comando de instalación (para copiar al portapapeles).
-  String get installCommand => AgentRuntimeConsts.installCommand;
+  String get installCommand =>
+      managedTermuxAgentEnabled ? AgentRuntimeConsts.installCommand : '';
 
   /// Lanza el instalador con el **wrapper de progreso** (sirve su log por
   /// localhost para la barra en vivo). Premium: RUN_COMMAND silencioso, sin
   /// abrir terminal — el usuario ve el progreso dentro de la Consola.
-  Future<bool> runInstallerWithProgress() => apps.runInTermux(
-    AgentRuntimeConsts.installWrapperCommand,
-    background: true,
-  );
+  Future<bool> runInstallerWithProgress() => managedTermuxAgentEnabled
+      ? apps.runInTermux(
+          AgentRuntimeConsts.installWrapperCommand,
+          background: true,
+        )
+      : Future.value(false);
 
   /// Comando del wrapper (fallback: copiar y pegar en Termux).
-  String get installWrapperCommand => AgentRuntimeConsts.installWrapperCommand;
+  String get installWrapperCommand =>
+      managedTermuxAgentEnabled ? AgentRuntimeConsts.installWrapperCommand : '';
 
   /// Lanza la REPARACIÓN del agente (reconstruye el venv de Python roto
   /// conservando datos). Mismo mecanismo que el instalador: progreso por :8643,
   /// así la pantalla de instalación lo muestra en vivo. Ver
   /// [AgentRuntimeConsts.repairWrapperCommand].
-  Future<bool> runRepairWithProgress() => apps.runInTermux(
-    AgentRuntimeConsts.repairWrapperCommand,
-    background: true,
-  );
+  Future<bool> runRepairWithProgress() => managedTermuxAgentEnabled
+      ? apps.runInTermux(
+          AgentRuntimeConsts.repairWrapperCommand,
+          background: true,
+        )
+      : Future.value(false);
 
   /// Comando de reparación (fallback: copiar y pegar en Termux).
-  String get repairWrapperCommand => AgentRuntimeConsts.repairWrapperCommand;
+  String get repairWrapperCommand =>
+      managedTermuxAgentEnabled ? AgentRuntimeConsts.repairWrapperCommand : '';
 
   /// Escribe `~/.hermes/config.yaml` en Termux (background) con el proveedor,
   /// modelo y API key dados. Reemplaza el setup interactivo sin
@@ -122,6 +138,9 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
     String? baseUrl,
     bool isOAuth = false,
   }) async {
+    if (!managedTermuxAgentEnabled) {
+      throw UnsupportedError(managedTermuxAgentUnavailableMessage);
+    }
     final cmd = AgentRuntimeConsts.writeConfigCommand(
       provider: provider,
       model: model,
@@ -137,6 +156,9 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// El comando sirve su salida por localhost (:8644); la UI sondea
   /// [fetchOAuthLog], extrae la URL `https://…` y la abre en el navegador.
   Future<void> runOAuthFlow({required String provider}) async {
+    if (!managedTermuxAgentEnabled) {
+      throw UnsupportedError(managedTermuxAgentUnavailableMessage);
+    }
     final cmd = AgentRuntimeConsts.oauthCommand(provider: provider);
     await apps.runInTermux(cmd, background: true);
   }
@@ -153,7 +175,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
           .timeout(timeout);
       return res.statusCode == 200 ? res.body : null;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se devuelve null): $e');
+      debugPrint('[termux-agent] ignored exception (returning null): $e');
       return null;
     }
   }
@@ -174,40 +196,25 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
           ? lines.sublist(lines.length - 30).join('\n')
           : res.body;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se devuelve null): $e');
+      debugPrint('[termux-agent] ignored exception (returning null): $e');
       return null;
     }
   }
 
-  /// Arranca el agente Hermes ya instalado (Dashboard :9119) en segundo plano
-  /// dentro de Termux. Antes despliega el Mobile Bridge (asset → ~/.hermes) para
-  /// que el arranque lo levante y la Consola pueda escribir SOUL/memoria e
-  /// instalar/activar skills. Best-effort: si el asset no carga, arranca igual.
-  /// Devuelve true si Termux ACEPTÓ ejecutar el comando (no garantiza que el
-  /// agente arranque, pero false significa que el intent ni siquiera se pudo
-  /// despachar: Termux no instalado o sin permiso RUN_COMMAND / allow-external-
-  /// apps). Los llamadores deben avisar al usuario en ese caso en vez de esperar
-  /// en vano a que el gateway suba.
+  /// Dispatches the legacy managed runtime command only for opt-in fixtures.
+  /// There is no bundled Bridge payload to deploy.
   Future<bool> startAgent() async {
+    if (!managedTermuxAgentEnabled) return false;
     final token = await AgentRuntimeConsts.getOrGenerateLocalToken();
-    var cmd = AgentRuntimeConsts.startAgentCommandWith(token);
-    final deploy = await _bridgeDeployPrefix();
-    if (deploy != null) cmd = '$deploy\n$cmd';
+    final cmd = AgentRuntimeConsts.startAgentCommandWith(token);
     return apps.runInTermux(cmd, background: true);
   }
 
-  /// Reinicia SOLO el Mobile Bridge (sin tocar dashboard/gateway/ollama):
-  /// re-despliega el script desde el asset y lo arranca con el token actual,
-  /// reemplazando cualquier bridge viejo (con token distinto → 401). Es un
-  /// RUN_COMMAND pequeño, más fiable que un reinicio completo del agente.
-  /// Devuelve true si Termux ACEPTÓ el comando; false significa que el intent ni
-  /// se pudo despachar (Termux no instalado / sin permiso RUN_COMMAND), y el
-  /// llamador debe avisar en vez de fingir que el bridge se está instalando.
+  /// Restarts an existing Bridge only for opt-in legacy fixtures.
   Future<bool> restartBridge() async {
+    if (!managedTermuxAgentEnabled) return false;
     final token = await AgentRuntimeConsts.getOrGenerateLocalToken();
-    var cmd = AgentRuntimeConsts.restartBridgeCommandWith(token);
-    final deploy = await _bridgeDeployPrefix();
-    if (deploy != null) cmd = '$deploy\n$cmd';
+    final cmd = AgentRuntimeConsts.restartBridgeCommandWith(token);
     return apps.runInTermux(cmd, background: true);
   }
 
@@ -216,6 +223,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// bridge no levanta (sin que el usuario tenga que abrir Termux). Devuelve las
   /// últimas líneas, o null si Termux no devolvió nada.
   Future<String?> readBridgeLog() async {
+    if (!managedTermuxAgentEnabled) return null;
     final out = await apps.probeTermux(
       'cat \$HOME/.hermes/bridge.out 2>/dev/null | tail -n 80',
     );
@@ -223,46 +231,22 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
     return (t == null || t.isEmpty) ? null : t;
   }
 
-  /// Construye el prefijo que despliega el script del bridge desde el asset.
-  /// Devuelve null si el asset no está disponible (no debería en producción).
-  ///
-  /// El script se **comprime con gzip antes de base64**: incrustarlo crudo
-  /// (91 KB → 121 KB en base64) dejaba el comando de arranque a ~1,5 KB del
-  /// límite de `MAX_ARG_STRLEN` (128 KB por argumento de `execve`); en el
-  /// dispositivo real, con el token UUID y el overhead de RUN_COMMAND, lo
-  /// superaba y el intent fallaba en silencio → "el agente no arranca aunque
-  /// reinicie Termux". gzip lo reduce ~69 % (a ~37 KB), dejando >80 KB de margen.
-  Future<String?> _bridgeDeployPrefix() async {
-    try {
-      final script =
-          await rootBundle.loadString('assets/bridge/hermes_bridge.py');
-      if (script.trim().isEmpty) return null;
-      final b64 = base64.encode(gzip.encode(utf8.encode(script)));
-      return AgentRuntimeConsts.deployBridgeCommand(b64);
-    } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se devuelve null): $e');
-      return null;
-    }
-  }
-
-  /// Garantiza que el bridge EN EJECUCIÓN es la versión que ESTE APK espera
-  /// ([AgentRuntimeConsts.expectedBridgeVersion]). Si ya coincide, no hace nada.
-  /// Si está desactualizado (o no responde — bridge viejo de una instalación
-  /// anterior), lo redespliega y reinicia, y espera a que levante la versión
-  /// correcta. Esto es lo que evita que, tras actualizar el APK, el bridge viejo
-  /// siga sirviendo código antiguo: el app llamaría endpoints nuevos → 404 →
-  /// "sin modelos / skills / info del servidor". Idempotente y barato cuando ya
-  /// está fresco (solo una sonda de versión). Devuelve true si al terminar corre
-  /// la versión esperada.
+  /// Checks an existing Bridge version after an optional legacy restart.
   Future<bool> ensureFreshBridge(String bridgeUrl) async {
-    if (bridgeUrl.trim().isEmpty) return false;
-    final running = await BridgeClient.probeVersion(bridgeUrl);
+    if (!managedTermuxAgentEnabled || bridgeUrl.trim().isEmpty) return false;
+    final running = await BridgeClient.probeVersion(
+      bridgeUrl,
+      mobileBridgeEnabled: managedTermuxAgentEnabled,
+    );
     if (running == AgentRuntimeConsts.expectedBridgeVersion) return true;
     final dispatched = await restartBridge();
     if (!dispatched) return false;
     for (var i = 0; i < 12; i++) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      if (await BridgeClient.probeVersion(bridgeUrl) ==
+      if (await BridgeClient.probeVersion(
+            bridgeUrl,
+            mobileBridgeEnabled: managedTermuxAgentEnabled,
+          ) ==
           AgentRuntimeConsts.expectedBridgeVersion) {
         return true;
       }
@@ -303,13 +287,15 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// Preferir este sobre [startAgentCommand]: el síncrono lleva el token literal
   /// de fallback y se conserva solo por compatibilidad con callers existentes.
   Future<String> get startAgentCommandResolved async {
+    if (!managedTermuxAgentEnabled) return '';
     final token = await AgentRuntimeConsts.getOrGenerateLocalToken();
     return AgentRuntimeConsts.startAgentCommandWith(token);
   }
 
   /// Comando de arranque (fallback: copiar y pegar en Termux). Lleva el token
   /// literal de fallback; usar [startAgentCommandResolved] para el token real.
-  String get startAgentCommand => AgentRuntimeConsts.startAgentCommand;
+  String get startAgentCommand =>
+      managedTermuxAgentEnabled ? AgentRuntimeConsts.startAgentCommand : '';
 
   /// Cancela la instalación en curso: mata el proceso y su servidor de log en
   /// Termux para dejar el estado limpio. Best-effort vía RUN_COMMAND.
@@ -326,9 +312,9 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// Opcional: por defecto la desinstalación los CONSERVA para no re-descargar
   /// GB al reinstalar. Se llama tras la desinstalación (ollama ya parado).
   Future<bool> removeOllamaModels() => apps.runInTermux(
-        AgentRuntimeConsts.removeOllamaModelsCommand,
-        background: true,
-      );
+    AgentRuntimeConsts.removeOllamaModelsCommand,
+    background: true,
+  );
 
   /// Cancela la desinstalación en curso. Best-effort.
   Future<bool> cancelUninstall() => apps.runInTermux(
@@ -378,12 +364,16 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
       final res = await _http.head(uri).timeout(const Duration(seconds: 6));
       return res.statusCode < 500;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se continúa sin propagar): $e');
+      debugPrint(
+        '[termux-agent] ignored exception: $e',
+      );
       try {
         final res = await _http.get(uri).timeout(const Duration(seconds: 8));
         return res.statusCode == 200;
       } catch (e) {
-        debugPrint('[termux-agent] excepción silenciada (GET de respaldo también falló, se asume false): $e');
+        debugPrint(
+          '[termux-agent] fallback GET also failed (using false): $e',
+        );
         return false;
       }
     }
@@ -400,7 +390,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
           .timeout(timeout);
       return res.statusCode == 200 ? res.body : null;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se devuelve null): $e');
+      debugPrint('[termux-agent] ignored exception (returning null): $e');
       return null;
     }
   }
@@ -431,6 +421,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   Future<bool> isAgentRunning({
     Duration timeout = const Duration(seconds: 5),
   }) async {
+    if (!managedTermuxAgentEnabled) return false;
     // El agente local corre como dashboard en :9119, cuyo endpoint de salud
     // público es `/api/status` (igual que usa ConnectionDiagnostics para las
     // conexiones dashboard). `/health` sólo lo sirve el gateway (:8642), que no
@@ -457,7 +448,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
       final res = await _http.get(bridgeUri).timeout(timeout);
       return res.statusCode >= 200 && res.statusCode < 300;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se asume false): $e');
+      debugPrint('[termux-agent] ignored exception (using false): $e');
       return false;
     }
   }
@@ -469,6 +460,9 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
   /// sirve HTTP. Por eso la conexión usa `port = localDashboardPort` (9119) para
   /// que `baseUrl`/`gatewayUrl` (que el chat usa) apunten al dashboard.
   Future<SavedConnection> ensureLocalConnection(ConnectionManager cm) async {
+    if (!managedTermuxAgentEnabled) {
+      throw UnsupportedError(managedTermuxAgentUnavailableMessage);
+    }
     // Conectar es evidencia de que el agente existe: persistimos la marca para
     // que un futuro arranque en frío lo detecte como «instalado, parado».
     await AgentRuntimeConsts.setAgentInstalled(true);
@@ -477,9 +471,11 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
         'http://${AgentRuntimeConsts.localHost}:${AgentRuntimeConsts.localDashboardPort}';
     final existing = cm
         .getConnections()
-        .where((c) =>
-            c.host == AgentRuntimeConsts.localHost &&
-            c.kind == InstanceKind.localhost)
+        .where(
+          (c) =>
+              c.host == AgentRuntimeConsts.localHost &&
+              c.kind == InstanceKind.localhost,
+        )
         .toList();
     // Token canónico con el que la app arranca el agente (UUID persistido).
     // El dashboard local lo exige; una conexión con un apiKey distinto recibe
@@ -585,10 +581,8 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
     if (!AgentRuntimeConsts.isValidModelName(model)) {
       throw ArgumentError('Invalid model name: $model');
     }
-    final req = http.Request(
-      'POST',
-      Uri.parse('$_ollamaBase/api/pull'),
-    )..body = jsonEncode({'model': model, 'stream': true});
+    final req = http.Request('POST', Uri.parse('$_ollamaBase/api/pull'))
+      ..body = jsonEncode({'model': model, 'stream': true});
     req.headers['content-type'] = 'application/json';
 
     final res = await _http.send(req);
@@ -631,12 +625,10 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
     Duration timeout = const Duration(seconds: 3),
   }) async {
     try {
-      final res = await _http
-          .get(Uri.parse('$_ollamaBase/'))
-          .timeout(timeout);
+      final res = await _http.get(Uri.parse('$_ollamaBase/')).timeout(timeout);
       return res.statusCode < 500;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se asume false): $e');
+      debugPrint('[termux-agent] ignored exception (using false): $e');
       return false;
     }
   }
@@ -676,7 +668,7 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
         (m) => (m['name'] as String? ?? '').toLowerCase().startsWith(prefix),
       );
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se asume false): $e');
+      debugPrint('[termux-agent] ignored exception (using false): $e');
       return false;
     }
   }
@@ -699,7 +691,9 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
           .where((n) => n.isNotEmpty)
           .toList();
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se devuelve lista vacía): $e');
+      debugPrint(
+        '[termux-agent] ignored exception (returning an empty list): $e',
+      );
       return [];
     }
   }
@@ -715,17 +709,15 @@ class LocalTermuxAgentProvider implements AgentRuntimeProvider {
       throw ArgumentError('Invalid model name: $model');
     }
     try {
-      final req = http.Request(
-        'DELETE',
-        Uri.parse('$_ollamaBase/api/delete'),
-      )..body = jsonEncode({'model': model});
+      final req = http.Request('DELETE', Uri.parse('$_ollamaBase/api/delete'))
+        ..body = jsonEncode({'model': model});
       req.headers['content-type'] = 'application/json';
       final res = await _http.send(req).timeout(timeout);
       // Drena el cuerpo para liberar la conexión.
       await res.stream.drain<void>();
       return res.statusCode == 200;
     } catch (e) {
-      debugPrint('[termux-agent] excepción silenciada (se asume false): $e');
+      debugPrint('[termux-agent] ignored exception (using false): $e');
       return false;
     }
   }

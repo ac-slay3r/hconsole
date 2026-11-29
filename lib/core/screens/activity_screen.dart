@@ -108,7 +108,7 @@ class _LogsTabState extends State<_LogsTab> with AutomaticKeepAliveClientMixin {
   String _file = 'agent';
 
   static const _levels = [
-    (null, 'todos'),
+    (null, 'all'),
     ('INFO', 'info'),
     ('WARNING', 'warn'),
     ('ERROR', 'error'),

@@ -38,7 +38,12 @@ Manual setup (nothing is changed by these instructions):
      hermes gateway restart
 6. In your own terminal, run the pairing script with --show-link (without
    --setup). Scan the QR or import the private link in Daeroh, then test the
-   connection from Android. Dashboard and Mobile Bridge are optional.
+   connection from Android. Automatic setup can separately provision the native
+   password-protected Dashboard on Tailscale (default port 9119). Never use
+   an unauthenticated Dashboard or publish it to the public internet.
+If automatic setup reports a pending operation, rerun --setup with the same
+Hermes home, address and ports. If it detects changed files, inspect them
+privately instead of deleting the recovery records or rotating credentials.
 GUIDE
 }
 
@@ -55,7 +60,10 @@ command -v systemctl >/dev/null 2>&1 || pairing_error 'systemctl is required.'
 command -v python3 >/dev/null 2>&1 || pairing_error 'python3 is required for pairing checks.'
 HH=${HERMES_HOME:-"$HOME/.hermes"}
 [ -r "$HH/.env" ] || pairing_error 'No readable Hermes environment at HERMES_HOME.'
-systemctl --user is-active --quiet hermes-gateway.service || pairing_error 'hermes-gateway.service is not active.'
+PENDING=$HH/daeroh-mobile-setup/gateway-pending-v1.json
+if [ "$mode" != setup ] || { [ ! -e "$PENDING" ] && [ ! -L "$PENDING" ]; }; then
+  timeout -k 1s 3s systemctl --user is-active --quiet hermes-gateway.service || pairing_error 'hermes-gateway.service is not active.'
+fi
 
 is_private_ipv4() {
   value=$1
@@ -79,7 +87,27 @@ is_private_ipv4() {
 
 TAILNET_IP=
 if { [ "$mode" = setup ] || [ -z "${HERMES_PAIR_HOST:-}" ]; } && command -v tailscale >/dev/null 2>&1; then
-  TAILNET_IP=$(tailscale ip -4 2>/dev/null | sed -n '1p' || true)
+  if [ "$mode" = setup ]; then
+    TAILNET_IP=$(python3 - <<'PY'
+import subprocess
+import time
+deadline = time.monotonic() + 4
+while (remaining := deadline - time.monotonic()) > 0:
+    try:
+        result = subprocess.run(['tailscale', 'ip', '-4'], capture_output=True,
+                                text=True, timeout=min(1, remaining))
+        addresses = result.stdout.splitlines()
+        if result.returncode == 0 and len(addresses) == 1 and addresses[0]:
+            print(addresses[0])
+            break
+    except (OSError, subprocess.SubprocessError):
+        pass
+    time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+PY
+)
+  else
+    TAILNET_IP=$(timeout -k 1s 2s tailscale ip -4 2>/dev/null | sed -n '1p' || true)
+  fi
 fi
 HOST=${HERMES_PAIR_HOST:-$TAILNET_IP}
 [ -n "$HOST" ] || pairing_error 'No tailnet address found; set HERMES_PAIR_HOST to a literal private address.'
@@ -95,12 +123,18 @@ PORT=${HERMES_PAIR_PORT:-8642}
 case "$PORT" in ''|*[!0-9]*) pairing_error 'Invalid pairing port.' ;; esac
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || pairing_error 'Invalid pairing port.'
 DASHBOARD_PORT=${HERMES_DASHBOARD_PORT:-}
-case "$DASHBOARD_PORT" in ''|*[!0-9]*) ;; *) [ "$DASHBOARD_PORT" -ge 1 ] && [ "$DASHBOARD_PORT" -le 65535 ] || { echo "Invalid HERMES_DASHBOARD_PORT." >&2; exit 1; } ;; esac
+PROBE_DASHBOARD_PORT=$DASHBOARD_PORT
+if [ "$mode" = setup ]; then
+  PROBE_DASHBOARD_PORT=
+else
+  case "$DASHBOARD_PORT" in ''|*[!0-9]*) ;; *) [ "$DASHBOARD_PORT" -ge 1 ] && [ "$DASHBOARD_PORT" -le 65535 ] || { echo "Invalid HERMES_DASHBOARD_PORT." >&2; exit 1; } ;; esac
+fi
 
 # Setup is deliberately narrower than the existing read-only pairing mode.
 # Status 10 means that a verified local unit has no listener on this port yet.
 inspect_setup_target() {
-  python3 - "$1" "$HH" "$HOST" "$PORT" <<'PY'
+  python3 - "$1" "$HH" "$HOST" "$PORT" "${UNIT_ID:-}" <<'PY'
+import hashlib
 import json
 import os
 import re
@@ -109,12 +143,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-phase, directory, host, port = sys.argv[1:]
+phase, directory, host, port, expected_unit = sys.argv[1:]
 home = Path(directory).resolve()
 
 def run(*args):
     return subprocess.run(args, env={**os.environ, 'HERMES_HOME': str(home)},
-                          capture_output=True, text=True, timeout=8)
+                          capture_output=True, text=True, timeout=1 if phase == 'listen' else 8)
 
 def config_block(key):
     result = run('hermes', 'config', 'get', '--json', key)
@@ -128,22 +162,33 @@ def config_block(key):
 
 try:
     result = run('systemctl', '--user', 'show', 'hermes-gateway.service',
-                 '-p', 'MainPID', '-p', 'DropInPaths', '-p', 'EnvironmentFiles', '-p', 'NeedDaemonReload')
+                 '-p', 'LoadState', '-p', 'FragmentPath', '-p', 'MainPID',
+                 '-p', 'DropInPaths', '-p', 'EnvironmentFiles', '-p', 'NeedDaemonReload')
     result.check_returncode()
     unit = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     pid = int(unit['MainPID'])
-    if pid < 2 or unit.get('DropInPaths') or unit.get('EnvironmentFiles') or unit.get('NeedDaemonReload') == 'yes':
+    if (unit.get('LoadState') != 'loaded' or unit.get('DropInPaths') or unit.get('EnvironmentFiles') or
+            unit.get('NeedDaemonReload') != 'no' or pid < 0 or pid == 1 or (pid == 0 and phase == 'config')):
         raise ValueError()
-    process = Path('/proc') / str(pid)
-    environment = dict(os.fsdecode(entry).split('=', 1) for entry in
-                       (process / 'environ').read_bytes().split(b'\0') if b'=' in entry)
-    args = (process / 'cmdline').read_bytes().split(b'\0')
-    if (not environment.get('HOME') or environment.get('HERMES_PROFILE') or
-            any(arg == b'-p' or arg.startswith((b'--profile', b'--config')) for arg in args)):
-        raise ValueError()
-    service_home = Path(environment.get('HERMES_HOME') or str(Path(environment['HOME']) / '.hermes'))
-    if not service_home.is_absolute() or service_home.resolve() != home:
-        raise ValueError()
+    if phase != 'listen' or expected_unit:
+        fragment = Path(unit['FragmentPath'])
+        if not fragment.is_absolute() or not fragment.is_file():
+            raise ValueError()
+        unit_id = hashlib.sha256(os.fsencode(fragment) + b'\0' + fragment.read_bytes()).hexdigest()
+        if expected_unit and unit_id != expected_unit:
+            raise ValueError()
+    environment = {}
+    if pid:
+        process = Path('/proc') / str(pid)
+        environment = dict(os.fsdecode(entry).split('=', 1) for entry in
+                           (process / 'environ').read_bytes().split(b'\0') if b'=' in entry)
+        args = (process / 'cmdline').read_bytes().split(b'\0')
+        if (not environment.get('HOME') or environment.get('HERMES_PROFILE') or
+                any(arg == b'-p' or arg.startswith((b'--profile', b'--config')) for arg in args)):
+            raise ValueError()
+        service_home = Path(environment.get('HERMES_HOME') or str(Path(environment['HOME']) / '.hermes'))
+        if not service_home.is_absolute() or service_home.resolve() != home:
+            raise ValueError()
     info = (home / '.env').lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
             info.st_nlink != 1 or info.st_mode & 0o077):
@@ -152,14 +197,14 @@ try:
     listeners = run('ss', '-H', '-ltnp', f'sport = :{int(port)}')
     listeners.check_returncode()
     rows = listeners.stdout.splitlines()
-    if phase == 'listen':
-        if not rows:
-            sys.exit(10)
+    if phase == 'listen' and not rows:
+        sys.exit(10)
+    if rows:
         fields = rows[0].split(maxsplit=5)
-        if (len(rows) != 1 or len(fields) != 6 or fields[3] != f'{host}:{int(port)}' or
+        if (not pid or len(rows) != 1 or len(fields) != 6 or fields[3] != f'{host}:{int(port)}' or
                 set(re.findall(r'\bpid=(\d+)\b', fields[5])) != {str(pid)}):
             raise ValueError()
-    else:
+    if phase != 'listen':
         if phase == 'config' and rows:
             raise ValueError()
         if any(env.get('HERMES_CONFIG_BACKEND', 'file') != 'file' for env in (os.environ, environment)):
@@ -179,8 +224,12 @@ try:
         extra = block.get('extra', {})
         if not isinstance(extra, dict) or 'key' in block or {'key', 'host', 'port'} & extra.keys():
             raise ValueError()
-        if phase == 'configured' and (block.get('host') != host or str(block.get('port')) != str(int(port))):
-            raise ValueError()
+        print(unit_id)
+
+except subprocess.TimeoutExpired:
+    if phase == 'listen':
+        sys.exit(22)
+    sys.exit('Timed out verifying the expected Hermes systemd unit or API configuration.')
 except (OSError, ValueError, KeyError, subprocess.SubprocessError):
     sys.exit('Could not verify a private .env, the expected Hermes systemd unit, or a safe API bind/configuration. Use the manual steps.')
 PY
@@ -192,7 +241,7 @@ PY
 # are capped at six seconds, including connect, response headers, and 4096 body bytes.
 probe_pairing() {
 if [ "$mode" = setup ]; then inspect_setup_target listen || return "$?"; fi
-LINK=$(python3 - "$HH/.env" "$HOST" "$PORT" "$DASHBOARD_PORT" <<'PY'
+LINK=$(python3 - "$HH/.env" "$HOST" "$PORT" "$PROBE_DASHBOARD_PORT" <<'PY'
 import re
 import socket
 import sys
@@ -268,15 +317,19 @@ def status(target_port, path, bearer=None):
 
 port = int(port_text)
 wrong = status(port, "/api/sessions", "daeroh-pairing-wrong-bearer")
+if wrong is None:
+    sys.exit(22)
 if wrong not in (401, 403):
     sys.exit(21)
 right = status(port, "/api/sessions", token)
-if right is None or not 200 <= right < 300:
+if right is None:
+    sys.exit(22)
+if not 200 <= right < 300:
     sys.exit(21)
 query = {"host": host, "port": str(port), "token": token, "label": "Daeroh"}
 dashboard_state = "not requested"
-# Dashboard needs an explicit configured port and a live endpoint; Bridge fields
-# are deliberately omitted because this script never resolves a Bridge token.
+# Read-only pairing can confirm only its explicitly configured Dashboard URL.
+# Automatic setup separately proves authentication before pairing the Dashboard.
 if dashboard_port:
     dashboard_status = status(int(dashboard_port), "/api/health")
     if dashboard_status is not None and 200 <= dashboard_status < 300:
@@ -290,101 +343,95 @@ PY
 ) || return "$?"
 }
 
-set_gateway_config() {
-  HERMES_HOME="$HH" hermes config set --force "$1" "$2" >/dev/null 2>&1 || {
-    printf 'Could not set %s; earlier approved changes may have been applied.\n' "$1" >&2
-    return 1
-  }
+approve_setup() {
+  [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || { echo 'Automatic setup requires an interactive terminal.' >&2; return 1; }
+  printf '%s\n' "Automatic setup uses $HOST (Tailscale only) for the Hermes REST Gateway and Dashboard." \
+    'It keeps the Gateway key or creates one, and may restart the Gateway, briefly interrupting connections.' \
+    'It can create owner-only credentials and enable a systemd user service for the authenticated Dashboard.' >&2
+  printf 'Apply these changes? Type yes to approve [no]: ' >&2
+  IFS= read -r answer && [ "$answer" = yes ] || { echo 'Automatic setup not approved; no changes made.' >&2; return 1; }
+}
+
+run_companion() {
+  python3 -c '
+import base64, gzip, runpy, sys
+from pathlib import Path
+wrapper = Path(sys.argv.pop(1))
+_, marker, bundle = wrapper.read_bytes().partition(b"\n# HCONSOLE_SETUP_COMPANION_V1\n")
+if marker:
+    source = gzip.decompress(base64.b64decode(b"".join(line[2:] for line in bundle.splitlines()), validate=True))
+    exec(compile(source, "<bundled-mobile-setup>", "exec"),
+         {"__name__": "__main__", "BUNDLED_HELPER": source})
+else:
+    runpy.run_path(str(wrapper.with_name("hermes-mobile-services.py")), run_name="__main__")
+' "$0" "$@"
 }
 
 setup_gateway() {
+  phase=$1
   command -v hermes >/dev/null 2>&1 || { echo 'Hermes CLI is not available on PATH.' >&2; return 1; }
-  [ -t 0 ] && [ -t 1 ] && [ -t 2 ] || { echo 'Automatic setup requires an interactive terminal.' >&2; return 1; }
-  printf '%s\n' "Automatic setup will configure the existing Hermes API on $HOST:$PORT (Tailscale only)," \
-    'keep an existing key or create one, enable the API, and restart the gateway if needed.' \
-    'Restarting may briefly interrupt other gateway connections. Dashboard and Bridge will not be changed.' >&2
-  printf 'Apply these changes? Type yes to approve [no]: ' >&2
-  IFS= read -r answer && [ "$answer" = yes ] || { echo 'Automatic setup not approved; no changes made.' >&2; return 1; }
-  inspect_setup_target config || return 1
-
-  # Inspect .env before any configuration changes. Never source it or expose a
-  # key in a command argument. Refuse ambiguous entries and existing overrides.
-  for action in check create; do
-    if [ "$action" = create ]; then
-      for setting in "gateway.api_server.host=$HOST" "gateway.api_server.port=$PORT"; do
-        set_gateway_config "${setting%%=*}" "${setting#*=}" || return 1
-      done
-    fi
-    python3 - "$action" "$HH/.env" "$HOST" "$PORT" <<'PY' || return 1
-import os
-import re
-import secrets
-import stat
-import sys
-import tempfile
-from pathlib import Path
-
-action, filename, host, port = sys.argv[1:]
-path = Path(filename)
-temporary = None
-try:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
-        raise ValueError()
-    data = path.read_bytes()
-    entries = {}
-    for line in data.decode('utf-8').splitlines():
-        match = re.fullmatch(r'[ \t]*(?:export[ \t]+)?(API_SERVER_KEY|API_SERVER_HOST|API_SERVER_PORT)[ \t]*=[ \t]*(.*?)[ \t]*', line)
-        if not match:
-            continue
-        name, value = match.groups()
-        if name in entries or not value:
-            raise ValueError()
-        if value[0] in "\"'" or value[-1] in "\"'":
-            if len(value) < 3 or value[0] not in "\"'" or value[-1] != value[0]:
-                raise ValueError()
-            value = value[1:-1]
-        entries[name] = value
-    for name, expected in (('API_SERVER_HOST', host), ('API_SERVER_PORT', port)):
-        if entries.get(name, expected) != expected or os.environ.get(name, expected) != expected:
-            raise ValueError()
-    if 'API_SERVER_KEY' in os.environ and os.environ['API_SERVER_KEY'] != entries.get('API_SERVER_KEY'):
-        raise ValueError()
-    if action == 'create' and 'API_SERVER_KEY' not in entries:
-        fd, temporary = tempfile.mkstemp(prefix='.daeroh-env-', dir=path.parent)
-        with os.fdopen(fd, 'wb') as dest:
-            dest.write(data)
-            if data and not data.endswith(b'\n'):
-                dest.write(b'\n')
-            dest.write(b'API_SERVER_KEY=' + secrets.token_hex(32).encode('ascii') + b'\n')
-        if path.lstat() != info or path.read_bytes() != data:
-            raise ValueError()
-        os.replace(temporary, path)
-        temporary = None
-except (OSError, ValueError):
-    sys.exit('Cannot safely prepare Hermes .env; check ownership, duplicate or malformed keys, and API overrides manually.')
-finally:
-    if temporary is not None:
-        os.unlink(temporary)
-PY
-  done
-  inspect_setup_target configured || return 1
-  set_gateway_config gateway.api_server.enabled true || return 1
+  UNIT_ID=$(inspect_setup_target "$phase") || return 1
+  run_companion gateway-prepare "$HH" "$HOST" "$PORT" "$UNIT_ID" </dev/null || return 1
   if probe_pairing; then return 0; else code=$?; fi
-  if [ "$code" -ne 10 ]; then
-    echo 'Gateway verification failed after configuration; approved changes may have been applied.' >&2
-    return 1
-  fi
-  systemctl --user restart hermes-gateway.service || return 1
-  for attempt in 1 2 3 4 5; do
-    if probe_pairing; then return 0; fi
-    sleep 1
+  case "$code:$phase" in
+    10:*|22:*|21:resume) ;;
+    *) echo 'Gateway verification failed after configuration.' >&2; return 1 ;;
+  esac
+  [ "$(inspect_setup_target resume)" = "$UNIT_ID" ] || return 1
+  timeout -k 1s 10s systemctl --user restart hermes-gateway.service || return 1
+  for attempt in 1 2 3 4; do
+    if probe_pairing; then return 0; else code=$?; fi
+    case "$code" in 10|22) ;; *) break ;; esac
+    [ "$attempt" -eq 4 ] || sleep 0.5
   done
-  echo 'The gateway did not pass the pairing check after setup. Approved changes may have been applied.' >&2
+  echo 'The Gateway did not pass the pairing check after restart.' >&2
   return 1
 }
 
-if probe_pairing; then
+finish_gateway_setup() {
+  if setup_gateway "$1" && inspect_setup_target listen &&
+     [ "$(inspect_setup_target resume)" = "$UNIT_ID" ] &&
+     run_companion gateway-commit "$HH" "$HOST" "$PORT" "$UNIT_ID" </dev/null; then
+    return 0
+  fi
+  if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
+    echo 'Gateway setup is pending; rerun --setup with the same address and port. If files differ, inspect them privately before retrying.' >&2
+  fi
+  return 1
+}
+
+if [ "$mode" = setup ]; then
+  if ! approve_setup; then guide; exit 1; fi
+  # One lock across profiles: the Dashboard systemd user unit name is shared.
+  # Lock the HOME directory inode (not a replaceable or stale PID file).
+  command -v flock >/dev/null 2>&1 || pairing_error 'flock is required for automatic setup.'
+  [ -d "$HOME" ] && [ -O "$HOME" ] || pairing_error 'Automatic setup requires an owned HOME directory.'
+  exec 9< "$HOME"
+  flock -n -x 9 || pairing_error 'Cannot lock setup: another automatic setup may be running. Retry after it finishes.'
+  if ! python3 - "$HOST" <<'PY'
+import json
+import subprocess
+import sys
+try:
+    address = subprocess.check_output(['tailscale', 'ip', '-4'], stderr=subprocess.DEVNULL, timeout=2)
+    if address.decode().splitlines() != [sys.argv[1]]:
+        raise ValueError()
+    for feature in ('serve', 'funnel'):
+        state = subprocess.check_output(['tailscale', feature, 'status', '--json'],
+                                        stderr=subprocess.DEVNULL, timeout=5)
+        # Tailscale serializes an unset ServeConfig as null, or as an empty object.
+        if json.loads(state) not in (None, {}):
+            raise ValueError()
+except (ValueError, OSError, subprocess.SubprocessError):
+    raise SystemExit('Could not confirm the Tailscale address or rule out Serve/Funnel exposure. Automatic setup stopped without changes.')
+PY
+  then exit 1; fi
+fi
+
+UNIT_ID=
+if [ "$mode" = setup ] && { [ -e "$PENDING" ] || [ -L "$PENDING" ]; }; then
+  if ! finish_gateway_setup resume; then guide; exit 1; fi
+elif probe_pairing; then
   :
 else
   code=$?
@@ -398,17 +445,29 @@ else
     exit 1
   fi
   if [ "$code" -ne 10 ]; then guide; exit 1; fi
-  if ! setup_gateway; then guide; exit 1; fi
+  if ! finish_gateway_setup config; then guide; exit 1; fi
 fi
 
 DASHBOARD_STATE=$(printf '%s\n' "$LINK" | tail -n 1)
 LINK=$(printf '%s\n' "$LINK" | sed '$d')
+if [ "$mode" = setup ]; then
+  # Pass the private link over stdin, not argv or the environment.
+  if FULL_LINK=$(printf '%s\n' "$LINK" | run_companion setup "$HH" "$HOST" "$PORT" "$DASHBOARD_PORT"); then
+    LINK=$FULL_LINK
+  else
+    echo 'Dashboard: not paired — the local setup companion could not run. Gateway pairing is still available.' >&2
+  fi
+  exec 9<&-
+fi
 if [ -t 1 ]; then
   if [ "$mode" = setup ]; then
     echo 'Gateway authentication verified. Import the pairing data in Daeroh and test from your phone.' >&2
   fi
   if command -v qrencode >/dev/null 2>&1; then
-    printf '%s' "$LINK" | qrencode -t ANSIUTF8
+    if ! printf '%s' "$LINK" | timeout -k 1s 5s qrencode -t ANSIUTF8; then
+      echo 'Pairing QR renderer failed; use --show-link in a private terminal.' >&2
+      [ "$show_link" -eq 1 ] || exit 1
+    fi
   else
     echo "Pairing QR renderer is unavailable; install qrencode or run with --show-link in a private terminal." >&2
   fi

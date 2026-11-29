@@ -67,10 +67,7 @@ void main() {
         const ValueKey('setup-pairing-secret-at-entry'),
       );
       expect(secretWarning, findsOneWidget);
-      expect(
-        find.textContaining('contain your Gateway API key'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('contain server credentials'), findsOneWidget);
       expect(find.byKey(const ValueKey('wizard-paste')), findsOneWidget);
       expect(tester.takeException(), isNull);
     },

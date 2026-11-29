@@ -1,6 +1,5 @@
-// Asistente progresivo para preparar Hermes o volver a mostrar su QR. Enseña
-// una sola decisión y un solo artefacto cada vez; los puertos y servicios se
-// relegan a detalles técnicos.
+// Step-by-step setup for Hermes or redisplaying its QR code. Show one decision
+// and one artifact at a time; keep ports and services in technical details.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -22,7 +21,7 @@ enum ServerSetupMode { prepare, showQr }
 class ServerSetupScreen extends StatefulWidget {
   final ConnectionManager connManager;
 
-  /// Se llama cuando se ha creado una conexión (para cerrar el onboarding).
+  /// Called when a connection is created so onboarding can close.
   final VoidCallback? onDone;
   final ServerSetupMode mode;
 
@@ -45,9 +44,8 @@ class _ServerSetupScreenState extends State<ServerSetupScreen> {
     HermesNotice.of(context).showSnackBar(SnackBar(content: Text(toast)));
   }
 
-  /// Única entrada del paso 3 (U-34): abre el escáner —que integra también
-  /// "pegar del portapapeles" para quien recibe el enlace por texto— y conecta
-  /// con el resultado precargando el alta.
+  /// Opens the scanner for step 3 (U-34). Links can also be pasted there; the
+  /// resulting pairing details prefill the connection editor.
   Future<void> _scanQr() async {
     final link = await Navigator.of(context).push<PairingLink>(
       MaterialPageRoute(builder: (_) => const QrScanScreen()),
@@ -297,8 +295,8 @@ class _ArtifactCard extends StatelessWidget {
   }
 }
 
-/// Encabezado de paso numerado. Para TalkBack anuncia "Paso N de M" como
-/// encabezado, de forma que el orden del flujo es navegable por cabeceras.
+/// Numbered step heading. TalkBack announces "Step N of M" so users can
+/// navigate the flow by heading.
 class _StepHeader extends StatelessWidget {
   final int step;
   final int total;

@@ -480,7 +480,7 @@ class KanbanClient {
       // dashboard → 404 → lista vacía → todo quedaba "sin asignar").
       return await getProfilesAuthoritative();
     } catch (e) {
-      debugPrint('[kanban] excepción silenciada (se devuelve lista vacía): $e');
+      debugPrint('[kanban] ignored exception (returning an empty list): $e');
       return const [];
     }
   }

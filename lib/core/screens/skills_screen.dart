@@ -1485,7 +1485,7 @@ class _StoreSkillCard extends StatelessWidget {
                 OutlinedButton.icon(
                   icon: Icon(Icons.copy, size: 12, color: colors.textSecondary),
                   label: Text(
-                    'comando',
+                    Strings.of(context).sklCopyCommand,
                     style: TextStyle(fontSize: 11, color: colors.textSecondary),
                   ),
                   style: OutlinedButton.styleFrom(
@@ -1514,7 +1514,9 @@ class _StoreSkillCard extends StatelessWidget {
                           )
                         : const Icon(Icons.download_outlined, size: 14),
                     label: Text(
-                      busy ? 'instalando…' : 'instalar',
+                      busy
+                          ? Strings.of(context).sklInstalling
+                          : Strings.of(context).sklInstallButton,
                       style: const TextStyle(fontSize: 11),
                     ),
                     style: FilledButton.styleFrom(

@@ -17,12 +17,17 @@ void main() {
         requests++;
         return http.Response(jsonEncode({'ok': true}), 200);
       }),
+      mobileBridgeEnabled: true,
     );
     await expectLater(
       client.setDashboardCredentials(username: 'admin', password: 'new-secret'),
-      throwsA(isA<BridgeException>().having(
-        (e) => e.code, 'code', 'dashboard_rotation_unavailable',
-      )),
+      throwsA(
+        isA<BridgeException>().having(
+          (e) => e.code,
+          'code',
+          'dashboard_rotation_unavailable',
+        ),
+      ),
     );
     expect(requests, 0);
     client.close();
@@ -80,7 +85,9 @@ void main() {
     test('config scope and unrelated targets do not grant fallback write', () {
       final caps = BridgeCapabilities.fromJson({
         'scopes': ['read', 'config'],
-        'targets': {'model': {'writable': true}},
+        'targets': {
+          'model': {'writable': true},
+        },
         'operations': {'memory_write': true},
       });
       expect(caps.fallbackWrite, isFalse);
@@ -109,6 +116,7 @@ void main() {
               202,
             );
           }),
+          mobileBridgeEnabled: true,
         );
 
         final response = await client.selfUpdate(
@@ -162,6 +170,7 @@ void main() {
             200,
           );
         }),
+        mobileBridgeEnabled: true,
       );
 
       final path = await client.uploadAttachment(
@@ -184,6 +193,7 @@ void main() {
         baseUrl: 'http://127.0.0.1:9131',
         token: 'secret',
         httpClient: MockClient((_) async => http.Response('{}', 200)),
+        mobileBridgeEnabled: true,
       );
 
       await expectLater(
@@ -203,6 +213,7 @@ void main() {
           captured = request;
           return http.Response(jsonEncode({'ok': true}), 200);
         }),
+        mobileBridgeEnabled: true,
       );
 
       await client.deleteCronJob('c5d077e6a181');
@@ -222,6 +233,7 @@ void main() {
           captured = request;
           return http.Response(jsonEncode({'ok': true}), 200);
         }),
+        mobileBridgeEnabled: true,
       );
 
       await client.deleteCronJob('job.profile-1', profile: 'work_bot');
@@ -240,6 +252,7 @@ void main() {
           hits++;
           return http.Response(jsonEncode({'ok': true}), 200);
         }),
+        mobileBridgeEnabled: true,
       );
 
       await expectLater(
@@ -261,6 +274,7 @@ void main() {
             hits++;
             return http.Response(jsonEncode({'ok': true}), 200);
           }),
+          mobileBridgeEnabled: true,
         );
 
         for (final id in [
@@ -292,6 +306,7 @@ void main() {
         httpClient: MockClient(
           (_) async => http.Response(jsonEncode({'ok': false}), 200),
         ),
+        mobileBridgeEnabled: true,
       );
 
       await expectLater(
@@ -389,6 +404,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:9131',
       token: 't',
       httpClient: mock,
+      mobileBridgeEnabled: true,
     );
 
     test('200 status ok → reach ok', () async {
@@ -474,6 +490,7 @@ void main() {
       'gateway-secret',
       httpClient: MockClient(handler),
       timeout: const Duration(milliseconds: 5),
+      mobileBridgeEnabled: true,
     );
 
     test('401 es authRejected y no filtra secretos ni body', () async {
@@ -543,6 +560,7 @@ void main() {
             200,
           );
         }),
+        mobileBridgeEnabled: true,
       );
 
       expect(result, 'shared-verified-key');
@@ -567,6 +585,7 @@ void main() {
             200,
           );
         }),
+        mobileBridgeEnabled: true,
       );
 
       expect(result, isNull);
@@ -581,6 +600,7 @@ void main() {
           hits++;
           return http.Response('{}', 200);
         }),
+        mobileBridgeEnabled: true,
       );
 
       expect(result, isNull);
@@ -595,6 +615,7 @@ void main() {
           hits++;
           return http.Response('{}', 200);
         }),
+        mobileBridgeEnabled: true,
       );
 
       expect(result, isNull);
@@ -615,6 +636,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:9131',
       token: 'SUPERSECRET-TOKEN',
       httpClient: mock,
+      mobileBridgeEnabled: true,
     );
 
     test(

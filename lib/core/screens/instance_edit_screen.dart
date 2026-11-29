@@ -1,8 +1,7 @@
-// Editor de instancia: Gateway y Dashboard/Admin como superficies separadas,
-// con auth propia cada una y diagnóstico de conexión integrado.
+// Instance editor with separate Gateway and Dashboard/Admin authentication
+// and integrated connection diagnostics.
 //
-// Sustituye al antiguo diálogo de alta/edición. El tipo de instancia
-// (vps/homelab/…) queda como detalle secundario: lo que manda es URL + auth.
+// The instance type (VPS, homelab, etc.) is secondary to URL and credentials.
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -16,6 +15,7 @@ import '../services/bridge_client.dart';
 import '../services/connection_diagnostics.dart';
 import '../services/connection_manager.dart';
 import '../services/pairing_link.dart';
+import '../services/pairing_save_journal.dart';
 import '../theme/app_theme.dart';
 import '../utils/api_error.dart';
 import '../utils/transport_privacy.dart';
@@ -32,18 +32,39 @@ import '../design/hermes_design.dart'
 
 enum _DuplicatePairingAction { cancel, openExisting, updateExisting }
 
+typedef _PairingIdentity = ({
+  String gateway,
+  String dashboard,
+  AuthMode gatewayMode,
+  AuthMode dashboardMode,
+  String gatewayKey,
+  String? token,
+  String? user,
+  String? password,
+  String profile,
+  InstanceKind kind,
+  bool loopback,
+});
+
+typedef _PairingEvidence = ({
+  _PairingIdentity identity,
+  CapabilityMatrix matrix,
+});
+
 class InstanceEditScreen extends StatefulWidget {
   final ConnectionManager connManager;
   final SavedConnection? initial;
 
-  /// Permite probar el flujo completo con un diagnóstico determinista y sin
-  /// abrir red. En producción se omite y la pantalla crea su cliente normal.
+  /// Inject deterministic diagnostics in tests without opening sockets.
+  /// Production uses the default client.
   final ConnectionDiagnostics? diagnostics;
 
   /// Inyección acotada para probar el emparejado sin abrir sockets. Producción
   /// usa [BridgeClient] y su provisión autenticada normales.
   final BridgeClientFactory? bridgeClientFactory;
   final BridgeProvisioner? bridgeProvisioner;
+  @visibleForTesting
+  final bool legacyBridgeForTesting;
 
   /// Si es true (alta nueva desde el chooser "Escanear QR"), abre el escáner
   /// automáticamente al entrar para rellenar el formulario sin pasos extra.
@@ -76,6 +97,7 @@ class InstanceEditScreen extends StatefulWidget {
     this.diagnostics,
     this.bridgeClientFactory,
     this.bridgeProvisioner,
+    this.legacyBridgeForTesting = false,
     super.key,
   });
 
@@ -84,6 +106,8 @@ class InstanceEditScreen extends StatefulWidget {
 }
 
 class _InstanceEditScreenState extends State<InstanceEditScreen> {
+  late final String _draftId = widget.initial?.id ?? const Uuid().v4();
+  _PairingEvidence? _pairingEvidence;
   // General
   late final TextEditingController _nameCtrl;
   late final TextEditingController _notesCtrl;
@@ -190,7 +214,9 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
     _dashPassCtrl = TextEditingController();
     if (init != null) {
       _detectedMatrix = widget.connManager.loadCapabilities(init.id);
-      _bridgeConfigLoad = _loadBridgeConfig(init.id);
+      if (widget.legacyBridgeForTesting) {
+        _bridgeConfigLoad = _loadBridgeConfig(init.id);
+      }
       // Los secretos existentes no se muestran; campo vacío = no cambiar.
       widget.connManager
           .getDashboardSecrets(init.id)
@@ -221,6 +247,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       _localChatMode = pre.localChatMode;
       _readOnly = pre.readOnly;
     }
+    if (widget.connManager.pendingPairingId != null) return;
     // Alta desde el chooser "Escanear QR": abre el escáner al entrar.
     if (widget.autoScanQr && widget.initial == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -336,6 +363,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
               initial: duplicate,
               initialLink: link,
               fromDeepLink: widget.fromDeepLink,
+              legacyBridgeForTesting: widget.legacyBridgeForTesting,
             ),
           ),
           result: false,
@@ -350,25 +378,25 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       _gatewayUrlCtrl.text = draft.gatewayUrl;
       _gatewayTransport = TransportPrivacy.classify(draft.gatewayUrl);
       _gatewayTokenCtrl.text = link.token;
-      // Los instaladores oficiales incluyen la URL y el token efectivos del
-      // Bridge. Los QR antiguos siguen funcionando: comparten API_SERVER_KEY y
-      // dejan que la app derive host:9131.
-      final bridgeToken = link.bridgeToken?.trim().isNotEmpty == true
-          ? link.bridgeToken!.trim()
-          : link.token;
-      _bridgeTokenCtrl.text = bridgeToken;
-      _storedBridgeToken = bridgeToken;
-      _bridgeUrlCtrl.text = link.bridgeUrl?.trim() ?? '';
-      _bridgeUrlEdited = true;
+      if (widget.legacyBridgeForTesting) {
+        final bridgeToken = link.bridgeToken?.trim().isNotEmpty == true
+            ? link.bridgeToken!.trim()
+            : link.token;
+        _bridgeTokenCtrl.text = bridgeToken;
+        _storedBridgeToken = bridgeToken;
+        _bridgeUrlCtrl.text = link.bridgeUrl?.trim() ?? '';
+        _bridgeUrlEdited = true;
+        _bridgeAdvancedExpanded = true;
+      }
       if (link.dashboardUrl != null) {
         _dashboardUrlCtrl.text = link.dashboardUrl!;
       }
+      if (link.dashboardUsername != null && link.dashboardPassword != null) {
+        _dashUserCtrl.text = link.dashboardUsername!;
+        _dashPassCtrl.text = link.dashboardPassword!;
+      }
       _kind = InstanceKind.vps;
       _kindManuallySet = true;
-      // Un QR/enlace acaba de rellenar el bridge: aunque sea una instancia ya
-      // guardada, el usuario quiere ver lo que se cargó, no un disclosure
-      // colapsado ocultándolo.
-      _bridgeAdvancedExpanded = true;
     });
     if (notify && mounted) {
       HermesNotice.of(context).showSnackBar(
@@ -428,8 +456,10 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
     link.token,
     link.useHttps,
     link.dashboardUrl,
-    link.bridgeUrl,
-    link.bridgeToken,
+    link.dashboardUsername,
+    link.dashboardPassword,
+    widget.legacyBridgeForTesting ? link.bridgeUrl : null,
+    widget.legacyBridgeForTesting ? link.bridgeToken : null,
   );
 
   /// Secuencia automática común a QR, pegado y deep link ya consentido.
@@ -444,7 +474,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       await _runProbe(
         gateway: true,
         dashboard: _dashboardUrlCtrl.text.trim().isNotEmpty,
-        bridge: true,
+        bridge: widget.legacyBridgeForTesting,
       );
     }();
     _pairingAutomationFuture = automation;
@@ -769,8 +799,13 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
 
   /// Conexión efímera con el estado actual del formulario (para probar
   /// sin guardar). Usa los secretos del Keystore cuando el campo está vacío.
-  Future<(SavedConnection, DashboardSecrets)> _draftConnection() async {
-    final id = widget.initial?.id ?? const Uuid().v4();
+  Future<(SavedConnection, DashboardSecrets, DashboardSecrets)>
+  _draftConnection() async {
+    final id = _draftId;
+    final stored = widget.initial == null
+        ? const DashboardSecrets()
+        : await widget.connManager.getDashboardSecrets(id);
+    if (!mounted) throw StateError('Instance editor closed');
     final normalized = SavedConnection.normalizeHostAndPort(
       _gatewayUrlCtrl.text.trim(),
       8642,
@@ -785,15 +820,13 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
               ?.apiKey ??
           '';
     }
-    final stored = widget.initial == null
-        ? const DashboardSecrets()
-        : await widget.connManager.getDashboardSecrets(id);
-    if (!mounted) throw StateError('Instance editor closed');
     final secrets = DashboardSecrets(
       sessionToken: _dashTokenCtrl.text.trim().isNotEmpty
           ? _dashTokenCtrl.text.trim()
           : stored.sessionToken,
-      username: _dashUserCtrl.text.trim().isNotEmpty
+      username:
+          (_isNew || _dashUserEdited || _dashPassCtrl.text.isNotEmpty) &&
+              _dashUserCtrl.text.trim().isNotEmpty
           ? _dashUserCtrl.text.trim()
           : stored.username,
       password: _dashPassCtrl.text.isNotEmpty
@@ -814,7 +847,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       dashboardUrl: dashUrl.isEmpty ? null : dashUrl,
       dashboardAuthMode: _dashAuthMode,
       notes: _notesCtrl.text.trim(),
-      lastHealthCheckMs: widget.initial?.lastHealthCheckMs,
+
       // El flag on-device también puede venir de una precarga de alta (agente
       // local): sin él, 127.0.0.1 se reescribiría a 10.0.2.2 en emulador.
       onDeviceLoopback:
@@ -824,14 +857,31 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       localChatMode: _localChatMode,
       kind: _kindManuallySet ? _kind : inferInstanceKind(normalized.host),
     );
-    return (conn, secrets);
+    return (conn, secrets, stored);
   }
+
+  _PairingIdentity _pairingIdentity(
+    SavedConnection conn,
+    DashboardSecrets secrets,
+    String profile,
+  ) => (
+    gateway: conn.gatewayUrl,
+    dashboard: conn.effectiveDashboardUrl,
+    gatewayMode: conn.gatewayAuthMode,
+    dashboardMode: conn.dashboardAuthMode,
+    gatewayKey: conn.apiKey,
+    token: secrets.sessionToken,
+    user: secrets.username,
+    password: secrets.password,
+    profile: profile,
+    kind: conn.kind,
+    loopback: conn.onDeviceLoopback,
+  );
 
   // ── Diagnóstico ───────────────────────────────────────────────────────
 
-  /// Convierte las excepciones de probar/guardar en un mensaje legible en
-  /// español (sin volcar "SocketException: … (OS Error: …)" al banner). El
-  /// detalle técnico queda en el log de debug y en "copiar diagnóstico".
+  /// Turns connection and save exceptions into readable messages. Technical
+  /// details remain in the debug log and copied diagnostics.
   String _friendlyError(Object e) {
     debugPrint('[instance-edit] error (${e.runtimeType})');
     final str = Strings.of(context);
@@ -859,6 +909,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
   }
 
   _DiagnosticsSnapshot get _diagnosticsSnapshot => _DiagnosticsSnapshot(
+    includeLegacyBridge: widget.legacyBridgeForTesting,
     gateway: _gatewayResults,
     dashboard: _dashboardResults,
     bridge: _bridgeResults,
@@ -881,7 +932,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       return _diagnosticsSnapshot;
     }
     await _bridgeConfigLoad;
-    if (!mounted) return _diagnosticsSnapshot;
+    if (!mounted || _probing) return _diagnosticsSnapshot;
     // Capturado antes de los await para localizar las sugerencias del
     // diagnóstico sin usar el contexto tras un gap asíncrono.
     final s = Strings.of(context);
@@ -890,54 +941,74 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       _diagnosticError = null;
     });
     try {
-      final (conn, secrets) = await _draftConnection();
-      final storedSecrets = widget.initial == null
-          ? null
-          : await widget.connManager.getDashboardSecrets(widget.initial!.id);
+      final (conn, secrets, storedSecrets) = await _draftConnection();
       final credentialsOverridden =
           _gatewayTokenCtrl.text.trim().isNotEmpty ||
           _dashTokenCtrl.text.trim().isNotEmpty ||
           _dashPassCtrl.text.isNotEmpty ||
           (_dashUserCtrl.text.trim().isNotEmpty &&
-              _dashUserCtrl.text.trim() != (storedSecrets?.username ?? ''));
-      _diag ??= ConnectionDiagnostics();
+              _dashUserCtrl.text.trim() != (storedSecrets.username ?? ''));
+      _diag ??= ConnectionDiagnostics(
+        mobileBridgeEnabled: widget.legacyBridgeForTesting,
+      );
       final activeProfile = widget.initial == null
           ? ''
           : widget.connManager.activeProfileFor(widget.initial!.id);
+      final probeIdentity = _pairingIdentity(conn, secrets, activeProfile);
 
-      // "Todo" (las tres): usa run() que además calcula matriz y sugerencias
-      // a partir del conjunto completo.
-      if (gateway && dashboard && bridge) {
+      // A full check builds the capability matrix and suggestions.
+      if (gateway && dashboard) {
         final report = await _diag!.run(
           s,
           conn,
           secrets,
           profile: activeProfile,
-          bridgeUrl: _effectiveBridgeUrlFromForm(),
-          bridgeToken: _effectiveBridgeTokenFromForm,
+          includeLegacyBridge: widget.legacyBridgeForTesting && bridge,
+          bridgeUrl: widget.legacyBridgeForTesting
+              ? _effectiveBridgeUrlFromForm()
+              : null,
+          bridgeToken: widget.legacyBridgeForTesting
+              ? _effectiveBridgeTokenFromForm
+              : null,
         );
         if (!mounted) return _diagnosticsSnapshot;
-        // El diagnóstico es un dato de solo lectura y debe sobrevivir aunque el
-        // usuario salga sin pulsar Guardar. La función comprueba que URL/auth y
-        // credenciales siguen siendo las de la conexión viva; nunca persiste
-        // los demás campos del formulario.
-        try {
-          await persistVerifiedCapabilityMatrix(
-            manager: widget.connManager,
-            probedConnection: conn,
-            matrix: report.matrix,
-            credentialsOverridden: credentialsOverridden,
-          );
-        } catch (e) {
-          debugPrint(
-            '[instance-edit] no se pudo persistir la matriz verificada: $e',
-          );
+        // Preserve read-only diagnostics even if the user exits without saving.
+        // Verify the endpoint and credentials still match the live connection;
+        // do not persist other form values.
+        if (widget.initial != null && !credentialsOverridden) {
+          try {
+            final manager = widget.connManager;
+            final liveSecrets = await manager.getDashboardSecrets(conn.id);
+            final live = manager
+                .getConnections()
+                .where((c) => c.id == conn.id)
+                .firstOrNull;
+            if (live != null &&
+                probeIdentity ==
+                    _pairingIdentity(
+                      live,
+                      liveSecrets,
+                      manager.activeProfileFor(conn.id),
+                    )) {
+              await persistVerifiedCapabilityMatrix(
+                manager: manager,
+                probedConnection: conn,
+                matrix: report.matrix,
+                credentialsOverridden: false,
+              );
+            }
+          } catch (error) {
+            debugPrint(
+              '[instance-edit] verified capabilities were not saved (${error.runtimeType})',
+            );
+          }
         }
         if (!mounted) return _diagnosticsSnapshot;
         setState(() {
+          _pairingEvidence = (identity: probeIdentity, matrix: report.matrix);
           _gatewayResults = report.gateway;
           _dashboardResults = report.dashboard;
-          _bridgeResults = report.bridge;
+          _bridgeResults = widget.legacyBridgeForTesting ? report.bridge : null;
           _suggestions = report.suggestions;
           _detectedMatrix = report.matrix;
           _serverCaps = report.serverCapabilities;
@@ -950,15 +1021,17 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       // independiente, sin que una desactive a las otras.
       List<ProbeResult>? gwResults;
       ServerCapabilities? gwCaps;
+      String? gwVersion;
       List<ProbeResult>? dashResults;
       List<ProbeResult>? bridgeResults;
       if (gateway) {
-        final (results, _, serverCaps) = await _diag!.probeGateway(
+        final (results, version, serverCaps) = await _diag!.probeGateway(
           conn,
           profile: activeProfile,
         );
         gwResults = results;
         gwCaps = serverCaps;
+        gwVersion = version;
       }
       if (dashboard) {
         dashResults = await _diag!.probeDashboard(
@@ -967,7 +1040,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
           profile: activeProfile,
         );
       }
-      if (bridge) {
+      if (bridge && widget.legacyBridgeForTesting) {
         bridgeResults = await _diag!.probeBridge(
           conn,
           bridgeUrl: _effectiveBridgeUrlFromForm(),
@@ -976,6 +1049,17 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       }
       if (!mounted) return _diagnosticsSnapshot;
       setState(() {
+        if (gateway || dashboard) {
+          _pairingEvidence = (
+            identity: probeIdentity,
+            matrix: _diag!.buildMatrix(
+              gwResults ?? const [],
+              dashResults ?? const [],
+              gwVersion,
+              serverCaps: gwCaps,
+            ),
+          );
+        }
         if (gwResults != null) {
           _gatewayResults = gwResults;
           _serverCaps = gwCaps;
@@ -1059,7 +1143,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
             _DiagnosticScope.all => _runProbe(
               gateway: true,
               dashboard: true,
-              bridge: true,
+              bridge: widget.legacyBridgeForTesting,
             ),
             _DiagnosticScope.gateway => _runProbe(gateway: true),
             _DiagnosticScope.dashboard => _runProbe(dashboard: true),
@@ -1074,92 +1158,128 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
   }
 
   Future<void> _save() async {
-    final normalized = SavedConnection.normalizeHostAndPort(
-      _gatewayUrlCtrl.text.trim(),
-      8642,
-    );
-    if (normalized.host.isEmpty) {
-      setState(() => _error = Strings.of(context).ieGatewayUrlRequired);
-      return;
-    }
-    if (_isNew && _gatewayTokenCtrl.text.trim().isEmpty) {
-      setState(() => _error = Strings.of(context).ieGatewayTokenRequired);
-      return;
+    if (_saving) return;
+    final manager = widget.connManager;
+    final pendingId = manager.pendingPairingId;
+    if (pendingId == null) {
+      final normalized = SavedConnection.normalizeHostAndPort(
+        _gatewayUrlCtrl.text.trim(),
+        8642,
+      );
+      if (normalized.host.isEmpty) {
+        setState(() => _error = Strings.of(context).ieGatewayUrlRequired);
+        return;
+      }
+      if (_isNew && _gatewayTokenCtrl.text.trim().isEmpty) {
+        setState(() => _error = Strings.of(context).ieGatewayTokenRequired);
+        return;
+      }
     }
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
-      // Esperar las sondas evita persistir mientras la pantalla todavía procesa
-      // el mismo enlace de pairing.
+      if (pendingId != null) {
+        final verified = await manager.resumePairingSave();
+        if (mounted) _reportSaved(verified);
+        return;
+      }
       await _pairingAutomationFuture;
-      if (!mounted) return;
       await _bridgeConfigLoad;
       if (!mounted) return;
-      final (conn, _) = await _draftConnection();
+      final expectedRevision = _isNew
+          ? null
+          : manager.connectionRevisionFor(_draftId).value;
+      final (conn, secrets, stored) = await _draftConnection();
       if (!mounted) return;
-      // Capture the intended edits before the first persistence await. Blank
-      // secrets mean preserve the CURRENT stored value, not the initial model.
+      final saved = manager
+          .getConnections()
+          .where((c) => c.id == conn.id)
+          .firstOrNull;
+      if (!_isNew && saved == null) {
+        throw StateError('The saved instance no longer exists');
+      }
+      final profile = _isNew ? '' : manager.activeProfileFor(conn.id);
+      final identity = _pairingIdentity(conn, secrets, profile);
+      final sameTarget =
+          saved != null && identity == _pairingIdentity(saved, stored, profile);
+      final evidence = _pairingEvidence;
+      final matching = evidence?.identity == identity ? evidence?.matrix : null;
+      final verified =
+          matching != null &&
+              (matching.gatewayAuthValid.isYes ||
+                  matching.dashboardAuthValid.isYes)
+          ? matching
+          : null;
+      final shouldClear = !sameTarget || matching != null;
       final gatewayKey = _gatewayTokenCtrl.text.trim();
       final dashboardToken = _dashTokenCtrl.text.trim();
       final dashboardUser = _dashUserCtrl.text.trim();
       final dashboardPassword = _dashPassCtrl.text;
-      final bridgeUrl = _bridgeUrlCtrl.text;
-      final bridgeToken = _bridgeTokenCtrl.text;
-      final withCheck = _detectedMatrix?.checkedAtMs == null
-          ? conn
-          : SavedConnection(
-              id: conn.id,
-              label: conn.label,
-              host: conn.host,
-              port: conn.port,
-              apiKey: conn.apiKey,
-              useHttps: conn.useHttps,
-              readOnly: conn.readOnly,
-              dashboardUrl: conn.dashboardUrl,
-              dashboardAuthMode: conn.dashboardAuthMode,
-              notes: conn.notes,
-              lastHealthCheckMs: _detectedMatrix!.checkedAtMs,
-              onDeviceLoopback: conn.onDeviceLoopback,
-              localChatMode: conn.localChatMode,
-              kind: conn.kind,
-            );
-      await widget.connManager.upsertConnection(
-        withCheck.copyWith(apiKey: gatewayKey),
+      final bridgeToken = _bridgeTokenCtrl.text.trim();
+      await manager.savePairing(
+        PairingSave(
+          connection: conn.copyWith(
+            apiKey: gatewayKey,
+            lastHealthCheckMs:
+                verified?.checkedAtMs ??
+                (shouldClear ? null : saved.lastHealthCheckMs),
+          ),
+          dashboardToken: dashboardToken.isNotEmpty ? dashboardToken : null,
+          dashboardUsername:
+              (_isNew || _dashUserEdited || dashboardPassword.isNotEmpty) &&
+                  dashboardUser.isNotEmpty
+              ? dashboardUser
+              : null,
+          dashboardPassword: dashboardPassword.isNotEmpty
+              ? dashboardPassword
+              : null,
+          bridgeUrl:
+              widget.legacyBridgeForTesting && (_isNew || _bridgeUrlEdited)
+              ? _bridgeUrlCtrl.text.trim()
+              : null,
+          bridgeToken: widget.legacyBridgeForTesting && bridgeToken.isNotEmpty
+              ? bridgeToken
+              : null,
+          capabilities:
+              verified ?? (shouldClear ? const CapabilityMatrix() : null),
+          activate: _isNew,
+        ),
+        expectedRevision: expectedRevision,
       );
-      await widget.connManager.setDashboardSecrets(
-        conn.id,
-        sessionToken: dashboardToken.isNotEmpty ? dashboardToken : null,
-        username:
-            (_isNew || _dashUserEdited || dashboardPassword.isNotEmpty) &&
-                dashboardUser.isNotEmpty
-            ? dashboardUser
-            : null,
-        password: dashboardPassword.isNotEmpty ? dashboardPassword : null,
-      );
-      await widget.connManager.setBridgeConfig(
-        conn.id,
-        url: _isNew || _bridgeUrlEdited ? bridgeUrl : null,
-        token: bridgeToken,
-      );
-      final matrix = _detectedMatrix;
-      if (matrix != null && matrix.checkedAtMs != null) {
-        await widget.connManager.saveCapabilities(conn.id, matrix);
-      }
-      // Una instancia recién dada de alta pasa a ser la ACTIVA: quien acaba de
-      // emparejar quiere usarla ya (el home y Ajustes escuchan el notifier y
-      // se refrescan solos; spec 028 U-32).
-      if (_isNew) await widget.connManager.setActiveConnection(conn.id);
-      if (mounted) Navigator.pop(context, true);
-    } catch (e) {
+      if (mounted) _reportSaved(verified);
+    } catch (error) {
+      debugPrint('[instance-edit] local save failed (${error.runtimeType})');
       if (mounted) {
         setState(() {
           _saving = false;
-          _error = _friendlyError(e);
+          _error = manager.pendingPairingId == null
+              ? 'Could not save on this phone. Try saving again.'
+              : 'Pairing was interrupted. Resume the pending save to finish it.';
         });
       }
     }
+  }
+
+  void _reportSaved(CapabilityMatrix? verified) {
+    final gateway = verified?.gatewayAuthValid.isYes ?? false;
+    final dashboard = verified?.dashboardAuthValid.isYes ?? false;
+    final notice = switch ((gateway, dashboard)) {
+      (true, true) => 'Saved on this phone. Gateway and Dashboard verified.',
+      (true, false) =>
+        'Saved on this phone. Gateway verified; Dashboard not verified.',
+      (false, true) =>
+        'Saved on this phone. Dashboard verified; Gateway not verified.',
+      (false, false) => 'Saved on this phone. Connection not verified.',
+    };
+    HermesNotice.of(context).showSnackBar(
+      SnackBar(content: Text(notice)),
+      kind: gateway && dashboard
+          ? HermesNoticeKind.success
+          : HermesNoticeKind.warning,
+    );
+    Navigator.pop(context, true);
   }
 
   // ── UI ────────────────────────────────────────────────────────────────
@@ -1319,6 +1439,29 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
     final s = Strings.of(context);
+    if (widget.connManager.pendingPairingId != null) {
+      return Scaffold(
+        appBar: HermesAppBar(title: const Text('Recover pairing')),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            HermesInfoBanner(
+              _error ??
+                  'Pairing was interrupted. Resume to finish saving on this phone.',
+              icon: Icons.restore,
+              tone: colors.warning,
+            ),
+            const SizedBox(height: 16),
+            HermesPrimaryButton(
+              key: const ValueKey('instance-save'),
+              label: _saving ? s.ieSaving : 'Resume pending pairing save',
+              icon: Icons.save_outlined,
+              onTap: _saving ? null : _save,
+            ),
+          ],
+        ),
+      );
+    }
     // Estado del disclosure de credenciales visible ya plegado: si hay usuario
     // conocido se anuncia en el subtítulo, así que no hace falta abrirlo para
     // saber si el Dashboard está configurado.
@@ -1468,20 +1611,19 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
                       label: _isNew ? s.commonPassword : s.iePasswordEmpty,
                       obscure: true,
                     ),
-                    const SizedBox(height: 12),
-                    // La ayuda vive junto a lo que explica: responde "no sé el
-                    // usuario/contraseña", que es justo lo que hace el botón de
-                    // abajo. Antes era un párrafo suelto a media pantalla.
-                    _nestedNote(s.instDashPwHint),
-                    const SizedBox(height: 10),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton.icon(
-                        onPressed: _setupDashboardViaBridge,
-                        icon: const Icon(Icons.key_outlined, size: 18),
-                        label: Text(s.instDashPwBridge),
+                    if (widget.legacyBridgeForTesting) ...[
+                      const SizedBox(height: 12),
+                      _nestedNote(s.instDashPwHint),
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton.icon(
+                          onPressed: _setupDashboardViaBridge,
+                          icon: const Icon(Icons.key_outlined, size: 18),
+                          label: Text(s.instDashPwBridge),
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
@@ -1500,45 +1642,47 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
           HermesSectionHeader(s.ieAdvancedSection, padding: _sectionPadding),
           HermesGroup(
             children: [
-              _AdvancedDisclosure(
-                icon: Icons.hub_outlined,
-                title: s.ieSectionBridge,
-                subtitle: s.ieBridgeAdvancedSubtitle,
-                expanded: _bridgeAdvancedExpanded,
-                onToggle: () => setState(
-                  () => _bridgeAdvancedExpanded = !_bridgeAdvancedExpanded,
+              if (widget.legacyBridgeForTesting)
+                _AdvancedDisclosure(
+                  icon: Icons.hub_outlined,
+                  title: s.ieSectionBridge,
+                  subtitle: s.ieBridgeAdvancedSubtitle,
+                  expanded: _bridgeAdvancedExpanded,
+                  onToggle: () => setState(
+                    () => _bridgeAdvancedExpanded = !_bridgeAdvancedExpanded,
+                  ),
+                  content: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _nestedNote(s.ieBridgeQrHint),
+                      const SizedBox(height: 12),
+                      _field(
+                        key: const ValueKey('instance-bridge-token'),
+                        controller: _bridgeTokenCtrl,
+                        label: _isNew ? s.bridgeToken : s.ieBridgeTokenEmpty,
+                        hint: s.bridgeTokenHint,
+                        obscure: true,
+                        autocorrect: false,
+                      ),
+                      const SizedBox(height: 10),
+                      _field(
+                        key: const ValueKey('instance-bridge-url'),
+                        controller: _bridgeUrlCtrl,
+                        label: s.bridgeUrlAdvanced,
+                        hint:
+                            _effectiveBridgeUrlFromForm() ??
+                            'http://100.x.x.x:9131',
+                        helper: s.ieBridgeUrlEmptyHint,
+                        autocorrect: false,
+                        keyboardType: TextInputType.url,
+                        onChanged: (_) =>
+                            setState(() => _bridgeUrlEdited = true),
+                      ),
+                      const SizedBox(height: 10),
+                      _nestedNote(s.bridgeTokenNote),
+                    ],
+                  ),
                 ),
-                content: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _nestedNote(s.ieBridgeQrHint),
-                    const SizedBox(height: 12),
-                    _field(
-                      key: const ValueKey('instance-bridge-token'),
-                      controller: _bridgeTokenCtrl,
-                      label: _isNew ? s.bridgeToken : s.ieBridgeTokenEmpty,
-                      hint: s.bridgeTokenHint,
-                      obscure: true,
-                      autocorrect: false,
-                    ),
-                    const SizedBox(height: 10),
-                    _field(
-                      key: const ValueKey('instance-bridge-url'),
-                      controller: _bridgeUrlCtrl,
-                      label: s.bridgeUrlAdvanced,
-                      hint:
-                          _effectiveBridgeUrlFromForm() ??
-                          'http://100.x.x.x:9131',
-                      helper: s.ieBridgeUrlEmptyHint,
-                      autocorrect: false,
-                      keyboardType: TextInputType.url,
-                      onChanged: (_) => setState(() => _bridgeUrlEdited = true),
-                    ),
-                    const SizedBox(height: 10),
-                    _nestedNote(s.bridgeTokenNote),
-                  ],
-                ),
-              ),
               _AdvancedDisclosure(
                 icon: Icons.category_outlined,
                 title: s.ieSectionType,
@@ -1846,6 +1990,7 @@ _DiagnosticSurfaceState _surfaceState(List<ProbeResult>? results) {
 }
 
 class _DiagnosticsSnapshot {
+  final bool includeLegacyBridge;
   final List<ProbeResult>? gateway;
   final List<ProbeResult>? dashboard;
   final List<ProbeResult>? bridge;
@@ -1856,6 +2001,7 @@ class _DiagnosticsSnapshot {
   final String? error;
 
   const _DiagnosticsSnapshot({
+    required this.includeLegacyBridge,
     required this.gateway,
     required this.dashboard,
     required this.bridge,
@@ -1870,12 +2016,14 @@ class _DiagnosticsSnapshot {
       gateway != null || dashboard != null || bridge != null;
 
   bool get hasAllSurfaces =>
-      gateway != null && dashboard != null && bridge != null;
+      gateway != null &&
+      dashboard != null &&
+      (!includeLegacyBridge || bridge != null);
 
   List<_DiagnosticSurfaceState> get surfaceStates => [
     _surfaceState(gateway),
     _surfaceState(dashboard),
-    _surfaceState(bridge),
+    if (includeLegacyBridge) _surfaceState(bridge),
   ];
 
   HermesSparkMood mood({bool probing = false}) {
@@ -2052,11 +2200,12 @@ class _InstanceDiagnosticsScreenState
                 icon: Icons.admin_panel_settings_outlined,
                 results: _snapshot.dashboard,
               ),
-              _DiagnosticServiceRow(
-                title: 'Mobile Bridge',
-                icon: Icons.hub_outlined,
-                results: _snapshot.bridge,
-              ),
+              if (_snapshot.includeLegacyBridge)
+                _DiagnosticServiceRow(
+                  title: 'Mobile Bridge',
+                  icon: Icons.hub_outlined,
+                  results: _snapshot.bridge,
+                ),
             ],
           ),
           if (_snapshot.error != null) ...[
@@ -2337,15 +2486,17 @@ class _TechnicalDiagnosticsDisclosure extends StatelessWidget {
                 onTap: running ? null : () => onRun(_DiagnosticScope.dashboard),
               ),
             ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: HermesSecondaryButton(
-                key: const ValueKey('diagnostics-run-bridge'),
-                label: 'Bridge',
-                icon: Icons.hub_outlined,
-                onTap: running ? null : () => onRun(_DiagnosticScope.bridge),
+            if (snapshot.includeLegacyBridge) ...[
+              const SizedBox(width: 6),
+              Expanded(
+                child: HermesSecondaryButton(
+                  key: const ValueKey('diagnostics-run-bridge'),
+                  label: 'Bridge',
+                  icon: Icons.hub_outlined,
+                  onTap: running ? null : () => onRun(_DiagnosticScope.bridge),
+                ),
               ),
-            ),
+            ],
           ],
         ),
         if (snapshot.gateway != null) ...[

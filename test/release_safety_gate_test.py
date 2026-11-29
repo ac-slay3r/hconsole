@@ -463,7 +463,7 @@ class Slice3BuildBindingTest(unittest.TestCase):
         return root, output / "replica-a" / artifact.name, binding, manifest
 
     def double_output(
-        self, root: Path, artifacts: list[Path], channel: str
+        self, root: Path, artifacts: list[Path], channel: str, *, signer: str = "ab" * 32
     ) -> tuple[Path, Path]:
         output = root.parent / f"{channel}-double-output"
         first = output / "replica-a"
@@ -494,7 +494,7 @@ class Slice3BuildBindingTest(unittest.TestCase):
             "--first", str(first),
             "--second", str(second),
             "--comparison", str(comparison),
-            "--expected-signer-sha256", "ab" * 32,
+            "--expected-signer-sha256", signer,
             "--android-home", "/fixture/android-home",
             "--android-sdk-root", "/fixture/android-sdk-root",
             "--java-home", "/fixture/java-home",
@@ -760,6 +760,8 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
             output.writestr("AndroidManifest.xml", b"binary manifest")
             output.writestr("resources.arsc", b"resources")
             output.writestr("classes.dex", marker.encode())
+            if path.name in APKS:
+                output.writestr(f"lib/{APKS[path.name]}/libapp.so", marker.encode())
 
     def write_inspection_toolchain(self, root: Path):
         _, manifest, paths = Slice2TrustedToolchainTest().write_toolchain(root, "trusted")
@@ -902,7 +904,7 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
             artifacts.append(artifact)
         binding = source / "build/source-binding.json"
         double_output, manifest = Slice3BuildBindingTest().double_output(
-            source, artifacts, "direct-public"
+            source, artifacts, "direct-public", signer=self.signer
         )
         command = [PYTHON, str(ROOT / "tool/release/public_build_binding.py"), "write", "--root", str(source), "--binding", str(binding), "--double-build-manifest", str(manifest)]
         for artifact in artifacts:
@@ -965,6 +967,10 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
             )
             self.assertEqual(inspected.returncode, 0, inspected.stderr)
             artifact_digest = hashlib.sha256((public / name).read_bytes()).hexdigest()
+            member_path = f"lib/{abi}/libapp.so"
+            with zipfile.ZipFile(public / name) as apk:
+                member = apk.read(member_path)
+            packaged_review = {"path": member_path, "license": "GPL-3.0-only", "evidence": "LICENSE"}
             documents = {
                 "fullRelease.cdx.json": {
                     "schema": 1,
@@ -975,8 +981,10 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
                     "schema": 1,
                     "inputFingerprint": input_fingerprint,
                     "sourceCommit": source_commit,
-                    "artifact": {"name": name, "sha256": artifact_digest},
-                    "packagedEntries": [{"path": "lib/fixture.so", "license": "MIT", "evidence": "LICENSE"}],
+                    "artifact": {"name": name, "size": (public / name).stat().st_size, "sha256": artifact_digest},
+                    "packagedFiles": [{"path": member_path, "license": "GPL-3.0-only", "licenseEvidence": "LICENSE",
+                                       "kind": "native-binary", "reviewedComponent": "hermes-console application native snapshot",
+                                       "size": len(member), "sha256": hashlib.sha256(member).hexdigest()}],
                 },
                 "source-assets.json": {
                     "schema": 1,
@@ -991,7 +999,7 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
                     "sourceCommit": source_commit,
                     "dependencyComponents": [{"id": "pkg:fixture", "license": "MIT", "evidence": "LICENSE"}],
                     "sourceAssets": [{"path": "assets/fixture", "license": "MIT", "evidence": "LICENSE"}],
-                    "packagedEntries": [{"path": "lib/fixture.so", "license": "MIT", "evidence": "LICENSE"}],
+                    "packagedEntries": [packaged_review],
                     "unresolved": [],
                 },
             }
@@ -1146,7 +1154,8 @@ class Slice4ArtifactReinspectionTest(unittest.TestCase):
         ):
             self.assertEqual(public_provenance_validator.main(), 0)
         validate.assert_called_once()
-        self.assertEqual(output.getvalue(), "Public APK provenance validation passed.\n")
+        self.assertIn("Selected private build not checked; this is not the final publication gate.", output.getvalue())
+        self.assertIsNone(validate.call_args.kwargs["double_build_manifest_path"])
 
     def test_public_validator_rejects_replaced_policy_signer_and_toolchain(self):
         with tempfile.TemporaryDirectory(prefix="s09-replaced-public-trust-") as temporary:
@@ -1294,7 +1303,7 @@ class ReleaseInspectorFieldCompletenessTest(Slice4ArtifactReinspectionTest):
         ("permissions (missing)", "permissions-missing", "permissions (missing) does not match the release policy (measured=['android.permission.INTERNET'], expected=[])"),
         ("forbidden permissions", "forbidden-permission", "forbidden permissions does not match the release policy (measured=['android.permission.READ_PHONE_STATE'], expected=[])"),
         ("foreground services", "foreground-services", "foreground-service declarations do not match the release policy (measured="),
-        ("required package queries", "package-queries", "package queries do not match the release policy (measured="),
+        ("retired package queries", "package-queries", "package queries do not match the release policy (measured="),
         ("signer certificate", "signer", "signer certificate"),
         ("predecessor certificate", "predecessor", "lineage predecessor"),
         ("lineage capability installedData", "cap-installedData", "predecessor capabilities"),
@@ -1345,7 +1354,7 @@ class ReleaseInspectorFieldCompletenessTest(Slice4ArtifactReinspectionTest):
             "permissions (missing)": policy["permissions"],
             "forbidden permissions": policy["forbiddenPermissions"],
             "foreground services": policy["foregroundServices"],
-            "required package queries": policy["requiredPackageQueries"],
+            "retired package queries": policy["requiredPackageQueries"],
             "release artifact debuggable": android["debuggable"],
             "release artifact test-only": android["testOnly"],
         }
@@ -1550,6 +1559,7 @@ class FinalPublicAssetsCliVersionExtractionTest(unittest.TestCase):
             "if script == 'verify_release_identity.py':\n"
             "    os.execv(os.environ['FINAL_CLI_REAL_PYTHON'], [os.environ['FINAL_CLI_REAL_PYTHON'], *sys.argv[1:], '--verification-json', os.environ['FINAL_CLI_RECORDED_IDENTITY']])\n"
             "if script == 'validate_public_apk_provenance.py':\n"
+            "    assert sys.argv[sys.argv.index('--double-build-manifest') + 1] == os.environ['FINAL_CLI_SELECTED_BUILD']\n"
             "    print('Public APK provenance validation passed (recorded fixture).')\n"
             "    raise SystemExit(0)\n"
             "os.execv(os.environ['FINAL_CLI_REAL_PYTHON'], [os.environ['FINAL_CLI_REAL_PYTHON'], *sys.argv[1:]])\n",
@@ -1561,6 +1571,7 @@ class FinalPublicAssetsCliVersionExtractionTest(unittest.TestCase):
             "PATH": f"{wrapper_directory}:{os.environ['PATH']}",
             "FINAL_CLI_REAL_PYTHON": PYTHON,
             "FINAL_CLI_RECORDED_IDENTITY": str(verification),
+            "FINAL_CLI_SELECTED_BUILD": str(root / "recorded-double-build-manifest.json"),
         }
         return source, public, commit, environment
 
@@ -1570,6 +1581,7 @@ class FinalPublicAssetsCliVersionExtractionTest(unittest.TestCase):
             [
                 "bash", str(source / "tool/release/validate_public_assets.sh"),
                 str(public), "hconsole-v0.1.17", commit, str(root / "recorded-toolchain.json"),
+                str(root / "recorded-double-build-manifest.json"),
             ],
             check=False,
             capture_output=True,

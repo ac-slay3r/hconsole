@@ -39,7 +39,11 @@ void main() {
       dashboardUrl: 'https://console.example/base',
     );
     values['bridge_url_c1'] = 'https://bridge.example:9443/custom';
-    final bridge = BridgeManager(SecureStorage(), manager);
+    final bridge = BridgeManager(
+      SecureStorage(),
+      manager,
+      mobileBridgeEnabled: true,
+    );
 
     final endpoint = await bridge.effectiveUrl('c1');
 
@@ -52,7 +56,11 @@ void main() {
     final manager = await _connections(
       dashboardUrl: 'https://console.example:8443/base',
     );
-    final bridge = BridgeManager(SecureStorage(), manager);
+    final bridge = BridgeManager(
+      SecureStorage(),
+      manager,
+      mobileBridgeEnabled: true,
+    );
 
     final endpoint = await bridge.effectiveUrl('c1');
 

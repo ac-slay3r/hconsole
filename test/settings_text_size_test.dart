@@ -48,4 +48,35 @@ void main() {
     expect(find.byKey(const ValueKey('text-size-slider')), findsNothing);
     expect(find.text('Tamaño de texto'), findsNothing);
   });
+
+  testWidgets('Settings does not offer an app language selector', (
+    tester,
+  ) async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('en'),
+        theme: AppTheme.fromId('dark'),
+        localizationsDelegates: Strings.localizationsDelegates,
+        supportedLocales: Strings.supportedLocales,
+        home: SettingsScreen(
+          connection: SavedConnection(
+            id: 'language-qa',
+            label: 'QA',
+            host: '127.0.0.1',
+            port: 8642,
+            apiKey: '',
+          ),
+          connManager: manager,
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Appearance'), findsOneWidget);
+    expect(find.text('Language'), findsNothing);
+    expect(find.text('Change the app language'), findsNothing);
+  });
 }

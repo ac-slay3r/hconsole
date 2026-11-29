@@ -38,6 +38,7 @@ import '../models/desktop_context_breakdown.dart';
 import '../models/desktop_control_center.dart';
 import '../models/desktop_model_catalog.dart';
 import '../models/desktop_session_config.dart';
+import '../config/build_features.dart';
 import '../models/desktop_session_snapshot.dart';
 import '../models/home_widget_snapshot.dart';
 import '../models/interactive_prompt.dart';
@@ -72,13 +73,13 @@ import 'recovery_proof.dart';
 import 'notifications/background_listener.dart';
 import 'notifications/notification_service.dart';
 import 'run_registry.dart';
+import 'saved_gateway_binding.dart';
 import 'session_config_reducer.dart';
 import 'session_deletion.dart';
 import 'session_reconciler.dart';
 import 'transcript_publication_coordinator.dart';
 import 'subagent_activity_reducer.dart';
 import 'subagent_transcript_projection.dart';
-import 'voice/voice_lang.dart';
 import 'terminal_transcript_authority.dart';
 import 'tui_gateway_client.dart';
 import 'turn_outbox_store.dart';
@@ -395,31 +396,35 @@ String activeChatPromptFailureUiMessage(
 String activeChatStoredErrorUiMessage(String error) {
   final normalized = error.trimLeft();
   if (normalized.startsWith('TuiGatewayRpcError(prompt.submit, 4090):')) {
-    return 'No se puede continuar esta conversación en directo. '
-        'El historial se conserva y puedes iniciar un chat nuevo.';
+    return 'This conversation can’t continue live. '
+        'Its history remains available, and you can start a new chat.';
   }
   final lower = normalized.toLowerCase();
   if (lower == 'hermes reported an error') {
-    return 'No se pudo completar la respuesta. Inténtalo de nuevo.';
+    return _activeChatDesktopFailureFallbackEn;
   }
   if (lower.contains('socketexception') ||
       lower.contains('clientexception with socketexception') ||
       lower.contains('websocket closed')) {
-    return 'Se perdió la conexión con Hermes. El mensaje no se confirmó; '
-        'revisa el borrador y reintenta.';
+    return 'The connection to Hermes was lost. Your message wasn’t confirmed. '
+        'Check your draft and try again.';
   }
   return error;
 }
 
 List<Map<String, dynamic>> _sanitizeDesktopFailureProjection(
-  Iterable<Map<String, dynamic>> projected,
-) => projected
+  Iterable<Map<String, dynamic>> projected, {
+  required String languageCode,
+}) => projected
     .map((message) {
       if (message['role'] != 'assistant_error' ||
           message['_desktopSnapshotKind'] != 'inflight') {
         return message;
       }
-      final safe = activeChatDesktopSnapshotFailureUiMessage(null);
+      final safe = activeChatDesktopSnapshotFailureUiMessage(
+        null,
+        languageCode: languageCode,
+      );
       return Map<String, dynamic>.unmodifiable({
         ...message,
         'content': safe,
@@ -2640,7 +2645,9 @@ class ActiveTurnDelivery {
 
   /// El transcript durable demuestra que este turno ya llegó al servidor:
   /// se retira de la outbox sin volver a tocar el transporte.
-  Future<bool> forgetDeliveredFromTranscript() => _serializeMutation(() async {
+  Future<bool> forgetDeliveredFromTranscript() => _retireAfterProof();
+
+  Future<bool> _retireAfterProof() => _serializeMutation(() async {
     if (_discarded) return true;
     if (!_transportStarted) return false;
     final terminal = _current.copyWith(
@@ -3002,12 +3009,15 @@ class ActiveTurnDelivery {
 
   Future<void> waitForAttachmentMutations() => _mutationTail;
 
-  Future<void> markAccepted() => _serializeMutation(() async {
-    if (_discarded) return;
+  Future<void> markAccepted({
+    PreparedRestRunReceipt? restRunReceipt,
+  }) => _serializeMutation(() async {
+    if (_discarded || _acknowledged) return;
     _acknowledged = true;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.accepted,
+      restRunReceipt: restRunReceipt,
     );
     _current = next;
     try {
@@ -4277,6 +4287,7 @@ class ActiveChat {
   )
   _attachmentUploader;
   final BridgeClientFactory _bridgeClientFactory;
+  final bool mobileBridgeEnabled;
   final BridgeProvisioner _bridgeProvisioner;
   final Future<bool> Function() _turnIdempotencyCapability;
   bool? _turnIdempotencySupported;
@@ -6773,7 +6784,7 @@ class ActiveChat {
   DesktopPassiveActivityState _passiveRemoteActivityState =
       DesktopPassiveActivityState.unknown;
   bool _desktopQueueAuthorityCheckInFlight = false;
-  bool _desktopTerminalRequiresLifecycleEvidence = false;
+  String? _desktopRuntimeAwaitingSuccessorLifecycle;
   int _passiveRemoteActivityRequestGeneration = 0;
   final TranscriptPublicationCoordinator _transcriptPublication =
       TranscriptPublicationCoordinator();
@@ -7651,6 +7662,7 @@ class ActiveChat {
     attachmentUploader,
     BridgeClientFactory? bridgeClientFactory,
     BridgeProvisioner? bridgeProvisioner,
+    this.mobileBridgeEnabled = kMobileBridgeEnabled,
     String? sessionProfile,
     String? initialStoredSessionId,
     StoredSessionMessageLoader? storedMessageLoader,
@@ -7746,15 +7758,25 @@ class ActiveChat {
            desktopGateway ??
            (api == null &&
                    !(connection.kind == InstanceKind.localhost &&
-                       connection.onDeviceLoopback)
+                       connection.onDeviceLoopback &&
+                       (mobileBridgeEnabled || connection.port == 9119))
                ? TuiGatewayClient(connection)
                : null),
        _attachmentUploader = attachmentUploader ?? AttachmentUploader.upload,
        _bridgeClientFactory =
            bridgeClientFactory ??
-           (({required baseUrl, required token}) =>
-               BridgeClient(baseUrl: baseUrl, token: token)),
-       _bridgeProvisioner = bridgeProvisioner ?? BridgeClient.provision {
+           (({required baseUrl, required token}) => BridgeClient(
+             baseUrl: baseUrl,
+             token: token,
+             mobileBridgeEnabled: mobileBridgeEnabled,
+           )),
+       _bridgeProvisioner =
+           bridgeProvisioner ??
+           ((base, key) => BridgeClient.provision(
+             base,
+             key,
+             mobileBridgeEnabled: mobileBridgeEnabled,
+           )) {
     _steerRecords.addAll(initialSteerProjections);
     _changes = StreamController<ActiveChatEvent>.broadcast(
       onCancel: _handleLastListenerCancelled,
@@ -8176,10 +8198,19 @@ class ActiveChat {
       state != ChatPipelineState.cancelled;
 
   bool get awaitingDurableTurnRecovery =>
-      state == ChatPipelineState.failed &&
-      _messages.isNotEmpty &&
-      _messages.first['role'] == 'assistant_error' &&
-      _messages.first[_awaitingDurableTurnRecoveryKey] == true;
+      _restSubmissionBlocked ||
+      (state == ChatPipelineState.failed &&
+          _messages.isNotEmpty &&
+          _messages.first['role'] == 'assistant_error' &&
+          _messages.first[_awaitingDurableTurnRecoveryKey] == true);
+
+  bool _deliveryUnresolved = false;
+  bool _restRunPending = false;
+  final Set<String> _unresolvedRestReceipts = {};
+  final Map<String, Future<PreparedTurn>> _restReceiptRecoveries = {};
+  bool get _restSubmissionBlocked =>
+      _deliveryUnresolved || _unresolvedRestReceipts.isNotEmpty;
+  int? _rejectedSubmissionEpoch;
 
   /// Texto del último mensaje del asistente (index 0 si es assistant).
   String get assistantContent =>
@@ -9169,6 +9200,7 @@ class ActiveChat {
         );
         final projected = _sanitizeDesktopFailureProjection(
           projection.messagesNewestFirst.map(Map<String, dynamic>.from),
+          languageCode: _desktopLanguageCode,
         );
         if (_runTerminal && (projection.running || projection.failed)) {
           _beginExternallyObservedDesktopTurn(snapshot);
@@ -12762,6 +12794,15 @@ class ActiveChat {
     bool? allowTransportFallbackOverride,
     Future<void> Function(String storedSessionId)? beforeDesktopPromptSubmit,
   }) {
+    if (_restSubmissionBlocked || _restRunPending) {
+      return Future<bool>.value(false);
+    }
+    if (delivery != null && delivery.current.isUnsettledRestDelivery) {
+      if (_ownsRestOutboxTurn(delivery.current)) {
+        _fenceColdRestTurn(delivery.current);
+      }
+      return Future<bool>.value(false);
+    }
     // Freeze locale before admission awaits; retries inherit this turn's zone.
     final configuredLanguage =
         delivery?.current.replyLanguage ?? _appLanguageCode?.call();
@@ -13045,6 +13086,7 @@ class ActiveChat {
           'sending anyway (a later Stop stays fail-closed)',
         );
       }
+      if (_restSubmissionBlocked || _restRunPending) return false;
       if (desktopCompressionInFlight) {
         throw const TuiGatewayRpcError(
           'prompt.submit',
@@ -13075,8 +13117,9 @@ class ActiveChat {
         _rewind4018FallbackOrdinal = null;
         _rewindRestoredOnError = false;
       }
-      _desktopTerminalRequiresLifecycleEvidence =
-          _runTerminal && _desktopRuntimeSessionId != null;
+      _desktopRuntimeAwaitingSuccessorLifecycle = _runTerminal
+          ? _desktopRuntimeSessionId
+          : null;
       turnEpoch = _advanceTurnEpoch();
       _turnSubmittedAtMs = _wallClockMs();
       _setNoActivityHint(false);
@@ -13177,6 +13220,14 @@ class ActiveChat {
       rewriteReservation.transcriptRevision = _transcriptRevision;
     }
 
+    if (!mobileBridgeEnabled &&
+        connection.kind == InstanceKind.localhost &&
+        connection.onDeviceLoopback &&
+        connection.port == 9119) {
+      _failRun(managedTermuxAgentUnavailableMessage);
+      return _finishTurnDelivery(delivery, false, turnEpoch);
+    }
+
     if (!capturedSessionConfig.allowTransportFallback &&
         _desktopGateway is! HermesDesktopSessionLifecycleGateway) {
       _failRun('Hermes Desktop session lifecycle is required');
@@ -13210,7 +13261,8 @@ class ActiveChat {
     // WebSocket). Se ejecuta el turno vía el Mobile Bridge (`/bridge/chat` →
     // `hermes -z`), que carga modelo/tools/memoria/skills y devuelve la
     // respuesta final.
-    if (connection.kind == InstanceKind.localhost &&
+    if (mobileBridgeEnabled &&
+        connection.kind == InstanceKind.localhost &&
         _desktopGateway is! HermesDesktopSessionLifecycleGateway) {
       await _sendViaBridge(
         fullText,
@@ -13253,10 +13305,11 @@ class ActiveChat {
     if (delivery == null || _turnEpoch != turnEpoch) return accepted;
     if (accepted) {
       await delivery.markAccepted();
-      if (_runTerminal ||
-          state == ChatPipelineState.completed ||
-          state == ChatPipelineState.failed ||
-          state == ChatPipelineState.cancelled) {
+      if (!_deliveryUnresolved &&
+          (_runTerminal ||
+              state == ChatPipelineState.completed ||
+              state == ChatPipelineState.failed ||
+              state == ChatPipelineState.cancelled)) {
         await delivery.markTerminalAndDelete();
         if (identical(_activeTurnDelivery, delivery)) {
           _activeTurnDelivery = null;
@@ -13271,6 +13324,7 @@ class ActiveChat {
   }
 
   void _finalizeAcceptedTurnDelivery() {
+    if (_deliveryUnresolved) return;
     final delivery = _activeTurnDelivery;
     if (delivery == null || !delivery.acknowledged) return;
     _activeTurnDelivery = null;
@@ -15949,6 +16003,7 @@ class ActiveChat {
   /// transcript vacío), fila posterior a la creación y mismo perfil. Ante
   /// cualquier duda devuelve false; nunca reenvía nada.
   Future<bool> composerTurnDeliveredPerTranscript(PreparedTurn turn) async {
+    if (turn.isUnsettledRestDelivery) return false;
     _composerDeliverySettleThrottledUntilMs = null;
     bool eligible() =>
         !_disposed &&
@@ -16059,6 +16114,21 @@ class ActiveChat {
     TurnOutboxPersistence store, {
     bool Function()? stillCurrent,
   }) async {
+    if (turn.isUnsettledRestDelivery) {
+      if (_disposed ||
+          !(stillCurrent?.call() ?? true) ||
+          !_ownsRestOutboxTurn(turn)) {
+        return turn;
+      }
+      final key = turn.storageId;
+      return _restReceiptRecoveries.putIfAbsent(key, () async {
+        try {
+          return await _recoverRestReceipt(turn, store, stillCurrent);
+        } finally {
+          _restReceiptRecoveries.remove(key);
+        }
+      });
+    }
     if (_disposed ||
         (turn.state != PreparedTurnState.ambiguous &&
             turn.state != PreparedTurnState.accepted &&
@@ -16493,7 +16563,7 @@ class ActiveChat {
           if (!alreadyAttached &&
               (attachment.localPath.isEmpty ||
                   !await File(attachment.localPath).exists())) {
-            _failRun('No se pudo leer un adjunto local.');
+            _failRun('Could not read a local attachment.');
             return false;
           }
         }
@@ -16516,9 +16586,9 @@ class ActiveChat {
             );
             if (staged == null) {
               if (delivery.persistenceFailed) {
-                _failRun('No se pudo conservar el estado de un adjunto.');
+                _failRun('Could not save attachment state.');
               } else {
-                _failRun('El lote de adjuntos cambió durante la subida.');
+                _failRun('The attachment batch changed during upload.');
               }
               return false;
             }
@@ -16584,8 +16654,8 @@ class ActiveChat {
               }
               _failRun(
                 delivery.persistenceFailed
-                    ? 'No se pudo conservar el estado de un adjunto.'
-                    : 'El lote de adjuntos cambió durante la subida.',
+                    ? 'Could not save attachment state.'
+                    : 'The attachment batch changed during upload.',
               );
               return false;
             }
@@ -16627,7 +16697,7 @@ class ActiveChat {
               .map((item) => item.localId)
               .toSet();
           if (completedIds.length != expectedIds.length) {
-            _failRun('El lote de adjuntos cambió durante la subida.');
+            _failRun('The attachment batch changed during upload.');
             return false;
           }
           final refs = delivery.current.activeAttachments
@@ -17095,6 +17165,7 @@ class ActiveChat {
         _turnIdempotencyInvalid = true;
       }
       if (rejectedBeforeAcceptance) {
+        _rejectedSubmissionEpoch = turnEpoch;
         await _activeTurnDelivery?.markRejectedBeforeAcceptance();
       }
       if (!failureStillCurrent()) return false;
@@ -17121,6 +17192,10 @@ class ActiveChat {
       if (!submissionAttempted && sessionConfig.allowTransportFallback) {
         return fallback();
       } else {
+        if (submissionAttempted && !rejectedBeforeAcceptance && queued) {
+          _reportUnresolvedDelivery();
+          return false;
+        }
         _failRun(
           activeChatPromptFailureUiMessage(
             error,
@@ -17477,6 +17552,7 @@ class ActiveChat {
       !_disposed && _turnEpoch == expectedEpoch;
 
   int _advanceTurnEpoch() {
+    _restRunPending = false;
     if (!_turnEpochInvalidated.isCompleted) {
       _turnEpochInvalidated.complete();
     }
@@ -17779,7 +17855,9 @@ class ActiveChat {
             case DesktopTurnState.failed:
               if (!_canRecoverTurn(turnEpoch)) return;
               if (!_commitDesktopRecoverySnapshot(gateway, binding)) continue;
-              _failRun('Hermes confirmó que el turno falló tras reconectar.');
+              _failRun(
+                'After reconnecting, Hermes confirmed that the turn failed.',
+              );
               return;
             case DesktopTurnState.cancelled:
               if (!_canRecoverTurn(turnEpoch)) return;
@@ -18141,6 +18219,7 @@ class ActiveChat {
       _associateGeneratedImagesNewestFirst(
         _sanitizeDesktopFailureProjection(
           projection.messagesNewestFirst.map(Map<String, dynamic>.from),
+          languageCode: _desktopLanguageCode,
         ),
       ),
       incomingTranscriptComplete: incomingTranscriptComplete,
@@ -18411,57 +18490,125 @@ class ActiveChat {
     return transcript.length >= announced;
   }
 
-  Future<void> _recoverRestTurnFromTranscript(
+  Future<void> _reconcileRestRun(
     int turnEpoch,
-    Object originalError,
+    String runId,
+    String profile,
   ) async {
-    final messageLoadEpoch = _messageLoadEpoch;
-    final expectedUsers = _messages.where(isRealUserTurn).length;
+    bool stillCurrent() =>
+        _canRecoverTurn(turnEpoch) && currentRunId == runId && _restRunPending;
+    final status = await _pollRestTerminal(
+      runId,
+      profile,
+      stillCurrent,
+      requireRunIdEcho: false,
+    );
+    if (!stillCurrent()) return;
+    if (status == null) {
+      _reportUnresolvedDelivery();
+      return;
+    }
+    _onRunEvent({
+      'event': 'run.${status['status']}',
+      if (status['output'] case final String output) 'output': output,
+      if (status['error'] case final String error) 'error': error,
+    });
+  }
+
+  Future<PreparedTurn> _recoverRestReceipt(
+    PreparedTurn turn,
+    TurnOutboxPersistence store,
+    bool Function()? restoreStillCurrent,
+  ) async {
+    _fenceColdRestTurn(turn);
+    final receipt = turn.restRunReceipt;
+    final profile = Session.profileOwner(turn.profile);
+    final epoch = _turnEpoch;
+    bool stillCurrent() =>
+        _isCurrentEpoch(epoch) &&
+        !_conversationDeleted &&
+        !_queueAdmissionFrozen &&
+        !isStreaming &&
+        (restoreStillCurrent?.call() ?? true) &&
+        _ownsRestOutboxTurn(turn) &&
+        receipt != null &&
+        receipt.serverSessionId == serverSessionId &&
+        receipt.gatewayBase ==
+            SavedGatewayBinding.canonicalBase(_api.baseUrl) &&
+        isValidProfileName(profile);
+    // A missing or foreign receipt is not a rejection. Never retarget its ID,
+    // fall back to Dashboard, or use the transcript to claim execution ended.
+    if (receipt == null || !stillCurrent()) return turn;
+    final status = await _pollRestTerminal(
+      receipt.runId,
+      profile,
+      stillCurrent,
+      requireRunIdEcho: true,
+    );
+    if (status == null || !stillCurrent()) return turn;
+    final delivery = ActiveTurnDelivery(prepared: turn, store: store);
+    if (!await delivery._retireAfterProof()) return turn;
+    if (stillCurrent()) {
+      _unresolvedRestReceipts.remove(turn.storageId);
+      _emit(ActiveChatEvent.queueChanged);
+    }
+    // Execution is settled, but this status does not identify durable rows.
+    // Let normal history loading project the transcript.
+    return delivery.current;
+  }
+
+  Future<Map<String, dynamic>?> _pollRestTerminal(
+    String runId,
+    String profile,
+    bool Function() stillCurrent, {
+    required bool requireRunIdEcho,
+  }) async {
     final epochInvalidated = _turnEpochInvalidated.future;
     const delays = <Duration>[
       Duration.zero,
       Duration(seconds: 1),
       Duration(seconds: 2),
-      Duration(seconds: 4),
-      Duration(seconds: 6),
-      Duration(seconds: 8),
-      Duration(seconds: 8),
     ];
-    bool stillCurrent() =>
-        _canRecoverTurn(turnEpoch) && messageLoadEpoch == _messageLoadEpoch;
+    // At most twelve seconds (three 3s reads and 3s of backoff). Passive
+    // transcript reloads do not revoke this run's execution authority.
     for (final delay in delays) {
-      if (!stillCurrent()) return;
+      if (!stillCurrent()) return null;
       if (delay > Duration.zero) {
         final elapsed = await _waitForTerminalReconcileDelay(
           delay,
           epochInvalidated,
         );
-        if (!elapsed || !stillCurrent()) return;
+        if (!elapsed || !stillCurrent()) return null;
       }
       try {
-        final transcript = await _loadStoredMessages(_storedSessionProfile);
-        if (!stillCurrent()) return;
-        final authority = _terminalAuthority(transcript, expectedUsers);
-        if (authority.reason == TerminalAuthorityReason.finalAssistant) {
-          await _completeRun(
-            finalOutput: authority.assistantText,
-            authoritativeTranscript: transcript,
-          );
-          return;
+        final status = await _api
+            .getRun(runId, profile: profile)
+            .timeout(const Duration(seconds: 3));
+        if (!stillCurrent()) return null;
+        if ((requireRunIdEcho || status.containsKey('run_id')) &&
+            status['run_id'] != runId) {
+          continue;
         }
-      } catch (error) {
-        if (RegExp(r'HTTP 4\d\d').hasMatch(error.toString())) break;
+        final terminal = status['status'];
+        if (terminal != 'completed' &&
+            terminal != 'failed' &&
+            terminal != 'cancelled') {
+          continue;
+        }
+        return status;
+      } catch (_) {
+        // Network faults and expired receipts (including 404) are not terminal
+        // evidence. Keep the outbox if no correlated status is available.
       }
     }
-    if (stillCurrent()) {
-      _failRun(
-        activeChatDesktopRecoveryUiMessage(
-          originalError,
-          languageCode: _desktopLanguageCode,
-        ),
-        failureMetadata: const {_awaitingDurableTurnRecoveryKey: true},
-      );
-    }
+    return null;
+  }
+
+  void _reportUnresolvedDelivery() {
+    _deliveryUnresolved = true;
+    _failRun(
+      'The previous message may still be running. Sending is paused in this chat.',
+    );
   }
 
   /// Texto del asistente del TURNO ACTUAL (tras el último mensaje de usuario
@@ -18708,8 +18855,8 @@ class ActiveChat {
           if (staged == null) {
             _failRun(
               delivery.persistenceFailed
-                  ? 'No se pudo conservar el estado de un adjunto.'
-                  : 'El lote de adjuntos cambió durante la subida.',
+                  ? 'Could not save attachment state.'
+                  : 'The attachment batch changed during upload.',
             );
             return false;
           }
@@ -18739,7 +18886,7 @@ class ActiveChat {
               errorKind: result.errorKind ?? AttachmentErrorKind.transport,
             );
           }
-          _failRun('No se pudo preparar un adjunto para esta instancia.');
+          _failRun('Could not prepare an attachment for this instance.');
           return false;
         }
         if (delivery == null || attachment.localId.isEmpty) {
@@ -18756,8 +18903,8 @@ class ActiveChat {
         if (!persisted) {
           _failRun(
             delivery.persistenceFailed
-                ? 'No se pudo conservar el estado de un adjunto.'
-                : 'El lote de adjuntos cambió durante la subida.',
+                ? 'Could not save attachment state.'
+                : 'The attachment batch changed during upload.',
           );
           return false;
         }
@@ -18779,7 +18926,7 @@ class ActiveChat {
             )
             .toList(growable: false);
         if (completed.length != expectedIds.length) {
-          _failRun('El lote de adjuntos cambió durante la subida.');
+          _failRun('The attachment batch changed during upload.');
           return false;
         }
         refs.addAll(
@@ -19063,8 +19210,6 @@ class ActiveChat {
     }
     if (!_usingDesktopGateway || _runTerminal) return;
 
-    if (isTerminal) _recordDesktopTerminalFence(event);
-
     final isLifecycleEvidence = const {
       'message.start',
       'message.delta',
@@ -19079,20 +19224,33 @@ class ActiveChat {
       'approval.request',
     }.contains(event.type);
     if (isLifecycleEvidence) {
-      _desktopTerminalRequiresLifecycleEvidence = false;
-    } else if ((event.type == 'error' ||
-            (event.type == 'message.complete' &&
-                (payload['status'] ?? '').toString().trim().toLowerCase() ==
-                    'error')) &&
-        _desktopTerminalRequiresLifecycleEvidence &&
-        !_hasPendingTombstoneMetadataUpdate) {
-      // Upstream carries no turn_id, so an uncorrelated negative terminal on a
-      // reused runtime is ambiguous until the successor emits lifecycle. A
-      // successful message.complete remains valid for legacy direct-completion
-      // paths. This cannot distinguish a late success from A from a legitimate
-      // direct success for B; the protocol must add turn identity to close that
-      // remaining gap.
-      return;
+      _desktopRuntimeAwaitingSuccessorLifecycle = null;
+    } else if (isTerminal) {
+      final eventClientTurnId = payload['client_turn_id'];
+      final activeClientTurnId = _activeTurnDelivery?.current.clientTurnId;
+      final correlated =
+          activeClientTurnId != null && eventClientTurnId == activeClientTurnId;
+      if (eventClientTurnId != null &&
+          activeClientTurnId != null &&
+          !correlated) {
+        return;
+      }
+      if (_desktopRuntimeAwaitingSuccessorLifecycle == runtimeId &&
+          !correlated) {
+        // Session sequence orders events, but does not identify a turn. A
+        // terminal before any successor lifecycle can still be the old turn.
+        // Unsequenced legacy gateways can complete without a start event;
+        // preserve that compatibility (and the existing negative fence).
+        final negative =
+            event.type == 'error' ||
+            (payload['status'] ?? '').toString().trim().toLowerCase() ==
+                'error';
+        if (event.sequence != null ||
+            (negative && !_hasPendingTombstoneMetadataUpdate)) {
+          return;
+        }
+      }
+      _recordDesktopTerminalFence(event);
     }
 
     switch (event.type) {
@@ -20579,15 +20737,19 @@ class ActiveChat {
     List<Map<String, dynamic>> history,
     int turnEpoch,
   ) async {
+    final profile = sessionProfile;
+    final attemptApi = _api;
+    final attemptSessionId = serverSessionId;
     try {
       if (!await _beginTurnTransport(turnEpoch, PreparedTurnTransport.rest)) {
         return false;
       }
-      final runId = await _api.startRun(
+      _restRunPending = true;
+      final runId = await attemptApi.startRun(
         input: sanitizeRemoteChatText(fullText),
-        sessionId: serverSessionId,
+        sessionId: attemptSessionId,
         model: explicitRunModel(model),
-        profile: sessionProfile,
+        profile: profile,
         history: history
             .map(
               (message) => <String, dynamic>{
@@ -20605,9 +20767,26 @@ class ActiveChat {
         // Su id identifica de forma inequívoca el turno viejo: detenlo y nunca lo
         // adoptes como currentRunId del epoch siguiente.
         try {
-          await _api.stopRun(runId, profile: sessionProfile);
+          await attemptApi.stopRun(runId, profile: profile);
         } catch (_) {}
         return false;
+      }
+      final delivery = _activeTurnDelivery;
+      if (delivery != null && _ownsRestOutboxTurn(delivery.current)) {
+        final receipt = PreparedRestRunReceipt.tryCreate(
+          runId: runId,
+          gatewayBase: SavedGatewayBinding.canonicalBase(attemptApi.baseUrl),
+          serverSessionId: attemptSessionId,
+        );
+        // Persist acceptance and receipt together before exposing stream or
+        // run-start callbacks. A crash before this save remains unknown.
+        await delivery.markAccepted(restRunReceipt: receipt);
+        if (!_isCurrentEpoch(turnEpoch) || _queueAdmissionFrozen) {
+          try {
+            await attemptApi.stopRun(runId, profile: profile);
+          } catch (_) {}
+          return false;
+        }
       }
       currentRunId = runId;
       state = ChatPipelineState.waiting;
@@ -20615,32 +20794,50 @@ class ActiveChat {
       // (la app está en primer plano aquí, así que iniciarlo está permitido).
       _onRunStarted?.call(runId);
       _emit(ActiveChatEvent.connected);
-      // El reloj de silencio solo gobierna la pista visual; el terminal sigue
-      // viniendo del servidor o de la recuperación del transporte.
+      // SSE silence and EOF are transport signals, not execution outcomes.
       _armActivityWatchdog();
+      var recovering = false;
+      var terminalSeen = false;
+      void reconcile() {
+        if (recovering ||
+            terminalSeen ||
+            !_canRecoverTurn(turnEpoch) ||
+            !_restRunPending) {
+          return;
+        }
+        recovering = true;
+        unawaited(_reconcileRestRun(turnEpoch, runId, profile));
+      }
+
       _api.streamRunEvents(
         runId,
-        profile: sessionProfile,
+        profile: profile,
         onEvent: (event) {
-          if (_turnEpoch == turnEpoch) _onRunEvent(event);
+          if (!terminalSeen &&
+              _isCurrentEpoch(turnEpoch) &&
+              (!event.containsKey('run_id') || event['run_id'] == runId)) {
+            terminalSeen = const {
+              'run.completed',
+              'run.failed',
+              'run.cancelled',
+            }.contains(event['event']);
+            _onRunEvent(event);
+          }
         },
-        onDone: () {
-          if (_turnEpoch == turnEpoch) _onRunStreamDone();
-        },
-        onError: (e) {
-          if (_turnEpoch != turnEpoch) return;
-          // Esta ruta pertenece al transporte REST, no al socket Desktop
-          // retirado. Conserva la reconciliación histórica de runs REST.
-          unawaited(_recoverRestTurnFromTranscript(turnEpoch, e));
-        },
-        idleTimeout: null,
+        onDone: reconcile,
+        onError: (_) => reconcile(),
       );
       return true;
-    } catch (e) {
-      if (_turnEpoch != turnEpoch) return false;
-      _activityWatchdogTimer?.cancel();
-      _activityWatchdogTimer = null;
-      _failRun(e.toString());
+    } on RunStartRejected catch (error) {
+      if (!_isCurrentEpoch(turnEpoch)) return false;
+      _restRunPending = false;
+      _rejectedSubmissionEpoch = turnEpoch;
+      await _activeTurnDelivery?.markRejectedBeforeAcceptance();
+      if (_isCurrentEpoch(turnEpoch)) _failRun(error.toString());
+      return false;
+    } catch (_) {
+      if (!_isCurrentEpoch(turnEpoch)) return false;
+      _reportUnresolvedDelivery();
       return false;
     }
   }
@@ -20671,7 +20868,7 @@ class ActiveChat {
     LocalConversationOperation? transcriptOperation,
   }) async {
     profileNotIsolated = false;
-    if (connection.kind == InstanceKind.localhost) {
+    if (mobileBridgeEnabled && connection.kind == InstanceKind.localhost) {
       await _sendViaBridge(
         fullText,
         history,
@@ -20683,7 +20880,7 @@ class ActiveChat {
       );
       return _turnEpoch == turnEpoch && state != ChatPipelineState.failed;
     }
-    final ready = await _remoteBridgeProfileReady();
+    final ready = mobileBridgeEnabled && await _remoteBridgeProfileReady();
     // Guarda de ciclo de vida: el turno pudo cancelarse durante el await.
     if (_turnEpoch != turnEpoch ||
         _runTerminal ||
@@ -20731,7 +20928,10 @@ class ActiveChat {
     final base = connection.derivedBridgeUrl;
     if (base.isEmpty) return _bridgeProfileCache[key] = false;
     try {
-      final ver = await BridgeClient.probeVersion(base);
+      final ver = await BridgeClient.probeVersion(
+        base,
+        mobileBridgeEnabled: mobileBridgeEnabled,
+      );
       final ok =
           ver != null &&
           ver.isNotEmpty &&
@@ -20847,8 +21047,8 @@ class ActiveChat {
       if (token == null || token.isEmpty) {
         if (_turnEpoch != turnEpoch) return;
         _failRun(
-          'No se pudo conectar con el agente local (Mobile Bridge). '
-          'Arranca el agente y reintenta.',
+          'Could not connect to the local agent (Mobile Bridge). '
+          'Start the agent and try again.',
         );
         return;
       }
@@ -20867,7 +21067,7 @@ class ActiveChat {
       // a mano para que en 2º plano se vea que el agente local está procesando.
       await BackgroundListener.updateText(
         title: sessionTitle.isNotEmpty ? sessionTitle : 'Hermes Console',
-        text: 'El agente local está procesando tu mensaje…',
+        text: 'The local agent is processing your message…',
       );
 
       var effectivePrompt = prompt;
@@ -20904,8 +21104,8 @@ class ActiveChat {
               client.close();
               _failRun(
                 delivery.persistenceFailed
-                    ? 'No se pudo conservar el estado de un adjunto.'
-                    : 'El lote de adjuntos cambió durante la subida.',
+                    ? 'Could not save attachment state.'
+                    : 'The attachment batch changed during upload.',
               );
               return;
             }
@@ -20947,7 +21147,7 @@ class ActiveChat {
               );
             }
             client.close();
-            _failRun('No se pudo preparar un adjunto para esta instancia.');
+            _failRun('Could not prepare an attachment for this instance.');
             return;
           }
           if (delivery == null || attachment.localId.isEmpty) {
@@ -20965,8 +21165,8 @@ class ActiveChat {
             client.close();
             _failRun(
               delivery.persistenceFailed
-                  ? 'No se pudo conservar el estado de un adjunto.'
-                  : 'El lote de adjuntos cambió durante la subida.',
+                  ? 'Could not save attachment state.'
+                  : 'The attachment batch changed during upload.',
             );
             return;
           }
@@ -20993,7 +21193,7 @@ class ActiveChat {
             .toList(growable: false);
         if (completed.length != expectedIds.length) {
           client.close();
-          _failRun('El lote de adjuntos cambió durante la subida.');
+          _failRun('The attachment batch changed during upload.');
           return;
         }
         attachmentPaths.addAll(completed.map((item) => item.remoteRef!));
@@ -21263,7 +21463,12 @@ class ActiveChat {
   final Map<String, int> _queuedDeliveryUnknownAt = {};
   static const Duration _queuedDeliverySettleMinInterval = Duration(seconds: 5);
 
-  /// Turnos encolados con transporte iniciado que NO son la entrega en curso.
+  bool _ownsRestOutboxTurn(PreparedTurn turn) =>
+      turn.connectionId == connection.id &&
+      (turn.sessionId == sessionId || turn.sessionId == serverSessionId) &&
+      Session.profileOwner(turn.profile) ==
+          Session.profileOwner(sessionProfile);
+
   List<QueuedPreparedTurn> get _uncertainQueuedTurns => _preparedTurnQueue
       .where(
         (item) =>
@@ -21290,7 +21495,9 @@ class ActiveChat {
         mutationsBlockedByOwnershipConflict) {
       return;
     }
-    final uncertain = _uncertainQueuedTurns;
+    final uncertain = _uncertainQueuedTurns
+        .where((item) => !item.turn.isUnsettledRestDelivery)
+        .toList(growable: false);
     if (uncertain.isEmpty) return;
     final nowMs = _wallClockMs();
     if (nowMs - _lastQueuedDeliverySettleMs <
@@ -21394,12 +21601,31 @@ class ActiveChat {
     }
   }
 
+  void _fenceColdRestTurn(PreparedTurn turn) {
+    if (_unresolvedRestReceipts.add(turn.storageId)) {
+      _emit(ActiveChatEvent.queueChanged);
+    }
+  }
+
   Future<void> restoreQueuedTurns(
     Iterable<PreparedTurn> turns,
     TurnOutboxPersistence store, {
     bool scheduleDrain = true,
   }) {
     final snapshot = turns.toList(growable: false);
+    if (!_disposed &&
+        !_queueAdmissionFrozen &&
+        !mutationsBlockedByOwnershipConflict) {
+      // The screen can admit a manual send before the serialized restore runs.
+      // Fence every unresolved predecessor as soon as we have the snapshot.
+      for (final turn in snapshot) {
+        if (turn.queued &&
+            turn.isUnsettledRestDelivery &&
+            _ownsRestOutboxTurn(turn)) {
+          _fenceColdRestTurn(turn);
+        }
+      }
+    }
     final operation = _queuedRestoreTail.then<void>(
       (_) => _restoreQueuedTurnsSerial(
         snapshot,
@@ -21439,7 +21665,9 @@ class ActiveChat {
     try {
       for (final persistedTurn in recovered) {
         if (!persistedTurn.queued ||
-            persistedTurn.state == PreparedTurnState.terminal) {
+            persistedTurn.state == PreparedTurnState.terminal ||
+            (persistedTurn.isUnsettledRestDelivery &&
+                !_ownsRestOutboxTurn(persistedTurn))) {
           continue;
         }
         var turn = persistedTurn;
@@ -21979,6 +22207,8 @@ class ActiveChat {
 
   Future<void> _drainQueue() async {
     if (_disposed ||
+        _restSubmissionBlocked ||
+        _restRunPending ||
         _queueTranscriptHydrationInFlight ||
         mutationsBlockedByOwnershipConflict ||
         _queueLease == QueueLease.parked ||
@@ -22009,6 +22239,8 @@ class ActiveChat {
     }
     if (!await _desktopQueueDrainIsAuthorized()) return;
     if (_disposed ||
+        _restSubmissionBlocked ||
+        _restRunPending ||
         mutationsBlockedByOwnershipConflict ||
         _queueLease == QueueLease.parked ||
         _queueDrainSuspended ||
@@ -22064,6 +22296,7 @@ class ActiveChat {
         return;
       }
       _preparedTurnDrainInFlight = true;
+      final previousEpoch = _turnEpoch;
       try {
         final accepted = await send(
           fullText: turn.fullText,
@@ -22091,7 +22324,9 @@ class ActiveChat {
         } else if (!accepted) {
           _blockedPreparedTurnId = next.turn.clientTurnId;
           _emit(ActiveChatEvent.queueChanged);
-          _scheduleQueuedRetry(next.turn.clientTurnId);
+          if (_queueRetryWasProvenSafe(previousEpoch)) {
+            _scheduleQueuedRetry(next.turn.clientTurnId);
+          }
         }
       } finally {
         _preparedTurnDrainInFlight = false;
@@ -22106,6 +22341,7 @@ class ActiveChat {
     // dos drenajes solapados (terminal, retry, park levantado, inventario
     // pasivo) podían leer la misma cabeza y enviarla dos veces.
     _preparedTurnDrainInFlight = true;
+    final previousEpoch = _turnEpoch;
     final bool accepted;
     try {
       accepted = await TuiGatewayClient.withReplyLanguage(
@@ -22133,12 +22369,18 @@ class ActiveChat {
       _emit(ActiveChatEvent.queueChanged);
       return;
     }
-    // Un rechazo dejaba la entrada muda en la cabeza para siempre: nada más
-    // volvía a pedir el drenaje y el panel la mostraba encolada sin avanzar.
-    // Desktop reintenta de forma acotada (`MAX_AUTO_DRAIN_ATTEMPTS`) y deja la
-    // entrada para un envío manual al agotarse.
-    _scheduleQueuedTextRetry(next.id);
+    if (_queueRetryWasProvenSafe(previousEpoch)) {
+      _scheduleQueuedTextRetry(next.id);
+    } else {
+      _queuedRetriesExhausted.add(next.id);
+      _emit(ActiveChatEvent.queueChanged);
+    }
   }
+
+  bool _queueRetryWasProvenSafe(int previousEpoch) =>
+      !_deliveryUnresolved &&
+      _turnEpoch != previousEpoch &&
+      _rejectedSubmissionEpoch == _turnEpoch;
 
   /// Reintento acotado de la cabeza de texto rechazada. Réplica de
   /// `MAX_AUTO_DRAIN_ATTEMPTS` (`composer-queue.ts`): agotados los intentos la
@@ -22336,19 +22578,17 @@ class ActiveChat {
         _emit(ActiveChatEvent.toolProgress);
       case 'run.completed':
         final out = (event['output'] ?? '').toString();
-        _completeRun(finalOutput: out.isNotEmpty ? out : null);
+        _completeRun(
+          finalOutput: out.isNotEmpty ? out : null,
+          restExecutionConfirmed: true,
+        );
       case 'run.failed':
-        _failRun((event['error'] ?? 'La ejecución falló').toString());
+        _restRunPending = false;
+        _failRun((event['error'] ?? 'The run failed').toString());
       case 'run.cancelled':
+        _restRunPending = false;
         _cancelRunState();
     }
-  }
-
-  /// El SSE del run cerró. Si no llegó un evento terminal explícito, asume que
-  /// el turno completó y refresca.
-  void _onRunStreamDone() {
-    if (_runTerminal) return;
-    _completeRun();
   }
 
   /// Adapta un evento tool.started/tool.completed del run a una línea de trace.
@@ -23492,7 +23732,11 @@ class ActiveChat {
     String? finalReasoning,
     bool finalOutputNarratable = true,
     List<Map<String, dynamic>>? authoritativeTranscript,
+    bool restExecutionConfirmed = false,
   }) async {
+    if (_deliveryUnresolved || (_restRunPending && !restExecutionConfirmed)) {
+      return;
+    }
     final invocationEpoch = _turnEpoch;
     final invocationBindEpoch = _desktopBindEpoch;
     final invocationSessionEpoch = _desktopSessionEpoch;
@@ -23550,6 +23794,7 @@ class ActiveChat {
       }
     }
     final requiresTranscriptAuthority =
+        !restExecutionConfirmed &&
         !authoritativeTranscriptApplied &&
         invocationPublicOutput?.isNotEmpty != true &&
         assistantContent.trim().isNotEmpty;
@@ -23575,6 +23820,7 @@ class ActiveChat {
     // borde. A partir de aquí, el primer cierre ganado silencia duplicados.
     final convergedViewerTurn = _viewerTurnConvergenceIsCurrent;
     _runTerminal = true;
+    if (restExecutionConfirmed) _restRunPending = false;
     _viewerTurnConvergenceEpoch = null;
     _settleLiveUsersAlreadyRepresentedByDurableTail();
     final publicFinalOutput =
@@ -24366,6 +24612,10 @@ class ActiveChat {
         '_localTranscriptProjectionId': projectionId,
         '_clientTurnId': ?failedClientTurnId,
       });
+    }
+    if (_deliveryUnresolved) {
+      _emit(ActiveChatEvent.error);
+      return;
     }
     // Avisa del problema si la app está en 2º plano (no molesta en primer plano).
     if (_shouldNotifyReplies && _notifications != null) {
@@ -26416,6 +26666,7 @@ class ActiveChatService {
   ActiveChatService({
     this.notifications,
     this.policy,
+    this.mobileBridgeEnabled = kMobileBridgeEnabled,
     SharedPreferences? prefs,
     CancelledTurnTombstoneStore? cancelledTurnStore,
     CompressionRestoreStore? compressionRestoreStore,
@@ -26444,6 +26695,7 @@ class ActiveChatService {
   }
 
   final NotificationService? notifications;
+  final bool mobileBridgeEnabled;
 
   /// Política de aprobaciones compartida. Inyectada para que el auto-approval
   /// (YOLO / reglas guardadas) ocurra en la capa de servicio, no en la pantalla.
@@ -27264,6 +27516,7 @@ class ActiveChatService {
     late final ActiveChat chat;
     chat = ActiveChat(
       connection: connection,
+      mobileBridgeEnabled: mobileBridgeEnabled,
       sessionId: sessionId,
       logicalSessionId: logicalSessionId,
       sessionTitle: sessionTitle,
@@ -27275,7 +27528,8 @@ class ActiveChatService {
       notifications: notifications,
       policy: policy,
       onTerminal: () => _onChatTerminal(key),
-      appLanguageCode: _prefs == null ? null : () => effectiveVoiceLang(_prefs),
+      // Release UI copy is independent of the user's speech language.
+      appLanguageCode: () => 'en',
       onUnused: () => _onChatUnused(key),
       beforeTerminalNotification: _maybeStopForeground,
       onRunStarted: (runId) => _onRunStarted(key, runId),
@@ -27613,6 +27867,9 @@ class ActiveChatService {
   }
 
   void _releaseDetachedChat(String key) {
+    // Retain the admission fence across navigation, including for legacy
+    // sends that have no durable outbox entry to reconstruct it from.
+    if (_chats[key]?._restSubmissionBlocked == true) return;
     if (!_navigationReleaseRequested.contains(key) || _appSuspended) {
       _dispose(key);
     }
@@ -27627,6 +27884,7 @@ class ActiveChatService {
         continue;
       }
       if (!chat.releaseRequested ||
+          chat._restSubmissionBlocked ||
           chat.sessionActivity.active ||
           chat.hasPendingBackgroundProcessRefresh ||
           chat.hasPendingDurableCancellation ||

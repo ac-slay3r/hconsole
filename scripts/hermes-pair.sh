@@ -4,6 +4,7 @@
 # HERMES_PAIR_HOST canonical RFC1918/CGNAT IPv4 literal. Set
 # HERMES_DASHBOARD_PORT to opt in to a separately confirmed Dashboard URL.
 set -eu
+set +x  # Pairing data must not appear in shell traces.
 
 show_link=0
 case "${1:-}" in
@@ -155,7 +156,14 @@ PY
 DASHBOARD_STATE=$(printf '%s\n' "$LINK" | tail -n 1)
 LINK=$(printf '%s\n' "$LINK" | sed '$d')
 if [ -t 1 ]; then
-  if command -v qrencode >/dev/null 2>&1; then printf '%s' "$LINK" | qrencode -t ANSIUTF8; else echo "Pairing QR renderer is unavailable; install qrencode to display it." >&2; fi
+  if command -v qrencode >/dev/null 2>&1; then
+    if ! printf '%s' "$LINK" | timeout -k 1s 5s qrencode -t ANSIUTF8; then
+      echo 'Pairing QR renderer failed; use --show-link in a private terminal.' >&2
+      [ "$show_link" -eq 1 ] || exit 1
+    fi
+  else
+    echo 'Pairing QR renderer is unavailable; install qrencode or run with --show-link in a private terminal.' >&2
+  fi
   if [ "$show_link" -eq 1 ]; then printf '%s\n' "$LINK"; fi
 else
   echo "Gateway authentication was checked; dashboard was $DASHBOARD_STATE." >&2

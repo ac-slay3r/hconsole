@@ -5,10 +5,6 @@
     <!-- Bloqueo local opcional (local_auth): pide la verificación al sistema,
          nunca accede a datos biométricos. Justificación: docs/SECURITY_POLICY.md -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <!-- Permisos EXCLUSIVOS de la instancia local en Termux (RUN_COMMAND para
-         lanzar el agente; REQUEST_IGNORE_BATTERY_OPTIMIZATIONS para que Doze no
-         lo mate) viven en src/full/AndroidManifest.xml: así el flavor `play`
-         (Google Play, solo-remoto) NO los declara. Ver docs/PLAY_PERMISSIONS.md. -->
     <!-- Dictado y conversación iniciados por el usuario. La conversación puede
          usar el FGS Flutter compartido con microphone tras una elección separada.
          Ningún audio arranca desde boot ni desde un receiver; una conversación
@@ -316,7 +312,5 @@
         <intent>
             <data android:scheme="http" />
         </intent>
-        <!-- Las queries de Termux/F-Droid/market (exclusivas de la instancia
-             local) viven en src/full/AndroidManifest.xml → ausentes en `play`. -->
     </queries>
 </manifest>

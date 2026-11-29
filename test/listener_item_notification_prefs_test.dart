@@ -1,6 +1,7 @@
 // Spec 080 P0: per-job/per-task notification preferences must be honoured by
 // the REAL delivery path (BackgroundAutomationDiscovery → deliverDiscoveryBatch),
 // not only by legacy helpers without callers.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -34,6 +35,7 @@ class _FakeDashboard extends DashboardClient {
   List<Map<String, dynamic>> jobs = [];
   List<Map<String, dynamic>> kanban = [];
   List<Map<String, dynamic>> sessions = [];
+  Future<void> Function()? beforeKanbanResponse;
 
   @override
   Future<Map<String, dynamic>> apiGet(
@@ -42,6 +44,7 @@ class _FakeDashboard extends DashboardClient {
   }) async {
     if (endpoint.startsWith('cron/jobs')) return {'jobs': jobs};
     if (endpoint.startsWith('plugins/kanban/board')) {
+      await beforeKanbanResponse?.call();
       return {
         'columns': [
           {'name': 'all', 'tasks': kanban},
@@ -121,6 +124,7 @@ void main() {
   });
 
   tearDown(() async {
+    await BackgroundListener.setUiForeground(false);
     await notif.closeDelivery();
     messenger.setMockMethodCallHandler(channel, null);
     debugDefaultTargetPlatformOverride = null;
@@ -219,7 +223,7 @@ void main() {
     });
 
     test('foreground: no tray notification but an in-app notice', () async {
-      await prefs.setBool(BackgroundListener.uiForegroundKey, true);
+      await BackgroundListener.setUiForeground(true);
       dashboard.jobs = [_job('job-1', 'e1', 'completed')];
       await cronTick();
       expect(sentToMain, isEmpty, reason: 'baseline is never announced');
@@ -238,8 +242,27 @@ void main() {
       expect(sentToMain, hasLength(1));
     });
 
+    test(
+      'stale foreground marker cannot suppress a new cron failure',
+      () async {
+        // A prior process can die without ever clearing its foreground flag.
+        await prefs.setBool(BackgroundListener.uiForegroundKey, true);
+        // The general heartbeat is not proof of a resumed UI.
+        await prefs.setInt(
+          BackgroundListener.uiAliveKey,
+          DateTime.now().millisecondsSinceEpoch,
+        );
+        dashboard.jobs = [_job('job-1', 'e1', 'completed')];
+        await cronTick();
+        dashboard.jobs = [_job('job-1', 'e2', 'failed')];
+        await cronTick();
+        expect(shows, hasLength(1));
+        expect(sentToMain, isEmpty);
+      },
+    );
+
     test('foreground + muted job: no in-app notice either', () async {
-      await prefs.setBool(BackgroundListener.uiForegroundKey, true);
+      await BackgroundListener.setUiForeground(true);
       await mutes().setCronPolicy(
         connId: _connId,
         profile: 'default',
@@ -252,6 +275,25 @@ void main() {
       await cronTick();
       expect(sentToMain, isEmpty);
     });
+
+    for (final (name, age) in [
+      ('expired', BackgroundListener.uiForegroundLeaseTtl),
+      ('future-dated', const Duration(minutes: -1)),
+    ]) {
+      test('$name foreground lease cannot suppress a cron failure', () async {
+        await BackgroundListener.setUiForeground(true);
+        await prefs.setInt(
+          BackgroundListener.uiForegroundLeaseKey,
+          DateTime.now().subtract(age).millisecondsSinceEpoch,
+        );
+        dashboard.jobs = [_job('job-1', 'e1', 'completed')];
+        await cronTick();
+        dashboard.jobs = [_job('job-1', 'e2', 'failed')];
+        await cronTick();
+        expect(shows, hasLength(1));
+        expect(sentToMain, isEmpty);
+      });
+    }
   });
 
   // Real Hermes Agent 0.20 `/api/cron/jobs` shape: the execution ledger id is
@@ -321,13 +363,9 @@ void main() {
     });
 
     test('a silent run delivered to a chat target stays silent', () async {
-      dashboard.jobs = [
-        serverJob(execution: 'e1', deliver: 'bot-chat:atlas'),
-      ];
+      dashboard.jobs = [serverJob(execution: 'e1', deliver: 'bot-chat:atlas')];
       await cronTick();
-      dashboard.jobs = [
-        serverJob(execution: 'e2', deliver: 'bot-chat:atlas'),
-      ];
+      dashboard.jobs = [serverJob(execution: 'e2', deliver: 'bot-chat:atlas')];
       await cronTick();
       expect(shows, isEmpty);
     });
@@ -433,6 +471,29 @@ void main() {
       'title': 'Write report',
       'status': status,
     };
+
+    test('pausing during a Kanban read restores tray delivery', () async {
+      dashboard.kanban = [task('running')];
+      await kanbanTick();
+      await BackgroundListener.setUiForeground(true);
+      dashboard.kanban = [task('blocked')];
+      final requested = Completer<void>();
+      final release = Completer<void>();
+      dashboard.beforeKanbanResponse = () {
+        requested.complete();
+        return release.future;
+      };
+      final tick = kanbanTick();
+      await requested.future;
+      try {
+        await BackgroundListener.setUiForeground(false);
+      } finally {
+        release.complete();
+        await tick;
+      }
+      expect(shows, hasLength(1));
+      expect(sentToMain, isEmpty);
+    });
 
     test('baseline: done notifies by default when never configured', () async {
       expect(

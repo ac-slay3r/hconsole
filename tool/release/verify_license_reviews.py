@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +173,46 @@ def sbom_identity(sbom: dict[str, Any]) -> tuple[str, str]:
     return digest(values.get("hermes.input.sha256")), commit(values.get("hermes.git.commit"))
 
 
+def validate_apk_inventory(artifact: Path, recorded: Any, rows: Any, expected_sha256: str) -> None:
+    """Recompute the generator's scoped inventory, including catalog evidence."""
+    generator_path = Path(__file__).resolve().parents[1] / "sbom/generate.py"
+    spec = importlib.util.spec_from_file_location("release_sbom_generator", generator_path)
+    if spec is None or spec.loader is None:
+        raise LicenseError("cannot load reviewed SBOM generator")
+    generator = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(generator)
+        if not artifact.is_file() or artifact.is_symlink() or artifact.suffix != ".apk":
+            raise LicenseError("expected a regular, unlinked APK")
+        size = artifact.stat().st_size
+        exact(recorded, {"name", "size", "sha256"})
+        if (recorded["name"] != artifact.name or type(recorded["size"]) is not int
+                or size <= 0 or recorded["size"] != size
+                or recorded["sha256"] != digest(expected_sha256)
+                or generator.sha256_file(artifact) != expected_sha256):
+            raise LicenseError("artifact name/hash/size mismatch")
+        measured = generator.artifact_entries(artifact)
+    except (OSError, SystemExit, zipfile.BadZipFile, RuntimeError, zlib.error) as error:
+        raise LicenseError(f"cannot measure packaged APK members: {error}") from error
+
+    # The same normalizer checks that both sets are nonempty, their paths unique,
+    # and their license evidence resolved. No archive member is extracted to disk.
+    normalize_inventory(measured, "artifact")
+    claimed_licenses = normalize_inventory(rows, "artifact")
+    measured_by_path = {entry["path"]: entry for entry in measured}
+    if measured_by_path.keys() != {entry["path"] for entry in claimed_licenses}:
+        raise LicenseError("packaged APK member set mismatch")
+    for entry in rows:
+        path = entry["path"]
+        actual = measured_by_path[path]
+        if (type(entry.get("size")) is not int or entry["size"] != actual["size"]
+                or entry.get("sha256") != actual["sha256"]):
+            raise LicenseError(f"packaged APK member size or SHA-256 mismatch: {path}")
+        if entry != actual:
+            raise LicenseError(f"packaged APK member metadata differs from reviewed catalog: {path}")
+
+
+
 def validate_documents(
     review: dict[str, Any],
     sbom: dict[str, Any],
@@ -178,7 +221,7 @@ def validate_documents(
     *,
     expected_fingerprint: str,
     expected_commit: str,
-    artifact_name: str,
+    artifact: Path,
     artifact_sha256: str,
 ) -> None:
     exact(review, REVIEW_KEYS)
@@ -198,37 +241,20 @@ def validate_documents(
         or artifact_inventory.get("sourceCommit", artifact_inventory.get("commit")) != expected_commit
     ):
         raise LicenseError(f"license evidence: {'fullRelease.license-review.json / fullRelease.cdx.json / source-assets.json / fullRelease.artifact.json'}: schema/status/source/input identity or unresolved inventory mismatch")
-    recorded_artifact = artifact_inventory.get("artifact")
-    if not isinstance(recorded_artifact, dict) or set(recorded_artifact) not in (
-        {"name", "sha256"},
-        {"name", "size", "sha256"},
-    ):
-        raise LicenseError(f"license evidence: {'fullRelease.license-review.json / fullRelease.cdx.json / source-assets.json / fullRelease.artifact.json'}: malformed artifact identity record")
-    if (
-        recorded_artifact.get("name") != artifact_name
-        or recorded_artifact.get("sha256") != digest(artifact_sha256)
-        or (
-            "size" in recorded_artifact
-            and (
-                not isinstance(recorded_artifact["size"], int)
-                or isinstance(recorded_artifact["size"], bool)
-                or recorded_artifact["size"] <= 0
-            )
-        )
-    ):
-        raise LicenseError(f"license evidence: {'fullRelease.license-review.json / fullRelease.cdx.json / source-assets.json / fullRelease.artifact.json'}: artifact name/hash/size mismatch")
+    inventory_keys = artifact_inventory.keys() & {"packagedEntries", "packagedFiles"}
+    if len(inventory_keys) != 1:
+        raise LicenseError("expected exactly one packaged APK inventory")
+    rows = artifact_inventory[inventory_keys.pop()]
     components = normalize_components(sbom)
     assets = normalize_inventory(source_assets.get("assets", source_assets.get("files")), "source")
-    packaged = normalize_inventory(
-        artifact_inventory.get("packagedEntries", artifact_inventory.get("packagedFiles")),
-        "artifact",
-    )
+    packaged = normalize_inventory(rows, "artifact")
     if normalize_entries(review["dependencyComponents"], "id") != components:
         raise LicenseError(f"license evidence: {'fullRelease.license-review.json / fullRelease.cdx.json / source-assets.json / fullRelease.artifact.json'}: dependency review differs from SBOM")
     if normalize_entries(review["sourceAssets"], "path") != assets:
         raise LicenseError(f"license evidence: {'fullRelease.license-review.json / fullRelease.cdx.json / source-assets.json / fullRelease.artifact.json'}: source review differs from source inventory")
     if normalize_entries(review["packagedEntries"], "path") != packaged:
         raise LicenseError(f"license evidence: {'fullRelease.license-review.json / fullRelease.cdx.json / source-assets.json / fullRelease.artifact.json'}: packaged review differs from artifact inventory")
+    validate_apk_inventory(artifact, artifact_inventory.get("artifact"), rows, artifact_sha256)
 
 
 def load(path: Path) -> dict[str, Any]:
@@ -251,7 +277,7 @@ def main() -> int:
     parser.add_argument("--artifact-inventory", type=Path, required=True)
     parser.add_argument("--expected-fingerprint", required=True)
     parser.add_argument("--expected-commit", required=True)
-    parser.add_argument("--artifact-name", required=True)
+    parser.add_argument("--artifact", type=Path, required=True)
     parser.add_argument("--artifact-sha256", required=True)
     args = parser.parse_args()
     try:
@@ -260,7 +286,7 @@ def main() -> int:
             load(args.artifact_inventory),
             expected_fingerprint=args.expected_fingerprint,
             expected_commit=args.expected_commit,
-            artifact_name=args.artifact_name,
+            artifact=args.artifact,
             artifact_sha256=args.artifact_sha256,
         )
     except LicenseError as error:

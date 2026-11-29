@@ -1,28 +1,17 @@
-// Bandera de variante de build (flavor) en tiempo de compilación.
-//
-// Hay dos salidas del mismo código (ver docs/RELEASE_DISTRIBUTION.md):
-//  · full → app completa con instancia local en Termux (descarga directa).
-//  · play → solo-remoto, sin la función de instancia local (Google Play).
-//
-// El valor se inyecta en el build con `--dart-define=HERMES_FLAVOR=play|full`.
-// Por defecto es `full` para conservar la variante de desarrollo; la integración
-// local de Termux exige además `HERMES_LOCAL_AGENT=true`.
+import 'build_features.dart';
+
+/// Selects the distribution variant at build time.
 const String kHermesFlavor = String.fromEnvironment(
   'HERMES_FLAVOR',
   defaultValue: 'full',
 );
 
-/// ¿Está habilitada la función de instancia local en Termux en este build?
-///
-/// Permanece `false` por defecto y en `play` no puede activarse nunca. El build
-/// público `full` la habilita explícitamente para incluir la integración Termux;
-/// los builds que omitan ese define conservan la experiencia solo-remota.
-///
-/// Reactivación para desarrollo/APK completo:
-///   flutter build apk --debug --dart-define=HERMES_LOCAL_AGENT=true
+/// Managed Termux setup must have a Gateway-backed implementation before any
+/// flavor can enable it. The legacy flavor flag cannot override that limit.
 const bool kLocalAgentEnabled =
     bool.fromEnvironment('HERMES_LOCAL_AGENT', defaultValue: false) &&
-    kHermesFlavor != 'play';
+    kHermesFlavor != 'play' &&
+    kManagedTermuxAgentEnabled;
 
 /// ¿Está habilitado el modo conversación por voz (VoiceStage/sesión continua)?
 ///

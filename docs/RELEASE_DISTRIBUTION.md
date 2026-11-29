@@ -17,6 +17,29 @@ requires a normal source review; release scripts never rewrite those values.
 The reviewed contract anchors the hconsole package and display name, public
 signer, and public inspection-tool digests.
 
+## Android permission contract
+
+`full` connects directly to a configured Hermes Gateway and Dashboard. Managed
+Termux is disabled: the build sets `HERMES_LOCAL_AGENT=false` and declares no
+Termux run-command permission, battery-optimization exemption request, or
+Termux/F-Droid/`market` package visibility. The public APK inspector enforces
+these exclusions as well as the exact permissions and foreground-service types
+in `tool/release/full_release_policy.json`. The PR quality workflow checks the
+merged `fullDebug` manifest without building or signing a release.
+
+To check the packaged manifest locally without production signing inputs:
+
+```sh
+flutter build apk --debug --flavor full \
+  --dart-define=HERMES_FLAVOR=full --dart-define=HERMES_LOCAL_AGENT=false
+apkanalyzer manifest print build/app/outputs/flutter-apk/app-full-debug.apk > full-debug-manifest.xml
+python3 tool/release/check_full_android_manifest.py full-debug-manifest.xml
+```
+
+Use the Android SDK's `apkanalyzer` (from `cmdline-tools/<revision>/bin`) and save
+the decoded XML outside the checkout if keeping it. This verifies the manifest
+only; it is not a device smoke test or signed release evidence.
+
 ## Public-repository CI is verification-only
 
 GitHub Actions artifacts are public-repository downloads for readers of this
@@ -112,8 +135,9 @@ or published through this policy.
 `tool/sbom/packaged-license-catalog.json` is the reviewed path-to-component
 catalog for packaged Flutter/native binaries. Entries are anchored by closed,
 ABI-specific path patterns, SPDX expressions and repository evidence paths.
-Unknown or overlapping paths remain `NOASSERTION` and force `REVIEW_REQUIRED`;
-there is no blanket native-binary allow or suppression. Standard `libapp.so`,
+Unknown paths remain `NOASSERTION` and force `REVIEW_REQUIRED`; overlapping
+catalog rules abort inventory generation. There is no blanket native-binary
+allow or suppression. Standard `libapp.so`,
 Flutter engine and reviewed sherpa/ONNX/whisper native paths can reach
 `COMPLETE` through this explicit evidence.
 
@@ -130,9 +154,8 @@ extra and malformed members fail closed.
 
 After the private double build, work outside the source tree. Keep inputs and
 assembled output separate. Generate evidence for **each final signed split**;
-never reuse a source-only SBOM or a different APK's inventory. With the intended
-`full` build environment (`HERMES_LOCAL_AGENT=true`) and owner-local toolchain
-launcher, for each APK run:
+never reuse a source-only SBOM or a different APK's inventory. For each APK,
+run with the owner-local toolchain launcher:
 
 ```sh
 # INPUT/artifacts/full/<APK basename without .apk> is OUT for this split.
@@ -225,8 +248,20 @@ then revalidates and byte-compares the source directory before success. The
 `--assets-only` mode checks the layout, hashes, and scans only; it never approves
 an APK's signer, source identity, or provenance.
 
-The final validation command takes only release identity and a runtime manifest
-for the reviewed public inspection toolchain; policy, expectations, signer,
+The final validator streams each APK's in-scope packaged files again using the
+reviewed SBOM generator. It requires the complete set of member names, exact
+uncompressed sizes and SHA-256 hashes, and matching catalog-derived metadata.
+It rejects duplicate in-scope members, omissions, invented records and unresolved
+catalog entries. This checks the generator's model and binary suffix scope, not
+every APK member's license or the underlying legal conclusions.
+
+The final validation command requires the release identity, a runtime manifest
+for the reviewed public inspection toolchain, and the retained, owner-private
+`double-build-manifest.json` for the selected build. Keep its original siblings
+(`replica-a`, `replica-b` and `rebuild-comparison.json`) intact. The gate verifies
+that output against the checkout and pinned signer, compares candidate APK sizes
+and SHA-256 hashes with replica A, and compares the archived report with the
+retained report digest. Policy, expectations, signer,
 executable hashes, Android companion runtime trees and the JDK binary/library
 trees are always loaded from the reviewed source. Inspection runs with the
 anchored JDK selected through a scrubbed environment:
@@ -239,10 +274,11 @@ python3 tool/release/record_trusted_toolchain.py \
 bash tool/release/validate_public_assets.sh \
   /absolute/private/release-public \
   HCONSOLE_TAG_MATCHING_PUBSPEC EXACT_RELEASE_COMMIT \
-  /absolute/private/trusted-public-toolchain.json
+  /absolute/private/trusted-public-toolchain.json \
+  /absolute/private/double-build/double-build-manifest.json
 ```
 
-There is no third-party build provenance record for owner-built artifacts. CI verifies source and policy only; it does not build, sign, receive, attest, or upload APKs. The final local validator instead requires the reviewed source tag/commit identity, signer continuity, measured APK metadata, SHA-256 checksums, the evidence archive, and the recorded observed two-build byte identity.
+There is no third-party build provenance record for owner-built artifacts. CI verifies source and policy only; it does not build, sign, receive, attest, or upload APKs. A reviewer without the private build can use `validate_public_apk_provenance.py` to reinspect downloaded APKs against the archive and reviewed source. That standalone check cannot verify the selected private build and is not the publication gate.
 
 ## Operator gate
 

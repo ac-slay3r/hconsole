@@ -1964,6 +1964,7 @@ void main() {
     expect(reopened.messages.last['content'], 'mensaje 501');
 
     final chat = ActiveChat(
+      mobileBridgeEnabled: true,
       compressionRestoreStore: testCompressionRestoreStore(),
       connection: SavedConnection(
         id: 'conn-count',
@@ -2051,6 +2052,7 @@ void main() {
       ],
     );
     final chat = ActiveChat(
+      mobileBridgeEnabled: true,
       compressionRestoreStore: testCompressionRestoreStore(),
       connection: SavedConnection(
         id: 'conn-truncated',

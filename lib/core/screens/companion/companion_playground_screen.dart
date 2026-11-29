@@ -22,12 +22,12 @@ class _CompanionPlaygroundScreenState
     extends State<CompanionPlaygroundScreen> {
   // Animaciones mostrables (etiqueta visible → mood que las dispara).
   static const List<({String label, HermesSparkMood mood})> _moves = [
-    (label: 'Reposo', mood: HermesSparkMood.idle),
-    (label: 'Correr', mood: HermesSparkMood.thinking),
-    (label: 'Esperar', mood: HermesSparkMood.waiting),
-    (label: 'Saludar', mood: HermesSparkMood.success),
-    (label: 'Saltar', mood: HermesSparkMood.jump),
-    (label: 'Fallo', mood: HermesSparkMood.error),
+    (label: 'Idle', mood: HermesSparkMood.idle),
+    (label: 'Run', mood: HermesSparkMood.thinking),
+    (label: 'Wait', mood: HermesSparkMood.waiting),
+    (label: 'Wave', mood: HermesSparkMood.success),
+    (label: 'Jump', mood: HermesSparkMood.jump),
+    (label: 'Error', mood: HermesSparkMood.error),
   ];
 
   HermesSparkMood _mood = HermesSparkMood.idle;
@@ -46,7 +46,7 @@ class _CompanionPlaygroundScreenState
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Animaciones')),
+      appBar: AppBar(title: const Text('Animations')),
       body: AnimatedBuilder(
         animation: widget.controller,
         builder: (context, _) {

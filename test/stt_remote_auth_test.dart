@@ -55,14 +55,16 @@ void main() {
   // disabled. Flutter's HTTP-400 test override would block this loopback server.
   HttpOverrides.global = null;
 
-  test('error público STT nunca incorpora el body remoto', () {
-    final message = serverSttPublicErrorMessage({
-      'message': 'PRIVATE_STT_FRAME /home/server/model',
-    });
+  test('public STT errors stay in English and omit the remote body', () {
+    for (final language in ['en', 'es']) {
+      final message = serverSttPublicErrorMessage({
+        'message': 'PRIVATE_STT_FRAME /home/server/model',
+      }, lang: language);
 
-    expect(message, 'Server speech recognition failed.');
-    expect(message, isNot(contains('PRIVATE_STT_FRAME')));
-    expect(message, isNot(contains('/home/server')));
+      expect(message, 'Server speech recognition failed.');
+      expect(message, isNot(contains('PRIVATE_STT_FRAME')));
+      expect(message, isNot(contains('/home/server')));
+    }
   });
 
   test('metadata pública STT usa allowlist numérica finita', () {

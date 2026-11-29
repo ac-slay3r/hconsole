@@ -91,7 +91,9 @@ Before publishing a binary:
 
 1. Generate both source SBOMs from a clean clone at the release commit.
 2. Generate the matching artifact inventory after the signed build.
-3. Compare its top-level SHA-256 with the artifact selected for publication.
+3. Run the final public-assets validator with the retained private build manifest.
+   It checks the selected APK name, size and SHA-256 and independently remeasures
+   in-scope member paths, sizes and digests against the inventory and reviewed catalog.
 4. Review every `NOASSERTION`, especially native libraries and model assets.
 5. Reconcile all redistributable components with `THIRD_PARTY_NOTICES.md`.
 6. Run a secret scan over both the working tree and the repository history.

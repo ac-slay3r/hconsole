@@ -622,6 +622,26 @@ class TurnOutboxStore
           return;
         }
         final previous = state.turns[normalized.storageId];
+        final preparing =
+            normalized.state == PreparedTurnState.prepared &&
+            (!normalized.queued || previous?.isUnsettledRestDelivery == true);
+        final submitting = normalized.state == PreparedTurnState.submitting;
+        if ((preparing || submitting) &&
+            state.turns.values.any((pending) {
+              if (!pending.isUnsettledRestDelivery ||
+                  pending.connectionId != normalized.connectionId ||
+                  pending.profile != normalized.profile ||
+                  pending.sessionId != normalized.sessionId) {
+                return false;
+              }
+              // Attachment progress may update the already-submitting REST turn.
+              return !(submitting &&
+                  pending.storageId == normalized.storageId &&
+                  pending.state == PreparedTurnState.submitting &&
+                  normalized.transport == PreparedTurnTransport.rest);
+            })) {
+          throw StateError('REST execution is unresolved');
+        }
         state.turns[normalized.storageId] = normalized;
         final committed = await LocalConversationCleanupFence.commitEffect(
           operation: journalOperation,
@@ -757,6 +777,11 @@ class TurnOutboxStore
       final leftOrder = left.queueOrder;
       final rightOrder = right.queueOrder;
       if (!left.queued && !right.queued) {
+        // The composer restores the last non-queued record. A newer draft
+        // must not hide an earlier run with unproven execution.
+        if (left.isUnsettledRestDelivery != right.isUnsettledRestDelivery) {
+          return left.isUnsettledRestDelivery ? 1 : -1;
+        }
         final byCreated = left.createdAtMs.compareTo(right.createdAtMs);
         return byCreated != 0
             ? byCreated
@@ -880,6 +905,9 @@ class TurnOutboxStore
 
   @override
   Future<void> delete(PreparedTurn turn) {
+    if (turn.isUnsettledRestDelivery) {
+      return Future<void>.error(StateError('REST execution is unresolved'));
+    }
     final normalized = _normalizedTurn(turn);
     _advanceMutationGeneration(
       _mutationScope(
@@ -891,6 +919,11 @@ class TurnOutboxStore
     );
     return _serialized(() async {
       final state = await _readState();
+      // A stale draft may be passed by composer cleanup after an ACK storage
+      // failure. Keep even the pre-ACK marker until a terminal is persisted.
+      if (state.turns[normalized.storageId]?.isUnsettledRestDelivery == true) {
+        throw StateError('REST execution is unresolved');
+      }
       final removed = state.turns.remove(normalized.storageId);
       if (removed != null) {
         await _writeState(state);

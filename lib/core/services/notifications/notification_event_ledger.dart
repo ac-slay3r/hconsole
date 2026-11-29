@@ -76,7 +76,7 @@ class NotificationEventLedger {
       // Un ledger corrupto o almacenamiento no disponible nunca debe convertir
       // un fallo accionable en silencio. Se avisa y el siguiente claim reintenta.
       if (kDebugMode) {
-        debugPrint('[hermes-notif] ledger no disponible: $error');
+        debugPrint('[hermes-notif] ledger unavailable: $error');
       }
       return true;
     } finally {

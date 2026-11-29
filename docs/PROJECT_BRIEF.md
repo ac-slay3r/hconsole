@@ -1,60 +1,63 @@
 # Project Brief — Hermes Mobile Client
 
-## Problema
+## Problem
 
-Hermes Agent es un agente AI self-hosted (NousResearch) con capacidades de memoria, cron, skills y MCP. Su interfaz oficial no está optimizada para uso móvil desde Android/GrapheneOS. Las alternativas actuales para controlarlo desde el móvil son:
+Hermes Agent (NousResearch) is a self-hosted AI agent with memory, cron, skills,
+and MCP. Its official interface is not optimized for mobile use on Android or
+GrapheneOS. Alternatives include:
 
-- **Telegram bot**: requiere cuenta Telegram, dependencia de terceros
-- **PWA/navegador**: sin soporte offline, sin integración OS Android
-- **SSH + Termux**: flujo de trabajo de desarrollador, no usuario
-- **SillyTavern/OpenWebUI**: pensados para desktop, UX no móvil
+- **Telegram bot**: requires a Telegram account and a third-party service
+- **PWA/browser**: lacks offline support and Android OS integration
+- **SSH + Termux**: a developer workflow rather than an end-user interface
+- **SillyTavern/OpenWebUI**: designed for desktop use
 
-Ninguna de estas opciones es una interfaz cómoda, privada y de primera clase para Android.
+None offers a convenient, private experience designed for Android.
 
-## Solución
+## Proposed solution
 
-Un cliente Android nativo (Flutter) que se conecta remotamente al Gateway de Hermes Agent:
+An Android client built with Flutter that connects to Hermes Agent Gateway:
 
-- **Remoto**: Hermes corre en servidor/VM/homelab, no en el teléfono
-- **Privado**: sin backend ni telemetría de XPeta Lab; servicios externos
-  opcionales divulgados en la política de privacidad
-- **Tailscale-first**: conexión segura sin exponer puertos públicos
-- **GrapheneOS-ready**: permisos mínimos, sin Google Play Services requerido
+- **Remote**: Hermes runs on a server, VM, or homelab rather than on the phone
+- **Private**: no XPeta Lab backend or telemetry; optional external services are
+  disclosed in the privacy policy
+- **Tailscale first**: connect securely without exposing public ports
+- **GrapheneOS compatible**: minimal permissions; Google Play Services is not required
 
-## Público objetivo
+## Intended audience
 
-- Self-hosters con Hermes Agent en homelab o VPS
-- Usuarios de GrapheneOS que priorizan privacidad
-- Usuarios de Tailscale para redes privadas
-- Desarrolladores que quieren un cliente Hermes móvil hackeable
-- Usuarios del ecosistema NousResearch/Hermes
+- People who self-host Hermes Agent in a homelab or on a VPS
+- GrapheneOS users who prioritize privacy
+- Tailscale users with private networks
+- Developers who want a customizable mobile Hermes client
+- Users of the NousResearch/Hermes ecosystem
 
-## Base de trabajo
+## Upstream projects
 
-Fork de: https://github.com/rusty4444/hermes-android  
+Forked from: https://github.com/rusty4444/hermes-android
+
 Hermes Agent upstream: https://github.com/NousResearch/hermes-agent
 
-## Lo que NO es este proyecto
+## Initial non-goals
 
-- ❌ Una app de IA genérica tipo ChatGPT
-- ❌ Un clon de interfaz de ningún proveedor cloud
-- ❌ Un runtime de Hermes en el móvil (no ejecuta modelos localmente)
-- ❌ Una app para usuarios de servicios cloud de pago
-- ❌ Un proyecto con telemetría, tracking o analytics
+- A general-purpose AI app like ChatGPT
+- A clone of a cloud provider's interface
+- A mobile Hermes runtime that runs models locally
+- An app for users of paid cloud services
+- Project-operated telemetry, tracking, or analytics
 
-## Stack técnico
+## Technology stack
 
 - **Frontend**: Flutter (Dart)
 - **Backend**: Hermes Agent Gateway (self-hosted)
-- **Conectividad**: Tailscale / LAN / HTTPS
-- **Seguridad**: Android Keystore, flutter_secure_storage
-- **Android mínimo**: Android 10 (API 29), GrapheneOS compatible
+- **Connectivity**: Tailscale / LAN / HTTPS
+- **Security**: Android Keystore, flutter_secure_storage
+- **Minimum Android version**: Android 10 (API 29), with GrapheneOS compatibility
 
-## Métricas de éxito de la fase inicial
+## Initial milestones
 
-- [ ] App compila sin errores
-- [ ] Conecta a Hermes Gateway self-hosted
-- [ ] Chat funcional con streaming
-- [ ] API key almacenada de forma segura
-- [ ] Sin permisos Android innecesarios
-- [ ] Sin telemetría operada por XPeta Lab; métricas de SDK declaradas
+- [ ] The app builds without errors
+- [ ] The app connects to a self-hosted Hermes Gateway
+- [ ] Chat works with streaming
+- [ ] The API key is stored securely
+- [ ] The app requests no unnecessary Android permissions
+- [ ] XPeta Lab operates no telemetry; SDK metrics are disclosed

@@ -273,10 +273,6 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
       _classic != null ||
       _blobatar.wire != 'blobatar';
 
-  bool get _spanish =>
-      Localizations.localeOf(context).languageCode.toLowerCase() == 'es';
-  String _text(String es, String en) => _spanish ? es : en;
-
   /// Origen del catálogo (skills y modelos): el profile clonado, o el
   /// principal cuando se crea vacío — igual que `capSource` en Desktop.
   String get _catalogSource =>
@@ -480,12 +476,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
       if (!mounted) return;
       messenger.showSnackBar(
         SnackBar(
-          content: Text(
-            _text(
-              'Usa una imagen PNG, JPEG, WebP o GIF de hasta 15 MB.',
-              'Use a PNG, JPEG, WebP, or GIF image up to 15 MB.',
-            ),
-          ),
+          content: Text('Use a PNG, JPEG, WebP, or GIF image up to 15 MB.'),
         ),
       );
     } finally {
@@ -741,18 +732,12 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
           _ => false,
         };
         _error = switch (error) {
-          final _BotCreateIdentityFailure failure when failure.uncertain => _text(
-            'El bot existe, pero su identidad quedó en estado incierto. Revísala y vuelve a intentar.',
+          final _BotCreateIdentityFailure failure when failure.uncertain =>
             'The bot exists, but its identity is uncertain. Review it and try again.',
-          ),
-          _BotCreateIdentityFailure() => _text(
-            'El bot existe, pero no se pudo aplicar su identidad. Corrige el problema y vuelve a intentar.',
+          _BotCreateIdentityFailure() =>
             'The bot exists, but its identity could not be applied. Fix the issue and try again.',
-          ),
-          FormatException() => _text(
-            'Elige una identidad válida antes de crear el bot.',
+          FormatException() =>
             'Choose a valid identity before creating the bot.',
-          ),
           _ => copy.createAgentError(humanizeApiError(error)),
         };
       });
@@ -765,26 +750,20 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
     final discard = await showHermesDialog<bool>(
       context: context,
       surfaceKey: const ValueKey('bot-create-discard-dialog'),
-      title: _text('¿Descartar cambios?', 'Discard changes?'),
+      title: 'Discard changes?',
       message: _profileCreated
-                  ? _text(
-                      'El perfil ya existe, pero su configuración visual no terminó. Si sales, no se abrirá su chat automático.',
-                      'The profile already exists, but its visual setup is incomplete. Leaving will not open its automatic chat.',
-                    )
-                  : _text(
-                      'Perderás la configuración de este bot.',
-                      'You will lose this bot setup.',
-                    ),
+          ? 'The profile already exists, but its visual setup is incomplete. Leaving will not open its automatic chat.'
+          : 'You will lose this bot setup.',
       actions: [
         HermesDialogAction(
           key: const ValueKey('bot-create-keep-editing'),
-          label: _text('Seguir editando', 'Keep editing'),
+          label: 'Keep editing',
           value: false,
           style: HermesDialogActionStyle.cancel,
         ),
         HermesDialogAction(
           key: const ValueKey('bot-create-discard'),
-          label: _text('Descartar', 'Discard'),
+          label: 'Discard',
           value: true,
           style: HermesDialogActionStyle.destructive,
         ),
@@ -814,10 +793,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
             children: [
               Text(copy.newAgent),
               Text(
-                _text(
-                  'Solo el nombre es obligatorio',
-                  'Only the name is required',
-                ),
+                'Only the name is required',
                 style: TextStyle(
                   color: colors.textSecondary,
                   fontSize: 11.5,
@@ -867,7 +843,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                     children: [
                       Expanded(
                         child: Text(
-                          _text('Personalizar', 'Customize'),
+                          'Customize',
                           style: TextStyle(
                             color: colors.textPrimary,
                             fontWeight: FontWeight.w800,
@@ -876,7 +852,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                         ),
                       ),
                       Text(
-                        _text('opcional', 'optional'),
+                        'optional',
                         style: TextStyle(
                           color: colors.textDisabled,
                           fontSize: 12.5,
@@ -891,11 +867,11 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                       BotSettingsRow(
                         rowKey: const ValueKey('bot-create-identity-row'),
                         initiallyExpanded: false,
-                        label: _text('Identidad visual', 'Visual identity'),
+                        label: 'Visual identity',
                         summary: switch (_identityMode) {
-                          _CreateIdentityMode.pet => _text('Mascota', 'Pet'),
-                          _CreateIdentityMode.image => _text('Imagen', 'Image'),
-                          _CreateIdentityMode.face => _text('Cara', 'Face'),
+                          _CreateIdentityMode.pet => 'Pet',
+                          _CreateIdentityMode.image => 'Image',
+                          _CreateIdentityMode.face => 'Face',
                         },
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -920,14 +896,11 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                       BotSettingsRow(
                         rowKey: const ValueKey('bot-create-title-desc-row'),
                         initiallyExpanded: false,
-                        label: _text(
-                          'Título y descripción',
-                          'Title and description',
-                        ),
+                        label: 'Title and description',
                         summary:
                             _titleCtrl.text.trim().isEmpty &&
                                 _descCtrl.text.trim().isEmpty
-                            ? _text('Sin rellenar', 'Not filled in')
+                            ? 'Not filled in'
                             : _titleCtrl.text.trim().isNotEmpty
                             ? _titleCtrl.text.trim()
                             : _descCtrl.text.trim(),
@@ -973,9 +946,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                       BotSettingsRow(
                         rowKey: const ValueKey('bot-create-skills-row'),
                         label: copy.skills,
-                        summary: _noSkills
-                            ? _text('Ninguna', 'None')
-                            : _text('Las incluidas', 'The included ones'),
+                        summary: _noSkills ? 'None' : 'The included ones',
                         expanded: _skillsExpanded,
                         onToggle: (value) {
                           setState(() => _skillsExpanded = value);
@@ -1011,7 +982,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                       BotSettingsRow(
                         rowKey: const ValueKey('bot-create-advanced'),
                         label: copy.advanced,
-                        summary: _text('Soul · Clonar de', 'Soul · Clone from'),
+                        summary: 'Soul · Clone from',
                         expanded: _advanced,
                         onToggle: (value) => setState(() => _advanced = value),
                         child: Column(
@@ -1135,7 +1106,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
     children: [
       _modeTile(
         key: const ValueKey('bot-create-mode-pet'),
-        label: _text('Mascota', 'Pet'),
+        label: 'Pet',
         icon: Icons.pets_outlined,
         selected: _identityMode == _CreateIdentityMode.pet,
         onTap: () => _selectIdentityMode(_CreateIdentityMode.pet),
@@ -1143,7 +1114,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
       ),
       _modeTile(
         key: const ValueKey('bot-create-mode-image'),
-        label: _text('Imagen', 'Image'),
+        label: 'Image',
         icon: Icons.image_outlined,
         selected: _identityMode == _CreateIdentityMode.image,
         onTap: () => _selectIdentityMode(_CreateIdentityMode.image),
@@ -1151,7 +1122,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
       ),
       _modeTile(
         key: const ValueKey('bot-create-mode-face'),
-        label: _text('Cara', 'Face'),
+        label: 'Face',
         icon: Icons.face_outlined,
         selected: _identityMode == _CreateIdentityMode.face,
         onTap: () => _selectIdentityMode(_CreateIdentityMode.face),
@@ -1311,7 +1282,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
     return HermesBotFace(
       visual: visual,
       size: size,
-      semanticLabel: _text('Cara del bot', 'Bot face'),
+      semanticLabel: 'Bot face',
       animate: true,
     );
   }
@@ -1328,10 +1299,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
           }),
         ),
       Text(
-        _text(
-          'PNG, JPEG, WebP o GIF. Se recorta al centro y se guarda cuadrada.',
-          'PNG, JPEG, WebP, or GIF. Center-cropped and saved square.',
-        ),
+        'PNG, JPEG, WebP, or GIF. Center-cropped and saved square.',
         style: TextStyle(color: colors.textSecondary, fontSize: 12.5),
       ),
       const SizedBox(height: 12),
@@ -1339,11 +1307,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
         key: const ValueKey('bot-create-pick-image'),
         onPressed: _pickingImage || _busy ? null : _pickImage,
         icon: Icon(_pickingImage ? Icons.hourglass_top : Icons.photo_library),
-        label: Text(
-          _pickedAvatar == null
-              ? _text('Elegir imagen', 'Choose image')
-              : _text('Cambiar imagen', 'Change image'),
-        ),
+        label: Text(_pickedAvatar == null ? 'Choose image' : 'Change image'),
       ),
     ],
   );
@@ -1362,7 +1326,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
         }),
         onClassic: (value) => _changeIdentity(() => _classic = value),
       ),
-      HermesSectionHeader(_text('Silueta', 'Silhouette')),
+      HermesSectionHeader('Silhouette'),
       Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -1383,7 +1347,7 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
       profileName: slugPlaceholder,
     )!;
     return Tooltip(
-      message: kind ?? _text('Automática', 'Automatic'),
+      message: kind ?? 'Automatic',
       child: Semantics(
         selected: selected,
         button: true,
@@ -1561,21 +1525,12 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
               children: [
                 Text(
                   _uncertain
-                      ? _text(
-                          'Estado incierto: revisa y vuelve a intentar.',
-                          'Uncertain state: review and try again.',
-                        )
+                      ? 'Uncertain state: review and try again.'
                       : _profileCreated
-                      ? _text(
-                          'Perfil creado · falta confirmar la identidad',
-                          'Profile created · identity confirmation pending',
-                        )
+                      ? 'Profile created · identity confirmation pending'
                       : _dirty
-                      ? _text('Configuración sin crear', 'Uncreated setup')
-                      : _text(
-                          'Completa el nombre para empezar',
-                          'Enter a name to start',
-                        ),
+                      ? 'Uncreated setup'
+                      : 'Enter a name to start',
                   key: ValueKey(
                     _uncertain
                         ? 'bot-create-uncertain'
@@ -1599,9 +1554,9 @@ class _BotCreateScreenState extends State<BotCreateScreen> {
                 HermesPrimaryButton(
                   key: const ValueKey('bot-create-submit'),
                   label: _busy
-                      ? _text('Creando…', 'Creating…')
+                      ? 'Creating…'
                       : _profileCreated
-                      ? _text('Reintentar identidad', 'Retry identity')
+                      ? 'Retry identity'
                       : copy.createAgentSubmit,
                   icon: _busy ? Icons.sync : Icons.smart_toy_outlined,
                   onTap: _valid && !_taken && !_busy ? _create : null,

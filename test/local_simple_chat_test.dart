@@ -20,6 +20,7 @@ void main() {
     baseUrl: 'http://127.0.0.1:9131',
     token: 'test-token',
     httpClient: mock,
+    mobileBridgeEnabled: true,
   );
 
   // ---- Helper: respuesta del bridge cuando el backend (Python) tuvo éxito ----

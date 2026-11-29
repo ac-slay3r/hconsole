@@ -1,7 +1,8 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/services.dart' show rootBundle;
+
+import '../config/build_features.dart';
 
 class BridgeReleaseTarget {
   final String version;
@@ -19,9 +20,8 @@ class BridgeReleaseTarget {
 }
 
 typedef BridgeReleaseTargetResolver = Future<BridgeReleaseTarget> Function();
-typedef BridgeReleaseDownloader = Future<BridgeRelease> Function(
-  BridgeReleaseTarget target,
-);
+typedef BridgeReleaseDownloader =
+    Future<BridgeRelease> Function(BridgeReleaseTarget target);
 
 class BridgeRelease {
   final String version;
@@ -62,9 +62,10 @@ class BridgeReleaseChannel {
     Future<String> Function()? loadPackagedSource,
     Future<int> Function()? loadAppBuild,
     Duration requestTimeout = defaultRequestTimeout,
-  }) : _loadPackagedSource =
-           loadPackagedSource ??
-           (() => rootBundle.loadString('assets/bridge/hermes_bridge.py'));
+  }) : _loadPackagedSource = loadPackagedSource ?? _loadBundledSource;
+
+  static Future<String> _loadBundledSource() =>
+      Future.error(UnsupportedError(mobileBridgeUnavailableMessage));
 
   final Future<String> Function() _loadPackagedSource;
 

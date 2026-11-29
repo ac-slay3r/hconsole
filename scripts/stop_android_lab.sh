@@ -1,50 +1,50 @@
 #!/usr/bin/env bash
-# stop_android_lab.sh — cierra scrcpy y el emulador de forma limpia.
-# Primero intenta cierre graceful (adb emu kill), luego SIGTERM, finalmente SIGKILL.
+# stop_android_lab.sh — shuts down scrcpy and the emulator.
+# Try a graceful shutdown (adb emu kill), then SIGTERM, then SIGKILL.
 
 set -uo pipefail
 
 SERIAL="${1:-emulator-5554}"
 
-echo "[lab] Cerrando entorno de laboratorio..."
+echo "[lab] Shutting down the lab..."
 
-# 1. Cerrar scrcpy si está corriendo
+# 1. Close scrcpy if it is running.
 if pgrep -x scrcpy > /dev/null 2>&1; then
-    echo "[lab] Cerrando scrcpy..."
+    echo "[lab] Closing scrcpy..."
     pkill -x scrcpy
     sleep 1
 fi
 
-# 2. Cerrar el emulador — vía adb si está accesible
+# 2. Stop the emulator via adb if it is reachable.
 if adb -s "$SERIAL" get-state 2>/dev/null | grep -q "device"; then
-    echo "[lab] Cerrando emulador via adb emu kill..."
+    echo "[lab] Stopping the emulator with adb emu kill..."
     adb -s "$SERIAL" emu kill 2>/dev/null || true
     sleep 3
 fi
 
-# 3. Si el proceso del emulador sigue vivo, SIGTERM
+# 3. If the emulator is still running, send SIGTERM.
 if pgrep -f "emulator.*pixel_hermes_api36" > /dev/null 2>&1; then
-    echo "[lab] Emulador sigue vivo — enviando SIGTERM..."
+    echo "[lab] Emulator is still running; sending SIGTERM..."
     pkill -TERM -f "emulator.*pixel_hermes_api36" || true
     sleep 3
 fi
 
-# 4. Si todavía sigue, SIGKILL
+# 4. If it still has not stopped, send SIGKILL.
 if pgrep -f "emulator.*pixel_hermes_api36" > /dev/null 2>&1; then
-    echo "[lab] Emulador no respondió — SIGKILL..."
+    echo "[lab] Emulator did not respond; sending SIGKILL..."
     pkill -KILL -f "emulator.*pixel_hermes_api36" || true
     sleep 1
 fi
 
-# 5. Verificar que no queda nada
+# 5. Check for remaining processes.
 LEFTOVER=""
 pgrep -x scrcpy > /dev/null 2>&1 && LEFTOVER="$LEFTOVER scrcpy"
 pgrep -f "emulator.*pixel_hermes_api36" > /dev/null 2>&1 && LEFTOVER="$LEFTOVER emulator"
 
 if [ -n "$LEFTOVER" ]; then
-    echo "[lab] AVISO: todavía hay procesos vivos:$LEFTOVER"
-    echo "[lab] Usa 'scripts/restart_android_lab.sh' si el entorno está colgado."
+    echo "[lab] WARNING: Processes still running:$LEFTOVER"
+    echo "[lab] Run 'scripts/restart_android_lab.sh' if the lab stops responding."
     exit 1
 fi
 
-echo "[lab] Entorno cerrado limpiamente."
+echo "[lab] Lab shut down cleanly."

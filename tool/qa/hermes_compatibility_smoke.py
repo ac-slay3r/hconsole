@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Run the disposable real-Hermes smoke; see hermes_compatibility_smoke.md."""
+
+import argparse
+import asyncio
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+LOOPBACK = "127.0.0.1"
+USER = "hconsole-smoke"
+MODEL = "hconsole-fixture-model"
+REPLY = "Disposable Hermes smoke reply."
+SCRIPT = Path(__file__).resolve()
+HERE = SCRIPT.parent
+REPO = HERE.parent.parent
+
+
+def fixture_secret():
+    return "fixture-" + secrets.token_hex(32)
+
+
+class Inference(BaseHTTPRequestHandler):
+    """Only inference is fake; the actual Hermes agent consumes this response."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self.send_json({"object": "list", "data": [{"id": MODEL, "object": "model"}]})
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if request.get("model") != MODEL or not request.get("messages"):
+            self.send_error(400)
+            return
+        common = {"id": "chatcmpl-fixture", "model": MODEL, "created": 1}
+        if not request.get("stream"):
+            self.send_json({**common, "object": "chat.completion", "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": REPLY}, "finish_reason": "stop"}
+            ], "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14}})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for delta, reason in (({"role": "assistant", "content": REPLY}, None), ({}, "stop")):
+            chunk = {**common, "object": "chat.completion.chunk", "choices": [
+                {"index": 0, "delta": delta, "finish_reason": reason}
+            ]}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def send_json(self, value):
+        payload = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def worker(mode, source, inference_port):
+    # For trusted Hermes source only: prevent accidental outbound Python socket
+    # access (including to other local services). This is not an OS sandbox.
+    def network_guard(event, args):
+        if event == "socket.bind" and args[1] != (LOOPBACK, 0):
+            raise PermissionError("fixture workers may only bind ephemeral IPv4 loopback")
+        if event == "socket.connect" and args[1] != (LOOPBACK, inference_port):
+            raise PermissionError("fixture workers may only connect to the inference fixture")
+        if event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr"}:
+            if args[0] != LOOPBACK:
+                raise PermissionError("fixture workers may not resolve external names")
+
+    sys.addaudithook(network_guard)
+    sys.path.insert(0, str(source))
+    os.chdir(source)
+    if mode == "gateway":
+        from gateway.config import PlatformConfig
+        from gateway.platforms.api_server import APIServerAdapter
+
+        async def serve():
+            adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"host": LOOPBACK, "port": 0}))
+            if not await adapter.connect():
+                raise RuntimeError("Hermes API Server adapter refused to start")
+            runner = adapter._runner
+            if runner is None:
+                raise RuntimeError("Hermes API Server adapter has no listener")
+            print(f"HCONSOLE_GATEWAY_READY port={runner.addresses[0][1]}", flush=True)
+            stop = asyncio.Event()
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+            try:
+                await stop.wait()
+            finally:
+                await adapter.disconnect()
+
+        asyncio.run(serve())
+    elif mode == "dashboard":
+        from hermes_cli.plugins import discover_plugins
+
+        discover_plugins()
+        from hermes_cli.web_server import start_server
+
+        start_server(host=LOOPBACK, port=0, open_browser=False, headless=True, isolated=True)
+    else:
+        raise ValueError("unknown fixture worker")
+
+
+def archive_source(source, revision, target, env):
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", "-C", str(source), *args], env=env)
+
+    commit = git("rev-parse", "--verify", f"{revision}^{{commit}}").decode().strip()
+    archive = target.parent / "hermes-source.tar"
+    with archive.open("wb") as out:
+        subprocess.run(["git", "--no-replace-objects", "-C", str(source), "archive", commit], check=True, env=env, stdout=out)
+    with tarfile.open(archive) as tar:
+        tar.extractall(target, filter="data")
+    archive.unlink()
+    return commit
+
+
+@contextmanager
+def managed_process(command, **kwargs):
+    child = subprocess.Popen(command, start_new_session=True, **kwargs)
+    try:
+        yield child
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                break
+            if sig == signal.SIGTERM:
+                try:
+                    child.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    pass
+        child.wait(timeout=8)
+
+
+@contextmanager
+def running_worker(mode, python, source, inference_port, env, root):
+    logfile = root / f"{mode}.log"
+    sentinel = b"HCONSOLE_GATEWAY_READY" if mode == "gateway" else b"HERMES_DASHBOARD_READY"
+    command = [str(python), "-IBu", str(SCRIPT), "--worker", mode, str(source), str(inference_port)]
+    with logfile.open("wb") as log, managed_process(
+        command, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT,
+    ) as child:
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            match = re.search(rb"^" + sentinel + rb" port=([0-9]+)$", logfile.read_bytes(), re.MULTILINE)
+            if match and child.poll() is None:
+                yield int(match.group(1))
+                return
+            if child.poll() is not None:
+                break
+            time.sleep(0.1)
+        # Never dump raw upstream logs (e.g. a server could log a token).
+        diagnostics = logfile.read_text(errors="replace")
+        missing = re.findall(r"ModuleNotFoundError: No module named '([\w.]+)'", diagnostics)
+        details = f"; missing dependency: {missing[-1]}" if missing else ""
+        raise RuntimeError(f"{mode} failed to become ready (exit={child.poll()}){details}")
+
+
+def warm_gateway(port, key):
+    # Allow time for cold imports/SQLite initialization before the Dart client's
+    # normal 10-second health deadline. The Dart probe still verifies both reads.
+    for endpoint in ("/health", "/api/sessions?limit=0"):
+        conn = HTTPConnection(LOOPBACK, port, timeout=35)
+        try:
+            conn.request("GET", endpoint, headers={"Authorization": f"Bearer {key}"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"Gateway readiness {endpoint}: HTTP {response.status}")
+            response.read()
+        finally:
+            conn.close()
+
+
+def run_smoke(args):
+    with tempfile.TemporaryDirectory(prefix="hconsole-hermes-smoke-") as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        hermes_home = home / ".hermes"
+        hermes_home.mkdir(parents=True)
+        scratch = root / "tmp"
+        scratch.mkdir()
+        # Intentionally do not inherit tokens, profile selectors, proxies, or git config.
+        env = {
+            "PATH": os.defpath, "HOME": str(home), "HERMES_HOME": str(hermes_home),
+            "TMPDIR": str(scratch), "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_CACHE_HOME": str(home / ".cache"), "XDG_DATA_HOME": str(home / ".local/share"),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "NO_PROXY": LOOPBACK, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+        }
+        source = root / "source"
+        commit = archive_source(args.source, args.revision, source, env)
+        print(f"Hermes server revision: {commit} (Git archive; dirty changes excluded)", flush=True)
+        with ThreadingHTTPServer((LOOPBACK, 0), Inference) as inference:
+            inference_port = inference.server_port
+            thread = threading.Thread(target=inference.serve_forever, daemon=True)
+            thread.start()
+            try:
+                run_cases(args, root, hermes_home, source, inference_port, env)
+            finally:
+                inference.shutdown()
+                thread.join()
+
+
+def run_cases(args, root, hermes_home, source, inference_port, env):
+    gateway_key, password = fixture_secret(), fixture_secret()
+    (hermes_home / "config.yaml").write_text(json.dumps({
+        "model": {"default": MODEL, "provider": "custom", "base_url": f"http://{LOOPBACK}:{inference_port}/v1", "context_length": 65536},
+        "memory": {"memory_enabled": False, "user_profile_enabled": False},
+        "dashboard": {"public_url": "https://hconsole-smoke.invalid"},
+        "plugins": {"enabled": ["dashboard-auth-basic", "kanban"]},
+    }))
+    server_env = {
+        **env, "API_SERVER_KEY": gateway_key, "OPENAI_API_KEY": fixture_secret(),
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": USER,
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": password,
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET": fixture_secret(),
+    }
+    client_env = {**env, "CI": "true", "PUB_CACHE": str(args.pub_cache),
+                  "FLUTTER_SUPPRESS_ANALYTICS": "true", "DART_SUPPRESS_ANALYTICS": "true"}
+    command = [str(args.flutter), "--no-version-check", "test", "--no-pub", "--reporter", "expanded",
+               "tool/qa/hermes_compatibility_smoke_test.dart"]
+    failures = []
+    for mode in ("gateway", "dashboard"):
+        # Run Gateway-only with *no* dashboard process, then start Dashboard separately.
+        try:
+            with running_worker(mode, args.python, source, inference_port, server_env, root) as port:
+                if mode == "gateway":
+                    warm_gateway(port, gateway_key)
+                    credential = {"HCONSOLE_QA_GATEWAY_KEY": gateway_key}
+                else:
+                    credential = {"HCONSOLE_QA_DASHBOARD_PASSWORD": password}
+                    if args.require_dashboard_idempotency:
+                        credential["HCONSOLE_QA_REQUIRE_IDEMPOTENCY"] = "1"
+                with managed_process(
+                    [*command, "--name", f"^{mode.title()}"], cwd=REPO,
+                    env={**client_env, **credential, f"HCONSOLE_QA_{mode.upper()}_PORT": str(port)},
+                ) as flutter:
+                    if (status := flutter.wait(timeout=150)) != 0:
+                        raise RuntimeError(f"Flutter tests exited {status}")
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            failures.append(f"{mode}: {exc}")
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "--worker":
+        _, _, mode, source, port = sys.argv
+        worker(mode, Path(source), int(port))
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=Path.home() / ".hermes/hermes-agent")
+    parser.add_argument("--revision", default="HEAD")
+    parser.add_argument("--python", type=Path, required=True, help="Hermes dependency interpreter, not a Hermes CLI launcher")
+    parser.add_argument("--flutter", type=Path, required=True, help="Flutter executable (run flutter pub get first)")
+    parser.add_argument("--pub-cache", type=Path, default=Path.home() / ".pub-cache")
+    parser.add_argument("--require-dashboard-idempotency", action="store_true",
+                        help="Require client_turn_id submission instead of the compatibility turn")
+    args = parser.parse_args()
+    # Do not resolve symlinks on a venv interpreter: bin/python may point out of its venv.
+    for name in ("source", "python", "flutter", "pub_cache"):
+        setattr(args, name, getattr(args, name).expanduser().absolute())
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        run_smoke(args)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"Hermes compatibility smoke failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

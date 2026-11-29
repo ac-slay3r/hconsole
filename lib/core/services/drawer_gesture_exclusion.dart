@@ -25,7 +25,7 @@ class DrawerGestureExclusion {
       // Tests y plataformas sin el adaptador nativo: el drawer conserva la
       // banda interior de Flutter como fallback.
     } on PlatformException catch (error) {
-      debugPrint('[drawer-gesture] no se pudo aplicar la exclusión: $error');
+      debugPrint('[drawer-gesture] could not apply gesture exclusion: $error');
     }
   }
 

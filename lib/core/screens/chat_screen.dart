@@ -2719,19 +2719,14 @@ class _ChatScreenState extends State<ChatScreen>
       final acknowledged =
           prepared.state == PreparedTurnState.accepted ||
           prepared.state == PreparedTurnState.running;
-      final english = Localizations.localeOf(context).languageCode == 'en';
       HermesNotice.of(context).showSnackBar(
         SnackBar(
           content: Text(
             ambiguous
                 ? Strings.of(context).chaAmbiguousRestored
                 : acknowledged
-                ? english
-                      ? 'Hermes could not reattach a turn that may still be running. Send retries the check; discard only after verifying Hermes because this does not cancel the remote turn.'
-                      : 'Hermes no pudo reanexar un turno que aún podría seguir activo. Enviar repite la comprobación; descarta solo tras verificar Hermes porque esto no cancela el turno remoto.'
-                : english
-                ? 'A pending turn was recovered. Discard the recovery to continue.'
-                : 'Se recuperó un turno pendiente. Descarta la recuperación para continuar.',
+                ? 'Hermes could not reattach a turn that may still be running. Send retries the check; discard only after verifying Hermes because this does not cancel the remote turn.'
+                : 'A pending turn was recovered. Discard the recovery to continue.',
           ),
           duration: const Duration(seconds: 8),
           action: SnackBarAction(
@@ -3980,13 +3975,13 @@ class _ChatScreenState extends State<ChatScreen>
     if (existing != null) return existing;
     final future = () async {
       final url = widget.connection.derivedBridgeUrl;
-      if (url.isEmpty) throw Exception('bridge no configurado');
+      if (url.isEmpty) throw Exception('Mobile Bridge is not configured');
       final token = await BridgeClient.provision(
         url,
         widget.connection.apiKey.trim(),
       );
       if (token == null || token.isEmpty) {
-        throw Exception('bridge no disponible');
+        throw Exception('Mobile Bridge is unavailable');
       }
       return token;
     }();
@@ -4010,7 +4005,7 @@ class _ChatScreenState extends State<ChatScreen>
       basename,
       fetch: (name) async {
         final url = widget.connection.derivedBridgeUrl;
-        if (url.isEmpty) throw Exception('bridge no configurado');
+        if (url.isEmpty) throw Exception('Mobile Bridge is not configured');
         final token = await _bridgeImageToken();
         final client = BridgeClient(baseUrl: url, token: token);
         try {
@@ -10964,8 +10959,8 @@ class _ChatScreenState extends State<ChatScreen>
       SnackBar(
         content: Text(
           res.ok
-              ? 'Mobile Bridge actualizado.'
-              : 'No se pudo actualizar el bridge: ${res.detail}',
+              ? Strings.of(context).bridgeUpdated
+              : 'Could not update Mobile Bridge: ${res.detail}',
         ),
       ),
     );
@@ -14888,18 +14883,16 @@ class _BotChatAppBarTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
-    final english = Localizations.localeOf(context).languageCode == 'en';
     final profile = this.profile;
     final name = profile != null && profile.name.isNotEmpty
         ? profile.name
         : fallbackName;
     final displayName = profile?.botTitle ?? name;
     final statusLabel = switch (activity) {
-      ChatActivityKind.thinking => english ? 'Thinking' : 'Pensando',
-      ChatActivityKind.usingTools => english ? 'Working' : 'Trabajando',
-      ChatActivityKind.responding => english ? 'Responding' : 'Respondiendo',
-      ChatActivityKind.awaitingApproval =>
-        english ? 'Approval required' : 'Aprobación requerida',
+      ChatActivityKind.thinking => 'Thinking',
+      ChatActivityKind.usingTools => 'Working',
+      ChatActivityKind.responding => 'Responding',
+      ChatActivityKind.awaitingApproval => 'Approval required',
       null => null,
     };
     return Padding(
@@ -15956,14 +15949,14 @@ final RegExp _kanbanWorkRe = RegExp(
 );
 
 String? _jobChipLabel(String raw) {
-  if (_kanbanWorkRe.hasMatch(raw)) return 'Tarea del Kanban';
+  if (_kanbanWorkRe.hasMatch(raw)) return 'Kanban task';
   final skill = _invokedSkillName(raw);
   if (skill != null) return 'Skill · $skill';
   final t = raw.trimLeft();
   // Handoff de compactación sin mensaje real detrás → chip discreto.
   if (t.startsWith('[CONTEXT COMPACTION') &&
       _stripContextCompaction(raw).trim().isEmpty) {
-    return 'Contexto previo';
+    return 'Previous context';
   }
   final lower = t.toLowerCase();
   final looksJob =
@@ -15974,7 +15967,7 @@ String? _jobChipLabel(String raw) {
           lower.contains('delivery:') ||
           lower.contains('invoked'));
   if (looksJob && _stripCronPreamble(raw).trim().isEmpty) {
-    return 'Tarea programada';
+    return 'Scheduled task';
   }
   return null;
 }
@@ -16091,13 +16084,11 @@ AssistantOperationalProjection _projectOperationalArtifacts(
   String markdown,
 ) {
   final strings = Localizations.of<Strings>(context, Strings);
-  final isSpanish = Localizations.maybeLocaleOf(context)?.languageCode == 'es';
   return projectAssistantOperationalArtifacts(
     markdown,
     subagentLabel:
-        strings?.subagentActivityItem ??
-        (index) => isSpanish ? 'Subagente $index' : 'Subagent $index',
-    resultLabel: strings?.commonResult ?? (isSpanish ? 'Resultado' : 'Result'),
+        strings?.subagentActivityItem ?? (index) => 'Subagent $index',
+    resultLabel: strings?.commonResult ?? 'Result',
   );
 }
 
@@ -17482,7 +17473,7 @@ class _GeneratedImageSlotState extends State<_GeneratedImageSlot> {
         case GeneratedImageSourceKind.serverCache:
           final basename = widget.reference.basename;
           if (basename == null) {
-            throw const FormatException('imagen del servidor sin nombre');
+            throw const FormatException('Server image has no name');
           }
           final supported = await state.resolveGeneratedImageSupport();
           if (!mounted) return;

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -68,6 +69,19 @@ Future<({CapabilityMatrix matrix, List<http.Request> requests})> _run(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('Gateway DNS failure has an English detail and a typed status', () async {
+    final diagnostics = ConnectionDiagnostics(
+      httpClient: MockClient((request) async {
+        throw const SocketException('Failed host lookup');
+      }),
+    );
+    addTearDown(diagnostics.close);
+
+    final (probes, _, _) = await diagnostics.probeGateway(_connection);
+    expect(probes.single.status, ProbeStatus.dnsError);
+    expect(probes.single.detail, 'Could not resolve the host');
+  });
 
   test(
     'authenticated Dashboard skills beats a false Gateway toggle flag',

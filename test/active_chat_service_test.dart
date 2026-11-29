@@ -201,7 +201,7 @@ MockClient _gateway({
       return http.Response(
         events,
         200,
-        headers: {'content-type': 'text/event-stream'},
+        headers: {'content-type': 'text/event-stream; charset=utf-8'},
       );
     }
     if (request.method == 'POST' && path == '/v1/runs/run_1/approval') {
@@ -433,6 +433,17 @@ class _AttachmentDesktopGateway
   void emit(String type, [Map<String, dynamic> payload = const {}]) {
     _events.add(
       TuiGatewayEvent(type: type, sessionId: runtimeId, payload: payload),
+    );
+  }
+
+  void emitSequenced(String type, int sequence, Map<String, dynamic> payload) {
+    _events.add(
+      TuiGatewayEvent(
+        type: type,
+        sessionId: runtimeId,
+        sequence: sequence,
+        payload: payload,
+      ),
     );
   }
 
@@ -1975,8 +1986,8 @@ void main() {
     final safe = activeChatStoredErrorUiMessage(legacy);
     expect(
       safe,
-      'No se puede continuar esta conversación en directo. '
-      'El historial se conserva y puedes iniciar un chat nuevo.',
+      'This conversation can’t continue live. '
+      'Its history remains available, and you can start a new chat.',
     );
     expect(safe, isNot(contains('TuiGatewayRpcError')));
     expect(safe, isNot(contains('private-id')));
@@ -1987,7 +1998,573 @@ void main() {
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  test('REST silence has no client-side terminal timeout', () async {
+  test(
+    'a cold REST recovery reads the persisted receipt before admitting a successor',
+    () async {
+      final store = _AttachmentMemoryOutbox();
+      final connection = _conn(id: 'conn-cold-receipt');
+      final delivery = ActiveTurnDelivery(
+        prepared: PreparedTurn(
+          connectionId: connection.id,
+          sessionId: 'cold-receipt',
+          clientTurnId: 'first-turn',
+          createdAtMs: 1,
+          updatedAtMs: 1,
+          text: 'first',
+          model: 'hermes-agent',
+          profile: '',
+          attachments: const [],
+        ),
+        store: store,
+      );
+      const base = 'http://127.0.0.1:8642';
+      ActiveChat open(ApiClient api) => ActiveChat(
+        compressionRestoreStore: testCompressionRestoreStore(),
+        connection: connection,
+        sessionId: 'cold-receipt',
+        sessionTitle: 'Cold recovery',
+        notifications: null,
+        onTerminal: () {},
+        api: api,
+      );
+      var posts = 0;
+      final heldEvents = Completer<http.Response>();
+      final first = open(
+        ApiClient(
+          baseUrl: base,
+          apiKey: 'old-key',
+          httpClient: MockClient((request) async {
+            if (request.method == 'POST' && request.url.path == '/v1/runs') {
+              posts++;
+              return http.Response('{"run_id":"cold-run"}', 202);
+            }
+            if (request.url.path == '/v1/runs/cold-run/events') {
+              return heldEvents.future;
+            }
+            return http.Response('not found', 404);
+          }),
+        ),
+      );
+      addTearDown(first.dispose);
+      expect(
+        await first.send(
+          fullText: 'first',
+          model: 'hermes-agent',
+          history: const [],
+          delivery: delivery,
+        ),
+        isTrue,
+      );
+      final persisted = PreparedTurn.fromJson(store.writes.last.toJson());
+      expect(store.deletes, isEmpty);
+      first.dispose();
+      heldEvents.complete(http.Response('', 200));
+
+      final lookup = Completer<void>();
+      final status = Completer<http.Response>();
+      final restored = open(
+        ApiClient(
+          baseUrl: '$base/',
+          apiKey: 'rotated-key',
+          httpClient: MockClient((request) async {
+            if (request.method == 'GET' &&
+                request.url.path == '/v1/runs/cold-run') {
+              expect(request.headers['Authorization'], 'Bearer rotated-key');
+              lookup.complete();
+              return status.future;
+            }
+            if (request.method == 'POST' && request.url.path == '/v1/runs') {
+              posts++;
+              return http.Response('{"run_id":"next-run"}', 202);
+            }
+            return http.Response('not found', 404);
+          }),
+        ),
+      );
+      addTearDown(restored.dispose);
+      Future<bool> sendNext() => restored.send(
+        fullText: 'next',
+        model: 'hermes-agent',
+        history: const [],
+      );
+      final recovery = restored.reconcileAmbiguousTurn(persisted, store);
+      await lookup.future.timeout(const Duration(seconds: 2));
+      expect(restored.awaitingDurableTurnRecovery, isTrue);
+      expect(await sendNext(), isFalse);
+      expect(posts, 1);
+      expect(store.deletes, isEmpty);
+      status.complete(
+        http.Response('{"run_id":"cold-run","status":"completed"}', 200),
+      );
+      expect((await recovery).state, PreparedTurnState.terminal);
+      expect(store.deletes.single.clientTurnId, 'first-turn');
+      expect(restored.awaitingDurableTurnRecovery, isFalse);
+      expect(await sendNext(), isTrue);
+      expect(posts, 2);
+    },
+  );
+
+  test(
+    'cold REST receipt cannot cross its endpoint, connection, profile or session',
+    () async {
+      const base = 'https://gateway.example/CaseSensitive';
+      final receipt = PreparedRestRunReceipt.tryCreate(
+        runId: 'owned-run',
+        gatewayBase: base,
+        serverSessionId: 'stored-a',
+      )!;
+      final turn = PreparedTurn(
+        connectionId: 'conn-a',
+        sessionId: 'route-a',
+        clientTurnId: 'turn-a',
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        text: 'first',
+        model: 'hermes-agent',
+        profile: 'ops',
+        attachments: const [],
+        transport: PreparedTurnTransport.rest,
+        state: PreparedTurnState.accepted,
+        restRunReceipt: receipt,
+      );
+      final store = _AttachmentMemoryOutbox();
+      var requests = 0;
+      ActiveChat open({
+        String id = 'conn-a',
+        String route = 'route-a',
+        String stored = 'stored-a',
+        String profile = 'ops',
+        String url = base,
+      }) {
+        final chat = ActiveChat(
+          compressionRestoreStore: testCompressionRestoreStore(),
+          connection: _conn(id: id),
+          sessionId: route,
+          sessionTitle: 'Owner',
+          initialStoredSessionId: stored,
+          sessionProfile: profile,
+          notifications: null,
+          onTerminal: () {},
+          api: ApiClient(
+            baseUrl: url,
+            apiKey: 'fixture-key',
+            httpClient: MockClient((request) async {
+              requests++;
+              expect(
+                request.url.path,
+                '/CaseSensitive/p/ops/v1/runs/owned-run',
+              );
+              return http.Response(
+                '{"run_id":"owned-run","status":"cancelled"}',
+                200,
+              );
+            }),
+          ),
+        );
+        addTearDown(chat.dispose);
+        return chat;
+      }
+
+      final otherEndpoint = open(url: 'https://gateway.example/casesensitive');
+      final otherStoredSession = open(stored: 'stored-b');
+      for (final chat in [otherEndpoint, otherStoredSession]) {
+        expect(await chat.reconcileAmbiguousTurn(turn, store), same(turn));
+        expect(chat.awaitingDurableTurnRecovery, isTrue);
+      }
+      for (final chat in [
+        open(id: 'conn-b'),
+        open(profile: 'other'),
+        open(route: 'route-b'),
+      ]) {
+        expect(await chat.reconcileAmbiguousTurn(turn, store), same(turn));
+        expect(chat.awaitingDurableTurnRecovery, isFalse);
+      }
+      for (final json in [
+        {...turn.toJson(), 'schema_version': 5},
+        {
+          ...turn.toJson(),
+          'rest_run_receipt': {'run_id': 'owned-run'},
+        },
+      ]) {
+        final unverifiable = PreparedTurn.fromJson(json);
+        final chat = open();
+        expect(
+          await chat.reconcileAmbiguousTurn(unverifiable, store),
+          same(unverifiable),
+        );
+        expect(chat.awaitingDurableTurnRecovery, isTrue);
+      }
+      expect(requests, 0);
+      expect(store.deletes, isEmpty);
+      expect(
+        (await open().reconcileAmbiguousTurn(turn, store)).state,
+        PreparedTurnState.terminal,
+      );
+      expect(requests, 1);
+      expect(store.deletes.single.storageId, turn.storageId);
+    },
+  );
+
+  test(
+    'queued REST restore fences sends immediately and drains only its successor',
+    () async {
+      final status = Completer<http.Response>();
+      final gateway = _NativeSessionSplitGateway();
+      final store = _AttachmentMemoryOutbox();
+      final connection = _conn(id: 'conn-queued-receipt');
+      const base = 'http://127.0.0.1:8642';
+      const route = 'queued-receipt';
+      PreparedTurn queued(String id, int order) => PreparedTurn(
+        connectionId: connection.id,
+        sessionId: route,
+        clientTurnId: id,
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        text: id,
+        model: 'hermes-agent',
+        profile: 'default',
+        attachments: const [],
+        queued: true,
+        queueOrder: order,
+      );
+      final previous = queued('first', 1).copyWith(
+        transport: PreparedTurnTransport.rest,
+        state: PreparedTurnState.running,
+        restRunReceipt: PreparedRestRunReceipt.tryCreate(
+          runId: 'queued-run',
+          gatewayBase: base,
+          serverSessionId: route,
+        ),
+      );
+      var polls = 0;
+      var restPosts = 0;
+      final chat = ActiveChat(
+        compressionRestoreStore: testCompressionRestoreStore(),
+        connection: connection,
+        sessionId: route,
+        sessionTitle: 'Cold queue',
+        desktopGateway: gateway,
+        notifications: null,
+        onTerminal: () {},
+        api: ApiClient(
+          baseUrl: base,
+          apiKey: 'key',
+          httpClient: MockClient((request) async {
+            if (request.url.path == '/v1/runs/queued-run') {
+              polls++;
+              return status.future;
+            }
+            if (request.method == 'POST' && request.url.path == '/v1/runs') {
+              restPosts++;
+              return http.Response('unexpected REST submit', 500);
+            }
+            return http.Response('{"data":[]}', 200);
+          }),
+        ),
+      );
+      addTearDown(chat.dispose);
+      final restoration = chat.restoreQueuedTurns([
+        queued('successor', 2),
+        previous,
+      ], store);
+      expect(chat.awaitingDurableTurnRecovery, isTrue);
+      expect(
+        await chat.send(
+          fullText: 'manual',
+          model: 'hermes-agent',
+          history: const [],
+        ),
+        isFalse,
+      );
+      expect(restPosts, 0);
+      expect(gateway.submissions.length, 0);
+      final successorDrained = chat.changes.firstWhere(
+        (event) =>
+            event == ActiveChatEvent.queueChanged &&
+            gateway.submissions.length == 1 &&
+            chat.queuedEntries.isEmpty,
+      );
+      expect(store.deletes, isEmpty);
+      status.complete(
+        http.Response('{"run_id":"queued-run","status":"failed"}', 200),
+      );
+      await restoration;
+      expect(chat.awaitingDurableTurnRecovery, isFalse);
+      expect(store.deletes.first.clientTurnId, 'first');
+      await successorDrained.timeout(const Duration(seconds: 2));
+      expect(polls, 1);
+      expect(restPosts, 0);
+      expect(gateway.submissions.single.text, contains('successor'));
+      expect(
+        store.writes
+            .where((turn) => turn.state == PreparedTurnState.submitting)
+            .single
+            .clientTurnId,
+        'successor',
+      );
+    },
+  );
+
+  test('REST EOF waits for the exact run receipt before completing', () async {
+    final statusRequested = Completer<void>();
+    final statusResponse = Completer<http.Response>();
+    final store = _AttachmentMemoryOutbox();
+    final delivery = ActiveTurnDelivery(
+      prepared: PreparedTurn(
+        connectionId: 'conn-rest-eof',
+        sessionId: 'session-rest-eof',
+        clientTurnId: 'turn-rest-eof',
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        text: 'first',
+        model: 'hermes-agent',
+        profile: '',
+        attachments: const [],
+      ),
+      store: store,
+    );
+    var posts = 0;
+    final service = ActiveChatService(
+      compressionRestoreStore: testCompressionRestoreStore(),
+    );
+    addTearDown(service.dispose);
+    final chat = service.attach(
+      connection: _conn(id: 'conn-rest-eof'),
+      sessionId: 'session-rest-eof',
+      sessionTitle: 'REST EOF',
+      api: ApiClient(
+        baseUrl: 'http://127.0.0.1:8642',
+        apiKey: 'test-key',
+        httpClient: MockClient((request) async {
+          switch (request.url.path) {
+            case '/v1/runs':
+              posts++;
+              return http.Response('{"run_id":"run-eof"}', 202);
+            case '/v1/runs/run-eof/events':
+              return http.Response(
+                _sse([
+                  {'event': 'message.delta', 'delta': 'partial'},
+                ]),
+                200,
+              );
+            case '/v1/runs/run-eof':
+              statusRequested.complete();
+              return statusResponse.future;
+            default:
+              return http.Response('not found', 404);
+          }
+        }),
+      ),
+    );
+    expect(
+      await chat.send(
+        fullText: 'first',
+        model: 'hermes-agent',
+        history: const [],
+        delivery: delivery,
+      ),
+      isTrue,
+    );
+    await statusRequested.future.timeout(const Duration(seconds: 2));
+    expect(chat.isStreaming, isTrue);
+    expect(store.deletes, isEmpty);
+    expect(
+      await chat.send(
+        fullText: 'next',
+        model: 'hermes-agent',
+        history: const [],
+      ),
+      isFalse,
+    );
+    expect(posts, 1);
+    final done = chat.changes.firstWhere(
+      (event) => event == ActiveChatEvent.done,
+    );
+    statusResponse.complete(
+      http.Response(
+        '{"run_id":"run-eof","status":"completed","output":"final"}',
+        200,
+      ),
+    );
+    await done.timeout(const Duration(seconds: 2));
+    expect(chat.assistantContent, 'final');
+    await delivery.waitForAttachmentMutations();
+    expect(store.deletes.single.clientTurnId, 'turn-rest-eof');
+  });
+
+  test(
+    'running status, missing receipt, and a mismatched terminal leave REST unresolved',
+    () async {
+      final store = _AttachmentMemoryOutbox();
+      final delivery = ActiveTurnDelivery(
+        prepared: PreparedTurn(
+          connectionId: 'conn-unresolved',
+          sessionId: 'session-unresolved',
+          clientTurnId: 'turn-unresolved',
+          createdAtMs: 1,
+          updatedAtMs: 1,
+          text: 'first',
+          model: 'hermes-agent',
+          profile: '',
+          attachments: const [],
+        ),
+        store: store,
+      );
+      final replies = [
+        http.Response('{"status":"running"}', 200),
+        http.Response('{"status":"completed","run_id":"another-run"}', 200),
+        http.Response('not found', 404),
+        // Restart requires a matching echo as well as terminal status.
+        http.Response('{"status":"completed"}', 200),
+        http.Response('{"status":"completed","run_id":"another-run"}', 200),
+        http.Response('not found', 404),
+      ];
+      var posts = 0;
+      var polls = 0;
+      final api = ApiClient(
+        baseUrl: 'http://127.0.0.1:8642',
+        apiKey: 'test-key',
+        httpClient: MockClient((request) async {
+          switch (request.url.path) {
+            case '/v1/runs':
+              posts++;
+              return http.Response('{"run_id":"run-unresolved"}', 202);
+            case '/v1/runs/run-unresolved/events':
+              return http.Response(
+                _sse([
+                  {'event': 'message.delta', 'delta': 'partial'},
+                ]),
+                200,
+              );
+            case '/v1/runs/run-unresolved':
+              return replies[polls++];
+            case '/api/sessions/session-unresolved/messages':
+              return http.Response('{"data":[]}', 200);
+            default:
+              return http.Response('not found', 404);
+          }
+        }),
+      );
+      final service = ActiveChatService(
+        compressionRestoreStore: testCompressionRestoreStore(),
+      );
+      final connection = _conn(id: 'conn-unresolved');
+      final chat = service.attach(
+        connection: connection,
+        sessionId: 'session-unresolved',
+        sessionTitle: 'Unresolved',
+        api: api,
+      );
+      addTearDown(service.dispose);
+      final unresolved = chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.error,
+      );
+      expect(
+        await chat.send(
+          fullText: 'first',
+          model: 'hermes-agent',
+          history: const [],
+          delivery: delivery,
+        ),
+        isTrue,
+      );
+      expect(chat.enqueue('queued successor'), isTrue);
+      // A passive reload must not cancel receipt reconciliation.
+      await chat.loadMessages();
+      await unresolved.timeout(const Duration(seconds: 6));
+      expect(polls, 3);
+      expect(chat.awaitingDurableTurnRecovery, isTrue);
+      expect(chat.queuedMessages, ['queued successor']);
+      expect(chat.messages.any((row) => row['content'] == 'partial'), isTrue);
+      expect(delivery.current.state, PreparedTurnState.running);
+      expect(store.deletes, isEmpty);
+      expect(
+        await chat.send(
+          fullText: 'manual successor',
+          model: 'hermes-agent',
+          history: const [],
+        ),
+        isFalse,
+      );
+      expect(posts, 1);
+
+      // Restore only the data that was persisted, not any in-memory run ID.
+      final restored = ActiveChat(
+        compressionRestoreStore: testCompressionRestoreStore(),
+        connection: connection,
+        sessionId: 'session-unresolved',
+        sessionTitle: 'Restored',
+        notifications: null,
+        onTerminal: () {},
+        api: api,
+      );
+      addTearDown(restored.dispose);
+      final persisted = PreparedTurn.fromJson(store.writes.last.toJson());
+      expect(
+        await restored.reconcileAmbiguousTurn(persisted, store),
+        same(persisted),
+      );
+      expect(polls, 6);
+      expect(restored.awaitingDurableTurnRecovery, isTrue);
+      expect(
+        await restored.send(
+          fullText: 'restart successor',
+          model: 'hermes-agent',
+          history: const [],
+        ),
+        isFalse,
+      );
+      expect(posts, 1);
+      expect(store.deletes, isEmpty);
+    },
+  );
+
+  test(
+    'a contiguous stale Dashboard terminal does not complete a successor',
+    () async {
+      final gateway = _AttachmentDesktopGateway();
+      final chat = ActiveChat(
+        compressionRestoreStore: testCompressionRestoreStore(),
+        connection: _conn(id: 'conn-stale-terminal'),
+        sessionId: 'session-stale-terminal',
+        sessionTitle: 'Dashboard turns',
+        notifications: null,
+        onTerminal: () {},
+        desktopGateway: gateway,
+        api: ApiClient(
+          baseUrl: 'http://127.0.0.1:8642',
+          apiKey: 'test-key',
+          httpClient: MockClient((_) async => http.Response('not found', 404)),
+        ),
+      );
+      addTearDown(chat.dispose);
+      Future<bool> send(String text) =>
+          chat.send(fullText: text, model: 'hermes-agent', history: const []);
+      expect(await send('turn A'), isTrue);
+      final aDone = chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.done,
+      );
+      gateway.emitSequenced('message.complete', 10, {'text': 'answer A'});
+      await aDone.timeout(const Duration(seconds: 2));
+      expect(await send('turn B'), isTrue);
+      gateway.emitSequenced('message.complete', 11, {'text': 'late answer A'});
+      await Future<void>.delayed(Duration.zero);
+      expect(chat.isStreaming, isTrue);
+      expect(
+        chat.messages.any((row) => row['content'] == 'late answer A'),
+        isFalse,
+      );
+      final bDone = chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.done,
+      );
+      gateway.emitSequenced('message.start', 12, {});
+      gateway.emitSequenced('message.complete', 13, {'text': 'answer B'});
+      await bDone.timeout(const Duration(seconds: 2));
+      expect(chat.assistantContent, 'answer B');
+    },
+  );
+
+  test('REST idle timeout is a recovery trigger, not a terminal', () async {
     final api = _CapturingRunApi();
     final service = ActiveChatService(
       compressionRestoreStore: testCompressionRestoreStore(),
@@ -2011,11 +2588,88 @@ void main() {
       isTrue,
     );
 
-    expect(api.streamIdleTimeout, isNull);
+    expect(api.streamIdleTimeout, const Duration(seconds: 90));
     expect(chat.isStreaming, isTrue);
     expect(chat.state, isNot(ChatPipelineState.failed));
     expect(_hasAssistantError(chat), isFalse);
   });
+
+  test(
+    'an ambiguous queued REST POST cannot replay or admit the next turn',
+    () async {
+      final firstEvents = Completer<http.Response>();
+      final posts = <Map<String, dynamic>>[];
+      final service = ActiveChatService(
+        compressionRestoreStore: testCompressionRestoreStore(),
+      );
+      addTearDown(service.dispose);
+      final chat = service.attach(
+        connection: _conn(id: 'conn-ambiguous-queue'),
+        sessionId: 'ambiguous-queue',
+        sessionTitle: 'Ambiguous queue',
+        api: ApiClient(
+          baseUrl: 'http://127.0.0.1:8642',
+          apiKey: 'test-key',
+          httpClient: MockClient((request) async {
+            switch (request.url.path) {
+              case '/v1/runs':
+                posts.add(jsonDecode(request.body) as Map<String, dynamic>);
+                return posts.length == 1
+                    ? http.Response('{"run_id":"run-first"}', 202)
+                    : http.Response('invalid 422 acknowledgement', 202);
+              case '/v1/runs/run-first/events':
+                return firstEvents.future;
+              default:
+                return http.Response('not found', 404);
+            }
+          }),
+        ),
+      );
+      expect(
+        await chat.send(
+          fullText: 'first',
+          model: 'hermes-agent',
+          history: const [],
+        ),
+        isTrue,
+      );
+      expect(chat.enqueue('ambiguous'), isTrue);
+      expect(chat.enqueue('successor'), isTrue);
+      final unresolved = chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.error,
+      );
+      firstEvents.complete(
+        http.Response(
+          _sse([
+            {'event': 'run.completed', 'output': 'first done'},
+          ]),
+          200,
+        ),
+      );
+      await unresolved.timeout(const Duration(seconds: 3));
+      expect(chat.awaitingDurableTurnRecovery, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(posts.map((post) => post['input']), ['first', 'ambiguous']);
+      expect(chat.queuedMessages, ['ambiguous', 'successor']);
+      service.release('conn-ambiguous-queue', 'ambiguous-queue');
+      expect(
+        service.attach(
+          connection: _conn(id: 'conn-ambiguous-queue'),
+          sessionId: 'ambiguous-queue',
+          sessionTitle: 'Ambiguous queue',
+        ),
+        same(chat),
+      );
+      expect(
+        await chat.send(
+          fullText: 'manual successor',
+          model: 'hermes-agent',
+          history: const [],
+        ),
+        isFalse,
+      );
+    },
+  );
 
   group('ActiveTurnDelivery — FSM de adjuntos', () {
     const pending = AttachmentDraft(
@@ -2445,7 +3099,7 @@ void main() {
     );
 
     test(
-      'REST persiste managedPath y lo reusa tras un startRun fallido',
+      'REST preserves the managed attachment path when retrying a proven startRun rejection',
       () async {
         final directory = await Directory.systemTemp.createTemp(
           'hermes-attachment-rest-',
@@ -2463,7 +3117,7 @@ void main() {
             runCalls++;
             events.add('rpc:runs');
             expect(request.body, contains('/managed/attachment-rest.pdf'));
-            if (runCalls == 1) return http.Response('test failure', 500);
+            if (runCalls == 1) return http.Response('invalid input', 422);
             return http.Response(jsonEncode({'run_id': 'run-rest'}), 200);
           }
           if (request.method == 'GET' &&
@@ -2512,7 +3166,10 @@ void main() {
           ),
           isFalse,
         );
-        expect(delivery.current.state, PreparedTurnState.ambiguous);
+        expect(
+          delivery.current.state,
+          PreparedTurnState.failedBeforeAcceptance,
+        );
         expect(uploadCalls, 1);
         expect(events.take(5), [
           'persist:submitting:pending',
@@ -2638,6 +3295,7 @@ void main() {
           notifications: null,
           onTerminal: () {},
           bridgeProvisioner: (_, _) async => 'bridge-token',
+          mobileBridgeEnabled: true,
           bridgeClientFactory: ({required baseUrl, required token}) => bridge,
         );
         addTearDown(chat.dispose);
@@ -2714,6 +3372,7 @@ void main() {
         notifications: null,
         onTerminal: () {},
         bridgeProvisioner: (_, _) async => 'bridge-token',
+        mobileBridgeEnabled: true,
         bridgeClientFactory: ({required baseUrl, required token}) => bridge,
       );
       addTearDown(chat.dispose);
@@ -2753,6 +3412,7 @@ void main() {
         notifications: null,
         onTerminal: () {},
         bridgeProvisioner: (_, _) async => 'bridge-token',
+        mobileBridgeEnabled: true,
         bridgeClientFactory: ({required baseUrl, required token}) => bridge,
       );
       addTearDown(chat.dispose);
@@ -5410,15 +6070,19 @@ void main() {
     });
   });
 
-  test('redacta errores de socket persistidos antes de proyectarlos en chat', () {
-    const raw =
-        'ClientException with SocketException: Connection failed '
-        '(OS Error: Network is unreachable, errno = 101)';
-    expect(
-      activeChatStoredErrorUiMessage(raw),
-      'Se perdió la conexión con Hermes. El mensaje no se confirmó; revisa el borrador y reintenta.',
-    );
-  });
+  test(
+    'redacta errores de socket persistidos antes de proyectarlos en chat',
+    () {
+      const raw =
+          'ClientException with SocketException: Connection failed '
+          '(OS Error: Network is unreachable, errno = 101)';
+      expect(
+        activeChatStoredErrorUiMessage(raw),
+        'The connection to Hermes was lost. Your message wasn’t confirmed. '
+        'Check your draft and try again.',
+      );
+    },
+  );
 
   group('activeChatSteerFailureIsSafeToQueue', () {
     test('solo encola rechazos RPC que prueban que steering no existe', () {

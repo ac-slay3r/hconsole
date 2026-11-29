@@ -1,11 +1,9 @@
-// Instalación del agente Hermes local con SEGUIMIENTO EN VIVO.
+// Install the local Hermes agent with live progress.
 //
-// Premium: lanza el instalador en Termux por RUN_COMMAND (silencioso) usando un
-// wrapper que sirve su propio log por localhost (:8643). La app hace polling de
-// ese log y pinta una barra por etapas + el paso actual + un mini-terminal real.
-// Si Termux no permite apps externas (no hay progreso en ~10 s), salta una
-// ventana para activarlo o para lanzarlo en Termux a mano — y el progreso en
-// vivo funciona igual (el wrapper sirve el log se lance como se lance).
+// The app launches the installer in Termux via RUN_COMMAND and polls the
+// wrapper log on localhost (:8643) to show stages and terminal output. If
+// there is no progress after about ten seconds, offer to enable external apps
+// or launch the wrapper manually; either route supports live progress.
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
@@ -32,7 +30,7 @@ import '../../../main.dart';
 import '../../../l10n/app_localizations.dart';
 import '../external_provider_screen.dart';
 
-/// Una etapa de la instalación + las palabras clave que la detectan en el log.
+/// An installation stage and the protocol markers that identify it in the log.
 class _Stage {
   final String label;
   final List<String> keys;
@@ -40,45 +38,45 @@ class _Stage {
 }
 
 const List<_Stage> _stages = [
-  _Stage('Preparando Termux', [
+  _Stage('Preparing Termux', [
     '@@stage preparando',
     'python found',
     'checking termux',
   ]),
-  _Stage('Descargando instalador', ['@@stage descargando']),
-  _Stage('Instalando dependencias', [
+  _Stage('Downloading installer', ['@@stage descargando']),
+  _Stage('Installing dependencies', [
     '@@stage instalando',
     'installing git',
     'installing node',
     'pkg install',
     'node.js',
   ]),
-  _Stage('Clonando el agente', [
+  _Stage('Cloning agent', [
     'cloning into',
     'git clone',
     'receiving objects',
   ]),
-  _Stage('Instalando Python', [
+  _Stage('Installing Python', [
     'collecting ',
     'building wheel',
     'building editable',
     'pip install',
     'installing build dependencies',
   ]),
-  _Stage('Herramientas (npm)', [
+  _Stage('Tools (npm)', [
     'npm ',
     'node_modules',
     'added ',
     'browser tools',
   ]),
-  _Stage('Configurando', [
+  _Stage('Configuring', [
     'skip-setup',
     'setup',
     'configuring',
     'hermes_home',
     'venv',
   ]),
-  _Stage('¡Listo!', [
+  _Stage('Done!', [
     '@@done',
     'hermes_dashboard_ready',
     'installation complete',
@@ -390,7 +388,7 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
         _checking = false;
         _incompatible = true;
         _incompatReason = str.lisIncompatCpu(
-          info.abis.isEmpty ? 'desconocido' : info.abis.join(', '),
+          info.abis.isEmpty ? 'unknown' : info.abis.join(', '),
         );
       });
       return;
@@ -1265,11 +1263,11 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
     final model = _apiModelCtrl.text.trim();
     final key = _apiKeyCtrl.text.trim();
     if (model.isEmpty) {
-      setState(() => _apiError = 'Indica un modelo (p.ej. gpt-4o-mini).');
+      setState(() => _apiError = 'Enter a model (e.g., gpt-4o-mini).');
       return;
     }
     if (key.isEmpty) {
-      setState(() => _apiError = 'La API key es obligatoria.');
+      setState(() => _apiError = Strings.of(context).licApiKeyRequired);
       return;
     }
     setState(() {
@@ -1462,13 +1460,12 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
     );
   }
 
-  /// Copia al portapapeles un volcado de diagnóstico con las últimas líneas del
-  /// log del wrapper.
+  /// Copies diagnostics, including the wrapper log tail, to the clipboard.
   Future<void> _copyLog() async {
     final b = StringBuffer()
-      ..writeln('# Hermes — diagnóstico de instalación local')
-      ..writeln('modo: automático')
-      ..writeln('tiempo: $_elapsedLabel');
+      ..writeln('# Hermes — local installation diagnostics')
+      ..writeln('mode: automatic')
+      ..writeln('elapsed: $_elapsedLabel');
     if (_logTail.isNotEmpty) {
       b
         ..writeln('\n## Log (wrapper)')
@@ -2092,7 +2089,7 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
     final compat = _compatibleModels;
     final ramText = _deviceInfo.known
         ? '${_deviceInfo.totalRamGb.toStringAsFixed(1)} GB'
-        : 'desconocida';
+        : 'unknown';
     final active = _showPathA && _ollamaPhase < 1;
     return GestureDetector(
       onTap: () {
@@ -2229,13 +2226,14 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
     );
   }
 
-  /// Formulario del Camino B: proveedor (API key u OAuth) + modelo → configurar
-  /// y arrancar. Para OAuth muestra un botón de autenticación en vez de API key.
+  /// Configure a provider and model, then start the agent. For OAuth, show an
+  /// authentication button instead of an API key field.
   // ignore: unused_element
   Widget _pathBForm(HermesThemeColors colors) {
+    final s = Strings.of(context);
     final opt = ProviderCatalog.byId(_apiProvider);
     final isOAuth = ProviderCatalog.isOAuth(_apiProvider);
-    final hint = opt?.modelHint ?? 'nombre del modelo';
+    final hint = opt?.modelHint ?? s.licModelHint;
     final busy = _apiConfiguring || _apiAuthenticating;
 
     DropdownMenuItem<String> header(String text) => DropdownMenuItem<String>(
@@ -2269,13 +2267,13 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
           DropdownButtonFormField<String>(
             initialValue: _apiProvider,
             isExpanded: true,
-            decoration: _pathBInputDecoration(colors, 'Proveedor'),
+            decoration: _pathBInputDecoration(colors, s.licProviderLabel),
             dropdownColor: colors.surface,
             style: TextStyle(fontSize: 13, color: colors.textPrimary),
             items: [
               header('API KEY'),
               ...ProviderCatalog.apiKey.map(item),
-              header('OAUTH (NAVEGADOR)'),
+              header(s.licOAuthBrowser.toUpperCase()),
               ...ProviderCatalog.oauth.map(item),
             ],
             onChanged: busy
@@ -2298,7 +2296,7 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
             decoration:
                 _pathBInputDecoration(
                   colors,
-                  isOAuth ? 'Modelo (opcional)' : 'Modelo',
+                  isOAuth ? 'Model (optional)' : s.licModelLabel,
                 ).copyWith(
                   hintText: hint,
                   hintStyle: TextStyle(
@@ -2314,7 +2312,7 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
               enabled: !busy,
               obscureText: !_apiKeyVisible,
               style: TextStyle(fontSize: 13, color: colors.textPrimary),
-              decoration: _pathBInputDecoration(colors, 'API Key').copyWith(
+              decoration: _pathBInputDecoration(colors, s.licApiKeyLabel).copyWith(
                 suffixIcon: IconButton(
                   icon: Icon(
                     _apiKeyVisible
@@ -2353,8 +2351,8 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
           if (isOAuth) ...[
             HermesPrimaryButton(
               label: _apiAuthenticating
-                  ? 'autenticando…'
-                  : 'Autenticar con ${opt?.label ?? _apiProvider}',
+                  ? s.licAuthenticating
+                  : s.licAuthenticateWith(opt?.label ?? _apiProvider),
               icon: Icons.lock_open_rounded,
               onTap: busy ? null : _runApiOAuth,
             ),
@@ -2376,8 +2374,8 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
           ] else
             HermesPrimaryButton(
               label: _apiConfiguring
-                  ? 'configurando…'
-                  : 'Configurar y arrancar',
+                  ? 'Configuring…'
+                  : 'Configure and start',
               icon: Icons.rocket_launch_rounded,
               onTap: busy ? null : _runApiSetup,
             ),
@@ -2708,7 +2706,7 @@ class _LocalInstallScreenState extends State<LocalInstallScreen>
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  _ollamaError ?? 'Error desconocido.',
+                  _ollamaError ?? 'Unknown error.',
                   style: TextStyle(fontSize: 12, color: colors.textSecondary),
                 ),
               ),
@@ -2760,7 +2758,7 @@ class _OllamaInstallNotif {
   static const int _notificationId = 8890;
 
   static Future<void> start(NotificationService? notifications) =>
-      update(notifications, 'Instalando Ollama…');
+      update(notifications, 'Installing Ollama…');
 
   static Future<void> update(
     NotificationService? notifications,

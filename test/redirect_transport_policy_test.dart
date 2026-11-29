@@ -166,6 +166,7 @@ void main() {
         baseUrl: 'http://127.0.0.1:${source.port}',
         token: 'private',
         httpClient: directClient(),
+        mobileBridgeEnabled: true,
       );
       addTearDown(client.close);
       await expectLater(

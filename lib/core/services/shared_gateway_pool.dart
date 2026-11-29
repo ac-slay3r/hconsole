@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../models/connection.dart';
+import 'connection_manager.dart' show DashboardClient, DashboardPoolRevision;
 import 'tui_gateway_client.dart';
 
 /// Conexión Desktop compartida para observadores de solo lectura (inicio,
@@ -56,28 +57,52 @@ class SharedGatewayPool {
     SavedConnection connection, {
     TuiGatewayClient Function(SavedConnection connection)? factory,
   }) {
-    final key = _keyFor(connection);
-    var entry = _entries[key];
-    if (entry == null || entry.client.isClosed) {
-      entry?.linger?.cancel();
-      entry = _PoolEntry(
-        (factory ?? this.factory ?? TuiGatewayClient.new)(connection),
+    final id = connection.id;
+    final revision = DashboardPoolRevision.capture(connection);
+    final dashboardBase = DashboardClient.baseForConnection(connection);
+    final identity = (
+      dashboardBase: dashboardBase,
+      dashboardAuth: connection.dashboardAuthMode,
+      gatewayBase: connection.baseUrl,
+      gatewayKey: connection.apiKey,
+      kind: connection.kind,
+      readOnly: connection.readOnly,
+    );
+    var entry = _entries[id];
+    if (entry == null || entry.identity != identity || entry.client.isClosed) {
+      if (entry != null) unawaited(_retire(id, entry));
+      final clientFactory = factory ?? this.factory;
+      final dashboard = clientFactory == null
+          ? DashboardClient.lazy(connection, poolRevision: revision)
+          : null;
+      final client =
+          clientFactory?.call(connection) ??
+          TuiGatewayClient(
+            connection.copyWith(dashboardUrl: dashboardBase),
+            dashboard: dashboard,
+          );
+      late final _PoolEntry created;
+      void invalidate() => unawaited(_retire(id, created));
+      entry = created = _PoolEntry(
+        identity,
+        client,
+        dashboard,
+        revision,
+        invalidate,
       );
-      _entries[key] = entry;
+      _entries[id] = entry;
+      revision.addInvalidationListener(invalidate);
     }
     entry.linger?.cancel();
     entry.linger = null;
     entry.refs++;
-    return SharedGatewayLease._(this, key, entry);
+    return SharedGatewayLease._(this, id, entry);
   }
 
   void _release(String key, _PoolEntry entry) {
     entry.refs--;
     if (entry.refs > 0) return;
-    if (!identical(_entries[key], entry)) {
-      unawaited(entry.client.close());
-      return;
-    }
+    if (!identical(_entries[key], entry)) return;
     entry.linger?.cancel();
     final wait = _effectiveLinger;
     if (wait <= Duration.zero) {
@@ -88,11 +113,18 @@ class SharedGatewayPool {
   }
 
   void _closeEntry(String key, _PoolEntry entry) {
+    if (entry.refs > 0 || !identical(_entries[key], entry)) return;
+    unawaited(_retire(key, entry));
+  }
+
+  Future<void> _retire(String key, _PoolEntry entry) {
+    if (!identical(_entries[key], entry)) return Future<void>.value();
+    _entries.remove(key);
+    entry.revision.removeInvalidationListener(entry.invalidate);
     entry.linger?.cancel();
     entry.linger = null;
-    if (entry.refs > 0) return;
-    if (identical(_entries[key], entry)) _entries.remove(key);
-    unawaited(entry.client.close());
+    entry.dashboard?.close();
+    return entry.client.close();
   }
 
   /// Cierra ya los sockets sin préstamo (los que solo estaban en linger).
@@ -115,25 +147,27 @@ class SharedGatewayPool {
 
   /// Cierra todo (fin del isolate o tests).
   Future<void> closeAll() async {
-    final entries = _entries.values.toList();
-    _entries.clear();
-    for (final entry in entries) {
-      entry.linger?.cancel();
-      entry.linger = null;
-    }
-    await Future.wait([for (final e in entries) e.client.close()]);
+    await Future.wait([
+      for (final entry in _entries.entries.toList())
+        _retire(entry.key, entry.value),
+    ]);
   }
-
-  /// La identidad incluye todo lo que cambia el destino o las credenciales:
-  /// una conexión editada nunca reutiliza el socket anterior.
-  static String _keyFor(SavedConnection c) =>
-      Object.hash(c.id, c.baseUrl, c.apiKey, c.kind, c.readOnly).toString();
 }
 
 class _PoolEntry {
-  _PoolEntry(this.client);
+  _PoolEntry(
+    this.identity,
+    this.client,
+    this.dashboard,
+    this.revision,
+    this.invalidate,
+  );
 
+  final Object identity;
   final TuiGatewayClient client;
+  final DashboardClient? dashboard;
+  final DashboardPoolRevision revision;
+  final VoidCallback invalidate;
   int refs = 0;
   Timer? linger;
 }

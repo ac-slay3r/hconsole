@@ -12,6 +12,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../l10n/app_localizations.dart';
+import '../config/build_features.dart';
 import '../utils/transport_privacy.dart';
 import '../utils/private_http_client.dart';
 import 'connection_manager.dart';
@@ -163,7 +164,7 @@ class ServerCapabilities {
         endpoints: (json['endpoints'] as Map?)?.cast<String, dynamic>() ?? {},
       );
     } catch (_) {
-      debugPrint('[diagnostics] respuesta de capacidades inválida');
+      debugPrint('[diagnostics] invalid capabilities response');
       return null;
     }
   }
@@ -266,7 +267,7 @@ class DiagnosticsReport {
         '${r.localizedDetail(s).isNotEmpty ? ' — ${r.localizedDetail(s)}' : ''}',
       );
     }
-    b.writeln('\n[bridge]');
+    if (bridge.isNotEmpty) b.writeln('\n[bridge]');
     for (final r in bridge) {
       b.writeln(
         '  ${r.localizedName(s)}: ${r.status.localizedLabel(s)}'
@@ -292,10 +293,13 @@ class DiagnosticsReport {
 
 class ConnectionDiagnostics {
   final http.Client _http;
+  final bool mobileBridgeEnabled;
   static const _kTimeout = Duration(seconds: 8);
 
-  ConnectionDiagnostics({http.Client? httpClient})
-    : _http = PrivateHttpClient(httpClient ?? http.Client());
+  ConnectionDiagnostics({
+    http.Client? httpClient,
+    this.mobileBridgeEnabled = kMobileBridgeEnabled,
+  }) : _http = PrivateHttpClient(httpClient ?? http.Client());
 
   void close() => _http.close();
 
@@ -343,13 +347,13 @@ class ConnectionDiagnostics {
       return ProbeResult(
         name: name,
         status: ProbeStatus.timeout,
-        detail: 'sin respuesta en ${_kTimeout.inSeconds}s',
+        detail: 'No response within ${_kTimeout.inSeconds}s',
       );
     } on HandshakeException catch (e) {
       return ProbeResult(
         name: name,
         status: ProbeStatus.tlsError,
-        detail: 'certificado TLS inválido: ${e.message}',
+        detail: 'Invalid TLS certificate: ${e.message}',
       );
     } on SocketException catch (e) {
       final msg = e.message.toLowerCase();
@@ -359,14 +363,14 @@ class ConnectionDiagnostics {
         return ProbeResult(
           name: name,
           status: ProbeStatus.dnsError,
-          detail: 'el host no se resuelve',
+          detail: 'Could not resolve the host',
         );
       }
       if (msg.contains('refused') || os.contains('refused')) {
         return ProbeResult(
           name: name,
           status: ProbeStatus.refused,
-          detail: 'conexión rechazada (¿puerto correcto?)',
+          detail: 'Connection refused (check the port)',
         );
       }
       return ProbeResult(
@@ -416,7 +420,7 @@ class ConnectionDiagnostics {
         version = data['version'] as String?;
       } catch (e) {
         debugPrint(
-          '[diagnostics] excepción silenciada (se ignora sin más): $e',
+          '[diagnostics] ignored exception while reading Gateway version: $e',
         );
       }
     }
@@ -548,7 +552,7 @@ class ConnectionDiagnostics {
           status: authError != null && authError.contains('login')
               ? ProbeStatus.authRequired
               : ProbeStatus.authInvalid,
-          detail: authError ?? 'revisa el usuario y la contraseña',
+          detail: authError ?? 'Check the username and password',
         ),
       );
       return results;
@@ -588,6 +592,7 @@ class ConnectionDiagnostics {
     SavedConnection conn,
     DashboardSecrets secrets, {
     String profile = '',
+    bool includeLegacyBridge = false,
     String? bridgeUrl,
     String? bridgeToken,
   }) async {
@@ -596,11 +601,13 @@ class ConnectionDiagnostics {
       profile: profile,
     );
     final dash = await probeDashboard(conn, secrets, profile: profile);
-    final bridge = await probeBridge(
-      conn,
-      bridgeUrl: bridgeUrl,
-      bridgeToken: bridgeToken,
-    );
+    final bridge = includeLegacyBridge
+        ? await probeBridge(
+            conn,
+            bridgeUrl: bridgeUrl,
+            bridgeToken: bridgeToken,
+          )
+        : const <ProbeResult>[];
     final matrix = buildMatrix(gw, dash, version, serverCaps: serverCaps);
     return DiagnosticsReport(
       gateway: gw,
@@ -624,6 +631,7 @@ class ConnectionDiagnostics {
     String? bridgeUrl,
     String? bridgeToken,
   }) async {
+    if (!mobileBridgeEnabled) return const [];
     final configuredUrl = bridgeUrl?.trim() ?? '';
     final base = TransportPrivacy.requireAllowed(
       configuredUrl.isEmpty ? conn.derivedBridgeUrl : configuredUrl,
@@ -695,9 +703,22 @@ class ConnectionDiagnostics {
               : gwSessions.status == ProbeStatus.authInvalid
               ? CapState.no
               : CapState.unknown);
-    final dashboardAuthValid = dashAuth == null
-        ? CapState.unknown
-        : (dashAuth.status == ProbeStatus.ok ? CapState.yes : CapState.no);
+    // Constructing auth headers (or obtaining a login cookie) does not prove
+    // that Dashboard accepts them on any protected read.
+    final protectedReads = dash.where(
+      (result) => result.name != 'status' && result.name != 'auth',
+    );
+    final dashboardAuthValid = switch (dashAuth?.status) {
+      null => CapState.unknown,
+      ProbeStatus.ok
+          when protectedReads.any((r) => r.status == ProbeStatus.ok) =>
+        CapState.yes,
+      ProbeStatus.ok
+          when protectedReads.any((r) => r.status == ProbeStatus.authInvalid) =>
+        CapState.no,
+      ProbeStatus.ok => CapState.unknown,
+      _ => CapState.no,
+    };
 
     // Compatibilidad 0.16.x: sesiones, cron y modelos conservan la inferencia
     // histórica. Versiones nuevas declaran skills/plugins en capabilities.

@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'bridge_client.dart';
+import '../config/build_features.dart';
 import 'bridge_endpoint_resolver.dart';
 import 'connection_manager.dart';
 import 'secure_storage.dart';
@@ -83,8 +84,13 @@ abstract interface class BridgeManagerContract {
 class BridgeManager implements BridgeManagerContract {
   final SecureStorage _secure;
   final ConnectionManager _connections;
+  final bool mobileBridgeEnabled;
 
-  BridgeManager(this._secure, this._connections);
+  BridgeManager(
+    this._secure,
+    this._connections, {
+    this.mobileBridgeEnabled = kMobileBridgeEnabled,
+  });
 
   SavedConnection? _conn(String id) {
     for (final c in _connections.getConnections()) {
@@ -98,6 +104,7 @@ class BridgeManager implements BridgeManagerContract {
   Future<({String url, bool derived})?> effectiveUrl(
     String connectionId,
   ) async {
+    if (!mobileBridgeEnabled) return null;
     final stored = await _secure.readBridge(connectionId, 'url');
     if (stored != null && stored.trim().isNotEmpty) {
       return (url: stored.trim(), derived: false);
@@ -110,21 +117,36 @@ class BridgeManager implements BridgeManagerContract {
 
   /// URL que se derivaría del host del gateway (sin mirar lo guardado).
   String? derivedUrlFor(String connectionId) {
+    if (!mobileBridgeEnabled) return null;
     final conn = _conn(connectionId);
     return conn == null ? null : BridgeEndpointResolver.resolve(conn).url;
   }
 
-  Future<String?> token(String connectionId) =>
-      _secure.readBridge(connectionId, 'token');
+  Future<String?> token(String connectionId) async =>
+      mobileBridgeEnabled ? _secure.readBridge(connectionId, 'token') : null;
 
   /// Sondea el bridge: corre / necesita token / auth inválido / capacidades.
   @override
   Future<BridgeState> probe(String connectionId) async {
+    if (!mobileBridgeEnabled) {
+      return const BridgeState(
+        status: BridgeStatus.notConfigured,
+        url: '',
+        urlIsDerived: false,
+        hasToken: false,
+        caps: BridgeCapabilities.offline,
+        errorDetail: mobileBridgeUnavailableMessage,
+      );
+    }
     final eu = await effectiveUrl(connectionId);
     if (eu == null) return BridgeState.unknown;
     final tok = await token(connectionId);
     final hasToken = tok != null && tok.isNotEmpty;
-    final client = BridgeClient(baseUrl: eu.url, token: tok ?? '');
+    final client = BridgeClient(
+      baseUrl: eu.url,
+      token: tok ?? '',
+      mobileBridgeEnabled: mobileBridgeEnabled,
+    );
     try {
       final h = await client.healthDiagnose();
       if (!h.ok) {
@@ -171,6 +193,12 @@ class BridgeManager implements BridgeManagerContract {
   /// autenticación. Guarda el token y devuelve true si tiene éxito.
   @override
   Future<BridgeProvisionResult> provision(String connectionId) async {
+    if (!mobileBridgeEnabled) {
+      return const BridgeProvisionResult.failure(
+        BridgeProvisionFailure.provisionDisabled,
+        safeDetail: mobileBridgeUnavailableMessage,
+      );
+    }
     final conn = _conn(connectionId);
     if (conn == null) {
       return const BridgeProvisionResult.failure(
@@ -203,6 +231,7 @@ class BridgeManager implements BridgeManagerContract {
       eu.url,
       conn.apiKey.trim(),
       allowEmptyGatewayKey: isLocal,
+      mobileBridgeEnabled: mobileBridgeEnabled,
     );
     if (!result.ok) return result;
     try {
@@ -229,7 +258,11 @@ class BridgeManager implements BridgeManagerContract {
     final eu = await effectiveUrl(connectionId);
     final tok = await token(connectionId);
     if (eu == null || tok == null || tok.isEmpty) return null;
-    return BridgeClient(baseUrl: eu.url, token: tok);
+    return BridgeClient(
+      baseUrl: eu.url,
+      token: tok,
+      mobileBridgeEnabled: mobileBridgeEnabled,
+    );
   }
 
   /// Guarda el token (y opcionalmente una URL manual que sobreescribe la
@@ -239,6 +272,9 @@ class BridgeManager implements BridgeManagerContract {
     required String token,
     String? urlOverride,
   }) async {
+    if (!mobileBridgeEnabled) {
+      throw UnsupportedError(mobileBridgeUnavailableMessage);
+    }
     await _secure.writeBridge(connectionId, 'token', token.trim());
     final override = urlOverride?.trim() ?? '';
     if (override.isEmpty) {

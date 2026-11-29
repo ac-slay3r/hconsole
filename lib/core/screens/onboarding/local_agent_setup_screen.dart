@@ -1,15 +1,11 @@
-// Configuración del agente Hermes local en este Android.
+// Configure a local Hermes agent on this Android device.
 //
-// Dos caminos honestos:
-//   • Runtime local (recomendado): agente Hermes completo, CONTROLABLE desde la
-//     Consola (Gateway :8642 / Dashboard :9119 en localhost). Instalación
-//     guiada (instalar runtime si falta → lanzar instalador → autodetección →
-//     conectar). Fallback de pairing manual (pegar URL/token).
-//   • App Hermes Agent (simple): instalar/abrir la app de F-Droid; se usa por su
-//     cuenta (no controlable desde la Consola, sin API inter-app).
+//   • Local runtime: manage Hermes from the console using the local Gateway
+//     (:8642) and Dashboard (:9119). Guided installation can detect the agent,
+//     or users can manually enter the pairing URL and token.
+//   • Standalone Hermes Agent: open the F-Droid app independently of the console.
 //
-// Nada se instala/ejecuta sin acción del usuario. Sin inventar puertos: el único
-// endpoint local usado es el Gateway documentado 127.0.0.1:8642.
+// Install or run only when the user takes action.
 import 'package:flutter/material.dart';
 
 import '../../../l10n/app_localizations.dart';
@@ -63,9 +59,8 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
-    // Al volver (p.ej. de arrancar el agente en Termux la primera vez) se
-    // re-sondea: un agente que arrancó tras abrir esta pantalla se detecta
-    // solo, sin obligar a salir y entrar de nuevo.
+    // Probe again on resume so a newly started agent is detected without
+    // leaving and reopening this screen.
     if (state == AppLifecycleState.resumed && !_busy) _refresh();
   }
 
@@ -73,14 +68,10 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     final t = await _termux.status();
     final installed = await _termux.isTermuxInstalled();
     if (!mounted) return;
-    // Con Termux presente pero el agente sin responder (estados `installed` o
-    // `needsSetup`), la VERDAD la da la sonda del FS de Termux, NO el marcador
-    // persistido: éste puede quedar obsoleto si el usuario desinstaló Hermes por
-    // fuera de la app (entonces el marcador decía «instalado» → «Arrancar» un
-    // agente inexistente que nunca respondía). Sondeamos SIEMPRE en ese caso,
-    // mostrando «Comprobando…» para no parpadear, y corregimos el marcador en
-    // AMBOS sentidos. Sólo si la sonda es inconcluyente (null: sin
-    // allow-external-apps / timeout) conservamos el marcador como mejor pista.
+    // If Termux is present but Hermes does not respond, probe its filesystem.
+    // This catches installs and uninstalls made outside the app. Show a
+    // checking state and update the saved flag in either direction; keep it
+    // only when the probe is inconclusive (permission unavailable or timeout).
     final needsProbe = (t == AgentRuntimeStatus.installed ||
             t == AgentRuntimeStatus.needsSetup) &&
         !_busy;
@@ -91,9 +82,8 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
       _installRunning = false;
     });
     if (!needsProbe) return;
-    // ¿Hay una instalación EN CURSO ahora mismo? Entonces no sondeamos el FS ni
-    // ofrecemos arrancar/instalar (el agente está a-medias): mostramos «Ver
-    // progreso» para RETOMAR la instalación, que se reanuda sola al reabrirse.
+    // During installation, offer to view progress instead of probing the
+    // filesystem or offering another install or start.
     final installing = await _termux.isInstallRunning();
     if (!mounted) return;
     if (installing) {
@@ -110,7 +100,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     } else if (probed == false) {
       await AgentRuntimeConsts.setAgentInstalled(false);
     }
-    // probed == null → no tocamos el marcador (sonda no concluyente).
+    // probed == null means the probe was inconclusive; keep the saved flag.
     final resolved = await _termux.status();
     if (!mounted) return;
     setState(() {
@@ -129,12 +119,10 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     }
   }
 
-  /// Arranca un agente ya instalado en Termux y conecta en cuanto responde.
+  /// Starts an installed agent in Termux and connects when it responds.
   ///
-  /// La app no puede leer el sistema de archivos de Termux, así que no sabe si
-  /// Hermes está instalado-pero-parado o no instalado: ambos casos caen en
-  /// `needsSetup`. Arrancar es inofensivo — si no estuviera instalado, el
-  /// comando falla y :9119 nunca responde, y caemos a ofrecer la instalación.
+  /// If Hermes is missing, the start command fails and :9119 never responds;
+  /// fall back to offering installation.
   Future<void> _startAndConnect() async {
     setState(() {
       _busy = true;
@@ -142,7 +130,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     });
     try {
       await _termux.startAgent();
-      // El dashboard + gateway (Python en frío) puede tardar; sondeamos hasta 45s.
+      // Give the Dashboard and Gateway up to 45 seconds for a cold start.
       final deadline = DateTime.now().add(const Duration(seconds: 45));
       var up = false;
       while (DateTime.now().isBefore(deadline)) {
@@ -161,7 +149,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
         if (mounted) Navigator.pop(context, true);
         return;
       }
-      // No respondió: probablemente no está instalado. Ofrecer la instalación.
+      // No response: offer installation in case the agent is missing.
       await _refresh();
       if (!mounted) return;
       HermesNotice.of(context).showSnackBar(
@@ -181,7 +169,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     }
   }
 
-  /// Instala el runtime local; si no hay tienda disponible, lo dice y da el enlace.
+  /// Installs the local runtime or shows the link if no store is available.
   Future<void> _installTermux() async {
     final ok = await _termux.installTermux();
     if (ok || !mounted) return;
@@ -226,7 +214,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     );
   }
 
-  /// Abre la instalación con seguimiento en vivo (barra por etapas + log).
+  /// Opens the installer with progress by stage and a live log.
   void _openInstaller() {
     Navigator.of(context)
         .push(
@@ -241,22 +229,19 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
 
   Future<void> _manualPairing() async {
     final str = Strings.of(context);
-    // Draft SIN identidad: se pasa como `prefill` (no `initial`) para que el
-    // editor sea un alta de verdad — id UUID real al guardar y token
-    // obligatorio; con `initial` se guardaba una conexión con id '' en
-    // ConnectionManager y Keystore (spec 028 A-005).
+    // Pass the unsaved draft as `prefill`, not `initial`, so the editor
+    // requires a token and saves it with a real UUID (spec 028 A-005).
     final draft = SavedConnection(
       id: '',
       label: str.lasConnectionLabel,
       host: AgentRuntimeConsts.localHost,
-      // El agente local sirve toda su API (chat/sesiones/estado) en el dashboard
-      // :9119; el gateway :8642 es de mensajería y no expone HTTP.
+      // The manual pairing draft uses the local Dashboard port.
       port: AgentRuntimeConsts.localDashboardPort,
       apiKey: '',
       dashboardUrl:
           'http://${AgentRuntimeConsts.localHost}:${AgentRuntimeConsts.localDashboardPort}',
       kind: InstanceKind.localhost,
-      // Servicios en este mismo dispositivo: no reescribir 127.0.0.1→10.0.2.2.
+      // Keep 127.0.0.1 for on-device services; do not rewrite it to 10.0.2.2.
       onDeviceLoopback: true,
     );
     final saved = await Navigator.of(context).push<bool>(
@@ -310,7 +295,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
     );
   }
 
-  // ── Tarjeta del agente local controlable ─────────────────────────────
+  // ── Managed local agent card ─────────────────────────────────────────
   Widget _termuxCard(HermesThemeColors colors) {
     final status = _termuxStatus;
     final str = Strings.of(context);
@@ -327,7 +312,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
           : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Detección del runtime local, siempre visible.
+                // Always show local runtime detection.
                 _statusLine(
                   colors,
                   _termuxInstalled,
@@ -337,7 +322,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                 ),
                 const SizedBox(height: 12),
                 if (status == AgentRuntimeStatus.ready) ...[
-                  // Agente vivo en :9119 → SÓLO conectar.
+                  // The agent is running; offer to connect.
                   _statusLine(colors, true, str.lasAgentDetected),
                   const SizedBox(height: 12),
                   HermesPrimaryButton(
@@ -346,9 +331,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                     onTap: _busy ? null : _connectDetected,
                   ),
                 ] else if (_installRunning) ...[
-                  // Hay una instalación en curso (el wrapper sigue vivo). No
-                  // sondeamos ni ofrecemos arrancar/instalar: dejamos RETOMAR el
-                  // seguimiento (la pantalla de instalación se reanuda sola).
+                  // The wrapper is still running. Offer to resume progress.
                   Text(
                     str.lasInstalling,
                     style: TextStyle(
@@ -364,9 +347,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                     onTap: _busy ? null : _openInstaller,
                   ),
                 ] else if (_probing) ...[
-                  // Sondeando el FS de Termux (instalado real vs ausente): no
-                  // mostramos «Arrancar» NI «Instalar» hasta tener la verdad, para
-                  // no mandar a arrancar un agente que el usuario ya desinstaló.
+                  // Wait for the filesystem probe before offering start or install.
                   Row(
                     children: [
                       SizedBox(
@@ -390,8 +371,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                     ],
                   ),
                 ] else if (status == AgentRuntimeStatus.installed) ...[
-                  // Agente REALMENTE instalado (sonda confirmó el venv) pero
-                  // parado → SÓLO arrancar y conectar. No se ofrece instalar.
+                  // The agent is installed but stopped; offer to start it.
                   Text(
                     str.lasStartInstalledBody,
                     style: TextStyle(
@@ -418,8 +398,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                     ),
                   ],
                 ] else if (status == AgentRuntimeStatus.needsSetup) ...[
-                  // Termux presente y la sonda confirmó que el agente NO está
-                  // instalado (o no pudo sondear) → SÓLO instalar.
+                  // Termux is present and no agent installation was detected.
                   Text(
                     str.lasInstallAgentBody,
                     style: TextStyle(
@@ -435,7 +414,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                     onTap: _busy ? null : _openInstaller,
                   ),
                 ] else ...[
-                  // notInstalled = falta el runtime Termux → instalarlo primero.
+                  // Install the Termux runtime first when it is missing.
                   Text(
                     str.lasNeedRuntimeBody,
                     style: TextStyle(
@@ -458,9 +437,7 @@ class _LocalAgentSetupScreenState extends State<LocalAgentSetupScreen>
                     ),
                   ),
                 ],
-                // «Desinstalar» sólo tiene sentido si el agente EXISTE
-                // (corriendo o instalado-parado); nunca si no hay nada que quitar
-                // ni mientras aún se está comprobando.
+                // Offer uninstall only when the agent is known to be installed.
                 if (!_probing &&
                     !_installRunning &&
                     (status == AgentRuntimeStatus.ready ||

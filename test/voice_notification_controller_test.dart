@@ -25,8 +25,7 @@ class _FakeVoicePlatform implements VoicePlatformNotifier {
 }
 
 void main() {
-  // Los textos se localizan leyendo `app_locale` de SharedPreferences (i18n
-  // seguro en 2º plano). Fijamos español para aserciones estables.
+  // A legacy Spanish preference must not change the release notification copy.
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({'app_locale': 'es'}));
 
@@ -46,13 +45,13 @@ void main() {
         await c.showError();
 
         expect(fake.posts.map((p) => p.body).toList(), [
-          'Escuchando…',
-          'Transcribiendo…',
-          'Pensando…',
-          'Ejecutando una herramienta…',
-          'Necesita aprobación',
-          'Hablando…',
-          'Error en modo voz',
+          'Listening…',
+          'Transcribing…',
+          'Thinking…',
+          'Running a tool…',
+          'Needs approval',
+          'Speaking…',
+          'Voice mode error',
         ]);
         // Siempre la MISMA notificación (mismo id ⇒ se actualiza en sitio).
         expect(

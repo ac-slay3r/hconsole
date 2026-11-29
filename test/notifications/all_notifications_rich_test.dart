@@ -192,11 +192,11 @@ void main() {
     expect(withBot['accent'], RichAccent.failed);
     expect(
       [for (final a in withBot['actions'] as List) (a as Map)['label']],
-      ['Abrir tarea'],
+      ['Open task'],
     );
   });
 
-  test('cron ok: one human line, green, Ver resultado', () async {
+  test('cron ok: one human line, green, View result', () async {
     final (s, sink) = await service();
     await s.cronFinished(
       title: 'QA aviso Console 2',
@@ -207,23 +207,23 @@ void main() {
       jobId: 'q',
     );
     final card = sink.posts.single;
-    // The job is the conversation; "Tareas programadas" speaks with >_.
+    // The job is the conversation; "Scheduled tasks" speaks with >_.
     expect(card['title'], 'QA aviso Console 2');
     expect(card['conversationTitle'], 'QA aviso Console 2');
-    expect(card['text'], 'Terminada · QA aviso Console 2');
+    expect(card['text'], 'Done · QA aviso Console 2');
     final msg = (card['messages'] as List).single as Map;
-    expect(msg['senderName'], 'Tareas programadas');
+    expect(msg['senderName'], 'Scheduled tasks');
     expect(msg['iconPath'] as String, contains('glyph_'));
     expect(card['shortcutIconPath'] as String, contains('glyph_'));
     expect(card['conversationId'], isNot('hermes-run-hermes'));
     expect(card['accent'], RichAccent.done);
     expect(
       [for (final a in card['actions'] as List) (a as Map)['label']],
-      ['Ver resultado'],
+      ['View result'],
     );
   });
 
-  test('kanban done without assignee: task title, Tareas + glyph', () async {
+  test('kanban done without assignee: task title, Tasks + glyph', () async {
     final (s, sink) = await service();
     await s.kanbanTransition(
       connId: 'c1',
@@ -233,13 +233,13 @@ void main() {
     );
     final card = sink.posts.single;
     expect(card['title'], 'QA aviso kanban done');
-    expect(card['text'], 'Terminada · QA aviso kanban done');
+    expect(card['text'], 'Done · QA aviso kanban done');
     final msg = (card['messages'] as List).single as Map;
-    expect(msg['senderName'], 'Tareas');
+    expect(msg['senderName'], 'Tasks');
     expect(msg['iconPath'] as String, contains('glyph_'));
     expect(
       [for (final a in card['actions'] as List) (a as Map)['label']],
-      ['Abrir tarea'],
+      ['Open task'],
     );
     // One conversation per task, never one shared "Hermes" thread.
     await s.kanbanTransition(

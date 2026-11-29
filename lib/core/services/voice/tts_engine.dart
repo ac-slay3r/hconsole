@@ -701,7 +701,7 @@ class HermesServerTtsEngine implements TtsEngine, PrewarmableTts {
       (match.group(2) ?? '').replaceAll(RegExp(r'\s+'), ''),
     );
     if (bytes.isEmpty) {
-      throw Exception('El servidor devolvió audio vacío.');
+      throw Exception('The server returned empty audio.');
     }
     return _HermesPreparedAudio(bytes, mime);
   }
@@ -1096,8 +1096,8 @@ class OnDeviceNeuralTtsEngine implements TtsEngine, PrewarmableTts {
       // una operación todavía vigente puede activar el fallback.
       if (_operations.isCurrent(operation) && !producedAudio) {
         debugPrint(
-          '[hermes-tts] voz neural sin audio audible '
-          '(modelo/espeak-ng-data incompleto) → fallback al TTS del sistema',
+          '[hermes-tts] neural voice produced no audible output '
+          '(incomplete model or espeak-ng-data); falling back to system TTS',
         );
         throw Exception(
           'On-device TTS produced no audio (voice model may be incomplete).',

@@ -790,7 +790,7 @@ class AttachmentUploader {
     try {
       await dash.apiPost('files/mkdir', body: {'path': dir});
     } catch (e) {
-      debugPrint('[attachment] excepción silenciada (se ignora sin más): $e');
+      debugPrint('[attachment] ignored exception: $e');
     }
     _uploadDirs[dash.baseUrl] = dir;
     return dir;
@@ -804,7 +804,7 @@ class AttachmentUploader {
       final home = (status['hermes_home'] ?? '').toString();
       if (home.startsWith('/')) return home;
     } catch (e) {
-      debugPrint('[attachment] excepción silenciada (se ignora sin más): $e');
+      debugPrint('[attachment] ignored exception: $e');
     }
     return '/tmp';
   }

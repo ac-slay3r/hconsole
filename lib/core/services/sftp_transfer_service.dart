@@ -288,14 +288,14 @@ class SftpTransferService {
   }
 
   String _verb(TransferDirection d) =>
-      d == TransferDirection.download ? 'Descargando' : 'Subiendo';
+      d == TransferDirection.download ? 'Downloading' : 'Uploading';
 
   Future<void> _progressNotif(int id, SftpTransfer t) async {
     final pct = t.fraction == null ? null : (t.fraction! * 100).round();
     await _notif?.transferProgress(
       id: id,
       title: '${_verb(t.direction)} ${t.name}',
-      body: pct == null ? 'En curso…' : '$pct%',
+      body: pct == null ? 'In progress…' : '$pct%',
       progress: pct ?? 0,
       max: 100,
       indeterminate: t.fraction == null,
@@ -305,12 +305,12 @@ class SftpTransferService {
   Future<void> _doneNotif(int id, SftpTransfer t) async {
     final ok = t.status == TransferStatus.done;
     final verb = t.direction == TransferDirection.download
-        ? (ok ? 'Descargado' : 'Falló la descarga')
-        : (ok ? 'Subido' : 'Falló la subida');
+        ? (ok ? 'Downloaded' : 'Download failed')
+        : (ok ? 'Uploaded' : 'Upload failed');
     await _notif?.transferDone(
       id: id,
       title: '$verb · ${t.name}',
-      body: ok ? (t.localPath ?? 'Completado') : (t.error ?? 'Error'),
+      body: ok ? (t.localPath ?? 'Completed') : (t.error ?? 'Error'),
       ok: ok,
     );
   }

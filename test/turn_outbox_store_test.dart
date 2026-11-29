@@ -155,6 +155,106 @@ void main() {
     },
   );
 
+  test(
+    'the REST receipt survives a fresh outbox reader and stays owner scoped',
+    () async {
+      final receipt = PreparedRestRunReceipt.tryCreate(
+        runId: 'server-run-a',
+        gatewayBase: 'https://gateway.example/Base',
+        serverSessionId: 'stored-a',
+      )!;
+      final accepted = turn(queued: true, queueOrder: 9, profile: 'ops')
+          .copyWith(
+            state: PreparedTurnState.accepted,
+            transport: PreparedTurnTransport.rest,
+            restRunReceipt: receipt,
+          );
+      await TurnOutboxStore().save(accepted);
+      TurnOutboxStore.resetSerializationForTesting();
+      final reader = TurnOutboxStore();
+      expect(
+        await reader.loadAllForChat('c1', 's1', profile: 'default'),
+        isEmpty,
+      );
+      final restored = (await reader.loadAllForChat(
+        'c1',
+        's1',
+        profile: 'ops',
+      )).single;
+      expect(restored.state, PreparedTurnState.accepted);
+      expect(restored.queueOrder, 9);
+      expect(restored.restRunReceipt?.toJson(), receipt.toJson());
+      expect((await SharedPreferences.getInstance()).getKeys(), isEmpty);
+    },
+  );
+
+  test(
+    'stale composer cleanup cannot delete an unresolved REST attempt',
+    () async {
+      final store = TurnOutboxStore();
+      final draft = turn();
+      final submitting = draft.copyWith(
+        transport: PreparedTurnTransport.rest,
+        state: PreparedTurnState.submitting,
+      );
+      await store.save(submitting);
+      await expectLater(store.delete(draft), throwsStateError);
+      final remaining = (await store.loadAllForChat(
+        'c1',
+        's1',
+        profile: 'default',
+      )).single;
+      expect(remaining.state, PreparedTurnState.ambiguous);
+      final terminal = remaining.copyWith(state: PreparedTurnState.terminal);
+      await store.save(terminal);
+      await store.delete(terminal);
+      expect(
+        await store.loadAllForChat('c1', 's1', profile: 'default'),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'a composer draft cannot hide or replace an unresolved REST attempt',
+    () async {
+      final store = TurnOutboxStore();
+      final started = turn(id: 'a-rest').copyWith(
+        transport: PreparedTurnTransport.rest,
+        state: PreparedTurnState.submitting,
+      );
+      final shadowingDraft = turn(id: 'z-existing-draft');
+      await store.save(shadowingDraft);
+      await store.save(started);
+      await expectLater(store.save(turn(id: 'new-draft')), throwsStateError);
+      await expectLater(store.save(turn(id: 'a-rest')), throwsStateError);
+      await expectLater(
+        store.save(
+          shadowingDraft.copyWith(
+            transport: PreparedTurnTransport.desktop,
+            state: PreparedTurnState.submitting,
+          ),
+        ),
+        throwsStateError,
+      );
+      await store.save(turn(id: 'queued', queued: true, queueOrder: 1));
+      await store.save(turn(id: 'other-profile', profile: 'ops'));
+      final restored = await store.loadAllForChat(
+        'c1',
+        's1',
+        profile: 'default',
+      );
+      expect(
+        restored.where((turn) => !turn.queued).last.clientTurnId,
+        'a-rest',
+      );
+      expect(
+        restored.where((turn) => turn.queued).single.clientTurnId,
+        'queued',
+      );
+    },
+  );
+
   test('guarda cifrado y aísla por conexión y sesión', () async {
     final store = TurnOutboxStore();
     await Future.wait([

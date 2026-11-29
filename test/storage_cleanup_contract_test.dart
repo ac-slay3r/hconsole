@@ -77,6 +77,7 @@ void main() {
       await http.runWithClient(
         () async {
           final service = ActiveChatService(
+            mobileBridgeEnabled: true,
             compressionRestoreStore: testCompressionRestoreStore(),
           );
           addTearDown(service.dispose);
@@ -420,6 +421,7 @@ void main() {
           notifications: null,
           onTerminal: () {},
           compressionRestoreStore: testCompressionRestoreStore(),
+          mobileBridgeEnabled: true,
           bridgeProvisioner: (_, _) async => 'fixture',
           bridgeClientFactory: ({required baseUrl, required token}) =>
               _LocalBridge(),
@@ -473,6 +475,7 @@ void main() {
           notifications: null,
           onTerminal: () {},
           compressionRestoreStore: testCompressionRestoreStore(),
+          mobileBridgeEnabled: true,
           bridgeProvisioner: (_, _) async => 'fixture',
           bridgeClientFactory: ({required baseUrl, required token}) =>
               _LocalBridge(),

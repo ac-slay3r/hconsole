@@ -8,11 +8,11 @@ source "${SCRIPT_DIR}/common.sh"
 
 usage() {
   printf '%s\n' \
-    'Uso: install_trace_processor.sh [--verify-only]' \
+    'Usage: install_trace_processor.sh [--verify-only]' \
     '' \
-    'Descarga el prebuilt oficial fijado en trace_processor.lock dentro de' \
-    'tool/qa/perfetto/.tools. Nunca escribe en HOME ni modifica PATH.' \
-    '--verify-only no usa red y exige que el binario local ya exista.'
+    'Downloads the official binary pinned in trace_processor.lock into' \
+    'tool/qa/perfetto/.tools. Does not write to HOME or modify PATH.' \
+    '--verify-only uses no network and requires an existing local binary.'
 }
 
 verify_only=0
@@ -27,7 +27,7 @@ while (($# > 0)); do
       exit 0
       ;;
     *)
-      perfetto_die "argumento desconocido: $1"
+      perfetto_die "unknown argument: $1"
       ;;
   esac
 done
@@ -48,19 +48,19 @@ expected_sha256="$(
 )"
 
 [[ "$(uname -s)" == 'Linux' && "$(uname -m)" == 'x86_64' ]] ||
-  perfetto_die 'host no compatible con el prebuilt linux-amd64 fijado'
+  perfetto_die 'this host is not compatible with the pinned linux-amd64 binary'
 
 readonly tools_dir="${SCRIPT_DIR}/.tools"
 readonly target="${tools_dir}/${artifact_file}"
-[[ ! -L "$tools_dir" ]] || perfetto_die ".tools no puede ser symlink: ${tools_dir}"
+[[ ! -L "$tools_dir" ]] || perfetto_die ".tools cannot be a symlink: ${tools_dir}"
 if ((verify_only == 1)); then
   [[ -d "$tools_dir" ]] ||
-    perfetto_die "directorio de herramientas no instalado: ${tools_dir}"
+    perfetto_die "tools directory is missing: ${tools_dir}"
 else
   mkdir -p -- "$tools_dir"
 fi
 [[ -d "$tools_dir" && ! -L "$tools_dir" ]] ||
-  perfetto_die ".tools no es un directorio fisico: ${tools_dir}"
+  perfetto_die ".tools is not a real directory: ${tools_dir}"
 
 verify_target() {
   local candidate="$1"
@@ -74,37 +74,37 @@ verify_target() {
 }
 
 if [[ -L "$target" ]]; then
-  perfetto_die "el target no puede ser symlink: ${target}"
+  perfetto_die "the target cannot be a symlink: ${target}"
 elif [[ -e "$target" ]]; then
   verify_target "$target" ||
-    perfetto_die "binario local existe pero no coincide con el lock: ${target}"
+    perfetto_die "the local binary exists but does not match the lock: ${target}"
   if ((verify_only == 1)); then
     [[ -x "$target" ]] ||
-      perfetto_die "binario fijado no es ejecutable: ${target}"
+      perfetto_die "the pinned binary is not executable: ${target}"
   else
     [[ -x "$target" ]] || chmod 0755 -- "$target"
   fi
 elif ((verify_only == 1)); then
-  perfetto_die "binario fijado no instalado: ${target}"
+  perfetto_die "the pinned binary is not installed: ${target}"
 else
-  command -v curl >/dev/null 2>&1 || perfetto_die 'curl no esta disponible'
+  command -v curl >/dev/null 2>&1 || perfetto_die 'curl is unavailable'
   partial="$(mktemp "${tools_dir}/.${artifact_file}.partial.XXXXXX")"
-  printf 'Descargando %s desde el artefacto oficial...\n' "$release"
+  printf 'Downloading %s from the official artifact store...\n' "$release"
   [[ -f "$partial" && ! -L "$partial" ]] ||
-    perfetto_die "mktemp no creo un fichero regular: ${partial}"
+    perfetto_die "mktemp did not create a regular file: ${partial}"
   curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --connect-timeout 20 --max-time 300 --max-filesize "$expected_size" \
     --output "$partial" "$artifact_url"
   if ! verify_target "$partial"; then
     perfetto_die \
-      "descarga no coincide con size/SHA fijados; se conserva para diagnostico: ${partial}"
+      "the download does not match the pinned size and SHA-256; retained for diagnosis: ${partial}"
   fi
   chmod 0755 -- "$partial"
   [[ ! -e "$target" && ! -L "$target" ]] ||
-    perfetto_die "el destino aparecio durante la descarga: ${target}"
+    perfetto_die "the target appeared during the download: ${target}"
   mv --no-clobber -- "$partial" "$target"
   [[ ! -e "$partial" ]] ||
-    perfetto_die "publicacion atomica rechazada; se conserva: ${partial}"
+    perfetto_die "atomic publication failed; retained: ${partial}"
 fi
 
 validated_target="$(perfetto_validate_trace_processor "$target")"

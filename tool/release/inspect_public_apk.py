@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
+HCONSOLE_PACKAGE = "cool.n0thing.hcon"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 SUPPORTED_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64"}
 ABI_VERSION_CODE_OFFSETS = {"armeabi-v7a": 1000, "arm64-v8a": 2000, "x86_64": 4000}
@@ -319,6 +320,7 @@ def parse_manifest(value: str) -> dict[str, Any]:
         raise InspectionError
     permissions = []
     queries = []
+    market_query = False
     for child in root:
         tag = child.tag.rsplit("}", 1)[-1]
         if tag.startswith("uses-permission") and tag != "uses-permission":
@@ -333,8 +335,15 @@ def parse_manifest(value: str) -> dict[str, Any]:
             permissions.append(entry)
         elif tag == "queries":
             for query in child:
-                if query.tag.rsplit("}", 1)[-1] == "package":
+                query_tag = query.tag.rsplit("}", 1)[-1]
+                if query_tag == "package":
                     queries.append(strict_string(query.get(f"{ANDROID}name")))
+                elif query_tag == "intent":
+                    market_query |= any(
+                        data.tag.rsplit("}", 1)[-1] == "data"
+                        and data.get(f"{ANDROID}scheme") == "market"
+                        for data in query
+                    )
     package = strict_string(root.get("package"))
     services = []
     for child in applications[0]:
@@ -356,9 +365,42 @@ def parse_manifest(value: str) -> dict[str, Any]:
         "permissions": normalize_permissions(permissions, nonempty=False),
         "foregroundServices": normalize_services(services),
         "packageQueries": normalize_strings(queries, nonempty=False),
+        "marketQuery": market_query,
         "debuggable": manifest_boolean(applications[0].get(f"{ANDROID}debuggable")),
         "testOnly": manifest_boolean(applications[0].get(f"{ANDROID}testOnly")),
     }
+
+
+def mismatch(message: str, measured: Any, required: Any) -> None:
+    raise InspectionError(f"{message} (measured={measured!r}, expected={required!r})")
+
+
+def validate_manifest_policy(manifest: dict[str, Any], expected: dict[str, Any]) -> None:
+    """Apply the same permission and service checks to local and released manifests."""
+    # Historical Daeroh fixtures have a different application ID and policy.
+    if manifest["package"] == HCONSOLE_PACKAGE and (
+        {"com.termux", "org.fdroid.fdroid"}.intersection(manifest["packageQueries"])
+        or manifest["marketQuery"]
+    ):
+        raise InspectionError("APK declares retired Termux/F-Droid/market package visibility")
+    permissions = normalize_permissions(expected["permissions"])
+    actual_names = {entry["name"] for entry in manifest["permissions"]}
+    expected_names = {entry["name"] for entry in permissions}
+    forbidden = set(normalize_strings(expected["forbiddenPermissions"], nonempty=False)) & actual_names
+    if forbidden:
+        mismatch("APK forbidden permissions does not match the release policy", sorted(forbidden), [])
+    if missing := expected_names - actual_names:
+        mismatch("APK permissions (missing) does not match the release policy", sorted(missing), [])
+    if extra := actual_names - expected_names:
+        mismatch("APK permissions (extra) does not match the release policy", sorted(extra), [])
+    if manifest["permissions"] != permissions:
+        mismatch("APK permission declarations do not match the release policy", manifest["permissions"], permissions)
+    services = normalize_services(expected["foregroundServices"])
+    if manifest["foregroundServices"] != services:
+        mismatch("APK foreground-service declarations do not match the release policy", manifest["foregroundServices"], services)
+    queries = normalize_strings(expected["requiredPackageQueries"], nonempty=False)
+    if not set(queries).issubset(manifest["packageQueries"]):
+        mismatch("APK package queries do not match the release policy", manifest["packageQueries"], queries)
 
 
 def signature_measurement(value: str) -> tuple[str, dict[str, bool]]:
@@ -603,9 +645,6 @@ def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: s
         for key in ("package", "versionName", "minSdk", "targetSdk")
     ):
         raise InspectionError(f"APK manifest tools disagree: measured={measurements!r}")
-    def mismatch(message: str, measured: Any, required: Any) -> None:
-        raise InspectionError(f"{message} (measured={measured!r}, expected={required!r})")
-
     if manifest["package"] != expected["package"]:
         mismatch("APK package does not match the release policy", manifest["package"], expected["package"])
     for key, message in (
@@ -620,24 +659,9 @@ def inspect(artifact: Path, expected: dict[str, Any], artifact_name: str, abi: s
     if manifest["label"] != expected["label"]:
         mismatch("APK label does not match the release policy", manifest["label"], expected["label"])
     manifest_permission_names = [entry["name"] for entry in manifest["permissions"]]
-    expected_permission_names = [entry["name"] for entry in expected["permissions"]]
     if aapt_facts["permissions"] != analyzer_permission_names or manifest_permission_names != analyzer_permission_names:
         raise InspectionError(f"APK permission tools disagree: measured={measurements!r}")
-    forbidden_permissions = set(expected["forbiddenPermissions"]).intersection(analyzer_permission_names)
-    if forbidden_permissions:
-        mismatch("APK forbidden permissions does not match the release policy", sorted(forbidden_permissions), [])
-    missing_permissions = set(expected_permission_names) - set(manifest_permission_names)
-    extra_permissions = set(manifest_permission_names) - set(expected_permission_names)
-    if missing_permissions:
-        mismatch("APK permissions (missing) does not match the release policy", sorted(missing_permissions), [])
-    if extra_permissions:
-        mismatch("APK permissions (extra) does not match the release policy", sorted(extra_permissions), [])
-    if manifest["permissions"] != expected["permissions"]:
-        mismatch("APK permission declarations do not match the release policy", manifest["permissions"], expected["permissions"])
-    if manifest["foregroundServices"] != expected["foregroundServices"]:
-        mismatch("APK foreground-service declarations do not match the release policy", manifest["foregroundServices"], expected["foregroundServices"])
-    if not set(expected["requiredPackageQueries"]).issubset(manifest["packageQueries"]):
-        mismatch("APK package queries do not match the release policy", manifest["packageQueries"], expected["requiredPackageQueries"])
+    validate_manifest_policy(manifest, expected)
     if measured_signer != signer or (predecessor is not None and lineage_current != signer):
         mismatch("APK signer certificate does not match the release policy", {"signer": measured_signer, "lineageCurrent": lineage_current}, signer)
     if measured_predecessor != predecessor:

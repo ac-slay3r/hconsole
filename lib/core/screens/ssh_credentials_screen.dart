@@ -360,7 +360,7 @@ class _SshCredentialsScreenState extends State<SshCredentialsScreen> {
         ),
         decoration: InputDecoration(
           hintText: _hadConfig
-              ? '•••• clave guardada — pega una nueva para reemplazar'
+              ? '•••• Key saved — paste a new one to replace it'
               : '-----BEGIN OPENSSH PRIVATE KEY-----',
           hintStyle: TextStyle(fontSize: 11.5, color: colors.textDisabled),
           filled: true,
@@ -389,7 +389,9 @@ class _SshCredentialsScreenState extends State<SshCredentialsScreen> {
       autocorrect: false,
       enableSuggestions: false,
       label: Strings.of(context).commonPassword,
-      hint: _hadConfig ? '•••• guardada — escribe para cambiar' : null,
+      hint: _hadConfig
+          ? '•••• Password saved — enter a new one to change it'
+          : null,
       suffix: IconButton(
         icon: Icon(
           _obscurePass

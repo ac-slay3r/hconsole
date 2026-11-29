@@ -22,6 +22,16 @@ class SecureStorage {
   Future<void> deleteApiKey(String connectionId) =>
       _storage.delete(key: _key(connectionId));
 
+  static const pairingJournalKey = 'pending_pairing_v1';
+
+  Future<String?> readPairingJournal() => _storage.read(key: pairingJournalKey);
+
+  Future<void> writePairingJournal(String value) =>
+      _storage.write(key: pairingJournalKey, value: value);
+
+  Future<void> deletePairingJournal() =>
+      _storage.delete(key: pairingJournalKey);
+
   // ── Secretos del Dashboard/Admin (session token / basic auth) ─────────
 
   Future<String?> readDashboardSecret(String connectionId, String field) =>
@@ -112,6 +122,7 @@ class SecureStorage {
     final keys = all.keys
         .where(
           (k) =>
+              k == pairingJournalKey ||
               k.startsWith('api_key_') ||
               k.startsWith('dash_') ||
               k.startsWith('bridge_') ||

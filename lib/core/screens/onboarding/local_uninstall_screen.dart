@@ -1,8 +1,7 @@
-// Desinstalación del agente Hermes local con seguimiento en vivo.
+// Uninstall the local Hermes agent with live progress.
 //
-// Flujo: confirmación → progreso con log en tiempo real → éxito o restos.
-// El script de desinstalación sirve su propio log por localhost (:8643),
-// igual que el instalador, así que el polling funciona sin cambios.
+// Confirm, display the live log, then report success or remaining files.
+// Like the installer, the uninstaller serves its log on localhost (:8643).
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -28,7 +27,7 @@ class _Stage {
   const _Stage(this.label, this.keys);
 }
 
-// Identificadores del protocolo del script (no traducir).
+// Uninstall script protocol markers; do not translate.
 const List<List<String>> _kStageKeys = [
   ['@@stage parando', 'proceso hermes'],
   ['@@stage borrando', 'borrado:', 'no encontrado:'],
@@ -305,11 +304,10 @@ class _LocalUninstallScreenState extends State<LocalUninstallScreen>
     if (exit != null) {
       if (exit != 130) {
         _removeConnection();
-        // El agente ya no existe: borra la marca de instalado para que el setup
-        // vuelva a ofrecer SÓLO instalar (detección binaria).
+        // The agent no longer exists. Clear the installed flag so setup only
+        // offers installation again.
         AgentRuntimeConsts.setAgentInstalled(false);
-        // Y limpia cualquier flag de instalación obsoleto: sin esto, tras
-        // desinstalar seguía apareciendo un «Retomar» fantasma en el home.
+        // Clear the stale installation flag so Home stops offering to resume.
         widget.connManager.prefs.remove(LocalInstallScreen.prefKeyInProgress);
       }
       final finalPhase = switch (exit) {
@@ -317,17 +315,16 @@ class _LocalUninstallScreenState extends State<LocalUninstallScreen>
         130 => _Phase.canceled,
         _ => _Phase.partial,
       };
-      // Avisa por notificación (salvo cancelación del propio usuario): funciona
-      // aunque la app esté en segundo plano durante la desinstalación.
+      // Notify even in the background, unless the user cancelled.
       if (finalPhase != _Phase.canceled) {
         _notifyUninstallFinished(
           ok: finalPhase == _Phase.done,
           detail: _warnings.isNotEmpty
-              ? 'Algunos elementos no se pudieron eliminar.'
+              ? 'Some items could not be removed.'
               : null,
         );
       }
-      // Garantiza al menos 2s en la vista de progreso para que el log sea visible.
+      // Keep the progress view visible for at least two seconds to show the log.
       final minWait = _minDisplayUntil ?? DateTime.now();
       final remaining = minWait.difference(DateTime.now());
       if (remaining > Duration.zero) {
@@ -345,7 +342,7 @@ class _LocalUninstallScreenState extends State<LocalUninstallScreen>
     await _termux.removeLocalConnection(widget.connManager);
   }
 
-  /// Notifica el desenlace de la desinstalación una sola vez por intento.
+  /// Reports the uninstall outcome once per attempt.
   void _notifyUninstallFinished({required bool ok, String? detail}) {
     if (_finishNotified) return;
     _finishNotified = true;

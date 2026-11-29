@@ -107,8 +107,10 @@ void main() {
     });
 
     testWidgets(
-      'SOUL editor shows localized templates and inserts $language content',
+      'SOUL editor uses English with the old $language app preference',
       (tester) async {
+        tester.binding.platformDispatcher.localeTestValue = const Locale('es');
+        addTearDown(tester.binding.platformDispatcher.clearLocaleTestValue);
         SharedPreferences.setMockInitialValues({
           'onboarding_done': true,
           AppLocales.prefKey: language,
@@ -164,10 +166,7 @@ void main() {
                 .text,
             content,
           );
-          expect(
-            content,
-            startsWith(language == 'en' ? '# Identity' : '# Identidad'),
-          );
+          expect(content, startsWith('# Identity'));
         }
         expect(tester.takeException(), isNull);
       },

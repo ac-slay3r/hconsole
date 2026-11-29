@@ -75,9 +75,10 @@ flutter analyze
 flutter test
 flutter build apk --debug --flavor full \
   --dart-define=HERMES_FLAVOR=full \
-  --dart-define=HERMES_LOCAL_AGENT=true
+  --dart-define=HERMES_LOCAL_AGENT=false
 ```
 
+Managed Termux is disabled in `full`; connect to a configured Hermes Gateway.
 The debug output is for development only. Release builds require a signing key
 kept outside this repository and all gates in
 [Release and distribution](RELEASE_DISTRIBUTION.md). Never commit keystores,

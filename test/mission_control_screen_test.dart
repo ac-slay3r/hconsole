@@ -2530,7 +2530,7 @@ void main() {
     expect(submit.onTap, isNull);
     await tester.binding.handlePopRoute();
     await _pumpCreateUi(tester);
-    expect(find.text('¿Descartar cambios?'), findsOneWidget);
+    expect(find.text('Discard changes?'), findsOneWidget);
     expect(gateway.calls, isEmpty);
   });
 

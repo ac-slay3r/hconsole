@@ -15,7 +15,7 @@ void main() {
         home: const Scaffold(body: PlatformSetupCommands(pairing: true)),
       ),
     );
-    expect(find.textContaining('Linux'), findsOneWidget);
+    expect(find.textContaining(' / systemd user'), findsOneWidget);
     expect(
       find.textContaining('macOS and Windows server pairing are not supported'),
       findsOneWidget,

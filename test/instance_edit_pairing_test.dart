@@ -6,30 +6,149 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// Inject platform write failures below SharedPreferences' optimistic cache.
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import 'package:hermes_android/core/screens/instance_edit_screen.dart';
 import 'package:hermes_android/core/services/bridge_client.dart';
 import 'package:hermes_android/core/services/connection_diagnostics.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/pairing_link.dart';
+import 'package:hermes_android/core/services/pairing_save_journal.dart';
+import 'package:hermes_android/core/services/secure_storage.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
+
+class _FaultingPreferences extends InMemorySharedPreferencesStore {
+  _FaultingPreferences() : super.empty();
+
+  String? rejectKey;
+  String? rejectRemoval;
+  int rejectOnOccurrence = 1;
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (key == rejectKey && --rejectOnOccurrence == 0) {
+      rejectKey = null;
+      return false;
+    }
+    return super.setValue(valueType, key, value);
+  }
+
+  @override
+  Future<bool> remove(String key) async {
+    if (key == rejectRemoval) {
+      rejectRemoval = null;
+      return false;
+    }
+    return super.remove(key);
+  }
+}
+
+class _PairingDiagnostics extends ConnectionDiagnostics {
+  _PairingDiagnostics({this.gatewayReady = true, this.dashboardReady = false})
+    : super(httpClient: MockClient((_) async => http.Response('', 500)));
+
+  bool gatewayReady;
+  bool dashboardReady;
+  int gatewayChecks = 0;
+
+  @override
+  Future<(List<ProbeResult>, String?, ServerCapabilities?)> probeGateway(
+    SavedConnection conn, {
+    String profile = '',
+  }) async {
+    gatewayChecks++;
+    return (
+      [
+        ProbeResult(
+          name: 'health',
+          status: gatewayReady ? ProbeStatus.ok : ProbeStatus.timeout,
+        ),
+        if (gatewayReady)
+          const ProbeResult(name: 'sessions', status: ProbeStatus.ok),
+      ],
+      null,
+      null,
+    );
+  }
+
+  @override
+  Future<List<ProbeResult>> probeDashboard(
+    SavedConnection conn,
+    DashboardSecrets secrets, {
+    String profile = '',
+  }) async => [
+    const ProbeResult(name: 'status', status: ProbeStatus.ok),
+    const ProbeResult(name: 'auth', status: ProbeStatus.ok),
+    ProbeResult(
+      name: 'config',
+      status: dashboardReady ? ProbeStatus.ok : ProbeStatus.authInvalid,
+    ),
+  ];
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final secureStore = <String, String>{};
+  bool failDashboardPassword = false;
+  String? rejectSecureKey;
+  bool failAfterSecureWrite = false;
+  bool rejectCleanup = false;
+  late _FaultingPreferences platformPrefs;
+
+  test(
+    'the Android bundle does not include the legacy Bridge server',
+    () async {
+      final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+      expect(
+        manifest.listAssets(),
+        isNot(contains('assets/bridge/hermes_bridge.py')),
+      );
+    },
+  );
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    platformPrefs = _FaultingPreferences();
+    SharedPreferencesStorePlatform.instance = platformPrefs;
     secureStore.clear();
+    failDashboardPassword = false;
+    rejectSecureKey = null;
+    failAfterSecureWrite = false;
+    rejectCleanup = false;
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
           (call) async {
             final args =
                 (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+            final shouldReject =
+                ((call.method == 'write' || call.method == 'delete') &&
+                    args['key'] == rejectSecureKey) ||
+                (rejectCleanup &&
+                    call.method == 'delete' &&
+                    args['key'] == SecureStorage.pairingJournalKey);
+            if (shouldReject) {
+              rejectSecureKey = null;
+              rejectCleanup = false;
+              if (failAfterSecureWrite) {
+                if (call.method == 'write') {
+                  secureStore[args['key'] as String] = args['value'] as String;
+                } else {
+                  secureStore.remove(args['key'] as String);
+                }
+              }
+              throw PlatformException(code: 'fixture-write-failed');
+            }
             switch (call.method) {
               case 'write':
+                if (failDashboardPassword &&
+                    (args['key'] as String).startsWith('dash_pass_')) {
+                  failDashboardPassword = false;
+                  throw PlatformException(code: 'fixture-write-failed');
+                }
                 secureStore[args['key'] as String] = args['value'] as String;
                 return null;
               case 'read':
@@ -56,6 +175,8 @@ void main() {
     SavedConnection? initial,
     PairingLink? initialLink,
     bool fromDeepLink = false,
+    bool legacyBridgeForTesting = false,
+    Locale locale = const Locale('es'),
     ConnectionDiagnostics? diagnostics,
     BridgeClientFactory? bridgeClientFactory,
   }) async {
@@ -67,7 +188,7 @@ void main() {
     });
     await tester.pumpWidget(
       MaterialApp(
-        locale: const Locale('es'),
+        locale: locale,
         theme: AppTheme.fromId('dark'),
         localizationsDelegates: Strings.localizationsDelegates,
         supportedLocales: Strings.supportedLocales,
@@ -76,6 +197,7 @@ void main() {
           initial: initial,
           initialLink: initialLink,
           fromDeepLink: fromDeepLink,
+          legacyBridgeForTesting: legacyBridgeForTesting,
           diagnostics: diagnostics,
           bridgeClientFactory: bridgeClientFactory,
         ),
@@ -89,6 +211,370 @@ void main() {
     await tester.tap(save);
     await tester.pumpAndSettle();
   }
+
+  for (final (name, secureKey, prefKey, occurrence, afterWrite) in const [
+    ('journal discovery marker', null, PairingSaveJournal.markerKey, 1, false),
+    ('journal staging', SecureStorage.pairingJournalKey, null, 1, false),
+    ('ambiguous staging', SecureStorage.pairingJournalKey, null, 1, true),
+    ('Gateway fence', null, 'saved_gateway_binding_v1.target', 1, false),
+    ('Gateway key', 'api_key_target', null, 1, false),
+    ('Dashboard token', 'dash_token_target', null, 1, false),
+    ('Dashboard username', 'dash_user_target', null, 1, false),
+    ('Dashboard password', 'dash_pass_target', null, 1, false),
+    ('legacy Bridge URL', 'bridge_url_target', null, 1, false),
+    ('legacy Bridge token', 'bridge_token_target', null, 1, false),
+    ('capabilities', null, 'capabilities_target', 1, false),
+    ('metadata', null, 'saved_connections', 1, false),
+    ('active selection', null, ConnectionManager.lastConnKey, 1, false),
+    (
+      'Gateway binding publication',
+      null,
+      'saved_gateway_binding_v1.target',
+      2,
+      false,
+    ),
+    ('journal cleanup', SecureStorage.pairingJournalKey, null, 2, false),
+    ('ambiguous cleanup', SecureStorage.pairingJournalKey, null, 2, true),
+    ('journal discovery cleanup', null, PairingSaveJournal.markerKey, 0, false),
+  ]) {
+    test('pairing can restart after $name write failure', () async {
+      final prefs = await SharedPreferences.getInstance();
+      final manager = await ConnectionManager.create(prefs);
+      final intent = PairingSave(
+        connection: SavedConnection(
+          id: 'target',
+          label: 'New',
+          host: 'new.example.test',
+          port: 443,
+          useHttps: true,
+          apiKey: 'fixture-new-gateway',
+        ),
+        dashboardToken: 'fixture-session',
+        dashboardUsername: 'fixture-user',
+        dashboardPassword: 'fixture-password',
+        bridgeUrl: 'https://bridge.example.test',
+        bridgeToken: 'fixture-bridge',
+        activate: true,
+        capabilities: const CapabilityMatrix(
+          gatewayAuthValid: CapState.yes,
+          checkedAtMs: 456,
+        ),
+      );
+      await manager.upsertConnection(
+        SavedConnection(
+          id: 'other',
+          label: 'Other',
+          host: 'other.example.test',
+          port: 443,
+          useHttps: true,
+          apiKey: 'fixture-other-gateway',
+        ),
+      );
+      await manager.setActiveConnection('other');
+      if (secureKey != null) {
+        if (occurrence == 2) {
+          rejectCleanup = true;
+        } else {
+          rejectSecureKey = secureKey;
+        }
+        failAfterSecureWrite = afterWrite;
+      } else if (occurrence == 0) {
+        platformPrefs.rejectRemoval = 'flutter.$prefKey';
+      } else {
+        platformPrefs.rejectKey = 'flutter.$prefKey';
+        platformPrefs.rejectOnOccurrence = occurrence;
+      }
+      await expectLater(manager.savePairing(intent), throwsA(anything));
+      expect(manager.getConnections().map((c) => c.id), ['other']);
+      expect(manager.activeConnectionId.value, 'other');
+      final unstarted =
+          name == 'journal staging' || name == 'journal discovery marker';
+      if (unstarted) {
+        expect(manager.pendingPairingId, isNull);
+      } else {
+        expect(manager.pendingPairingId, 'target');
+      }
+      manager.dispose();
+
+      await prefs.reload();
+      final restarted = await ConnectionManager.create(prefs);
+      addTearDown(restarted.dispose);
+      if (unstarted) {
+        expect(restarted.getConnections().map((c) => c.id), ['other']);
+        expect(prefs.getString(ConnectionManager.lastConnKey), 'other');
+        await restarted.savePairing(intent);
+      }
+      expect(restarted.pendingPairingId, isNull);
+      expect(restarted.getConnections().map((c) => c.id), ['target', 'other']);
+      final target = restarted.getConnections().first;
+      expect(target.host, 'new.example.test');
+      expect(target.apiKey, 'fixture-new-gateway');
+      final secrets = await restarted.getDashboardSecrets('target');
+      expect(secrets.sessionToken, 'fixture-session');
+      expect(secrets.username, 'fixture-user');
+      expect(secrets.password, 'fixture-password');
+      expect(
+        (await restarted.getBridgeConfig('target')).token,
+        'fixture-bridge',
+      );
+      expect(
+        (await restarted.getBridgeConfig('target')).url,
+        'https://bridge.example.test',
+      );
+      expect(restarted.loadCapabilities('target').checkedAtMs, 456);
+      expect(prefs.getString(ConnectionManager.lastConnKey), 'target');
+      expect(prefs.containsKey(PairingSaveJournal.markerKey), isFalse);
+      expect(secureStore, isNot(contains(SecureStorage.pairingJournalKey)));
+      expect(
+        prefs.getKeys().map(prefs.get).join(' '),
+        isNot(contains('fixture-password')),
+      );
+    });
+  }
+
+  for (final restart in [false, true]) {
+    testWidgets(
+      'interrupted local pairing resumes with the same ID (restart: $restart)',
+      (tester) async {
+        final prefs = await SharedPreferences.getInstance();
+        final manager = await ConnectionManager.create(prefs);
+        addTearDown(manager.dispose);
+        await pumpEditor(
+          tester,
+          manager,
+          initialLink: const PairingLink(
+            host: '100.101.102.103',
+            port: 8642,
+            token: 'fixture-gateway',
+            dashboardUrl: 'http://100.101.102.103:9119',
+            dashboardUsername: 'fixture-user',
+            dashboardPassword: 'fixture-password',
+          ),
+          fromDeepLink: true,
+          locale: const Locale('en'),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Review only'));
+        await tester.pumpAndSettle();
+        failDashboardPassword = true;
+        await revealAndTapSave(tester);
+        final writtenId = secureStore.keys
+            .singleWhere((key) => key.startsWith('api_key_'))
+            .substring('api_key_'.length);
+        expect(manager.getConnections(), isEmpty);
+        expect(find.text('Resume pending pairing save'), findsOneWidget);
+        final restarted = restart
+            ? await ConnectionManager.create(prefs)
+            : manager;
+        if (restart) {
+          addTearDown(restarted.dispose);
+        } else {
+          await revealAndTapSave(tester);
+        }
+        expect(restarted.getConnections().single.id, writtenId);
+        expect(restarted.getConnections().single.apiKey, 'fixture-gateway');
+        expect(
+          (await restarted.getDashboardSecrets(writtenId)).password,
+          'fixture-password',
+        );
+        expect(prefs.getString(ConnectionManager.lastConnKey), writtenId);
+      },
+    );
+  }
+
+  test(
+    'an interrupted edit stays pending after a failed startup replay and can retry',
+    () async {
+      final prefs = await SharedPreferences.getInstance();
+      final manager = await ConnectionManager.create(prefs);
+      final old = SavedConnection(
+        id: 'edit-target',
+        label: 'Old',
+        host: 'old.example.test',
+        port: 443,
+        useHttps: true,
+        apiKey: 'fixture-old-key',
+      );
+      await manager.upsertConnection(old);
+      await manager.setDashboardSecrets(
+        old.id,
+        username: 'old-user',
+        password: 'old-password',
+      );
+      await manager.setActiveConnection(old.id);
+      rejectSecureKey = 'dash_pass_${old.id}';
+      await expectLater(
+        manager.savePairing(
+          PairingSave(
+            connection: old.copyWith(
+              host: 'new.example.test',
+              apiKey: 'fixture-new-key',
+            ),
+            dashboardUsername: 'new-user',
+            dashboardPassword: 'new-password',
+            activate: false,
+            capabilities: const CapabilityMatrix(),
+          ),
+        ),
+        throwsA(isA<PlatformException>()),
+      );
+      expect(manager.getConnections(), isEmpty);
+      manager.dispose();
+
+      rejectSecureKey = 'dash_pass_${old.id}';
+      final restarted = await ConnectionManager.create(prefs);
+      addTearDown(restarted.dispose);
+      expect(restarted.pendingPairingId, old.id);
+      expect(restarted.getConnections(), isEmpty);
+      await expectLater(
+        restarted.getDashboardSecrets(old.id),
+        throwsStateError,
+      );
+      await restarted.resumePairingSave();
+      expect(restarted.pendingPairingId, isNull);
+      expect(restarted.getConnections().single.id, old.id);
+      expect(restarted.getConnections().single.host, 'new.example.test');
+      expect(restarted.getConnections().single.apiKey, 'fixture-new-key');
+      final secrets = await restarted.getDashboardSecrets(old.id);
+      expect(secrets.username, 'new-user');
+      expect(secrets.password, 'new-password');
+    },
+  );
+
+  test(
+    'a credential rotation makes a captured pairing revision stale',
+    () async {
+      final manager = await ConnectionManager.create(
+        await SharedPreferences.getInstance(),
+      );
+      addTearDown(manager.dispose);
+      final old = SavedConnection(
+        id: 'edit-target',
+        label: 'Old',
+        host: 'old.example.test',
+        port: 443,
+        useHttps: true,
+        apiKey: 'fixture-old-key',
+      );
+      await manager.upsertConnection(old);
+      final revision = manager.connectionRevisionFor(old.id).value;
+      await manager.updateApiKey(old.id, 'fixture-rotated-key');
+      await expectLater(
+        manager.savePairing(
+          PairingSave(
+            connection: old,
+            activate: false,
+            capabilities: const CapabilityMatrix(
+              gatewayAuthValid: CapState.yes,
+              checkedAtMs: 7,
+            ),
+          ),
+          expectedRevision: revision,
+        ),
+        throwsStateError,
+      );
+      expect(manager.pendingPairingId, isNull);
+      expect(manager.getConnections().single.apiKey, 'fixture-rotated-key');
+      expect(manager.loadCapabilities(old.id).checkedAtMs, isNull);
+    },
+  );
+
+  const verificationLink = PairingLink(
+    host: '100.101.102.103',
+    port: 8642,
+    token: 'fixture-gateway',
+    dashboardUrl: 'http://100.101.102.103:9119',
+    dashboardUsername: 'fixture-user',
+    dashboardPassword: 'fixture-password',
+  );
+
+  testWidgets(
+    'Gateway-only pairing does not certify rejected Dashboard access',
+    (tester) async {
+      final manager = await ConnectionManager.create(
+        await SharedPreferences.getInstance(),
+      );
+      addTearDown(manager.dispose);
+      await pumpEditor(
+        tester,
+        manager,
+        initialLink: verificationLink,
+        diagnostics: _PairingDiagnostics(),
+        locale: const Locale('en'),
+      );
+      await tester.pumpAndSettle();
+      await revealAndTapSave(tester);
+      final matrix = manager.loadCapabilities(
+        manager.getConnections().single.id,
+      );
+      expect(matrix.gatewayAuthValid, CapState.yes);
+      expect(matrix.dashboardAuthValid, isNot(CapState.yes));
+    },
+  );
+
+  testWidgets('an edited Gateway token cannot inherit earlier verification', (
+    tester,
+  ) async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    addTearDown(manager.dispose);
+    await pumpEditor(
+      tester,
+      manager,
+      initialLink: verificationLink,
+      diagnostics: _PairingDiagnostics(dashboardReady: true),
+      locale: const Locale('en'),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('instance-gateway-token')),
+      'changed-after-probe',
+    );
+    await revealAndTapSave(tester);
+    final saved = manager.getConnections().single;
+    expect(saved.lastHealthCheckMs, isNull);
+    expect(manager.loadCapabilities(saved.id).checkedAtMs, isNull);
+  });
+
+  testWidgets(
+    'checking again after late network readiness verifies the same draft',
+    (tester) async {
+      final manager = await ConnectionManager.create(
+        await SharedPreferences.getInstance(),
+      );
+      addTearDown(manager.dispose);
+      final diagnostics = _PairingDiagnostics(gatewayReady: false);
+      await pumpEditor(
+        tester,
+        manager,
+        initialLink: verificationLink,
+        diagnostics: diagnostics,
+        locale: const Locale('en'),
+      );
+      await tester.pumpAndSettle();
+      expect(diagnostics.gatewayChecks, 1);
+      final entry = find.text('Check connection');
+      await tester.ensureVisible(entry);
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      diagnostics.gatewayReady = true;
+      diagnostics.dashboardReady = true;
+      final again = find.text('Check again');
+      await tester.ensureVisible(again);
+      await tester.tap(again);
+      await tester.pumpAndSettle();
+      expect(diagnostics.gatewayChecks, 2);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await revealAndTapSave(tester);
+      final saved = manager.getConnections().single;
+      final matrix = manager.loadCapabilities(saved.id);
+      expect(saved.lastHealthCheckMs, isNotNull);
+      expect(matrix.gatewayAuthValid, CapState.yes);
+      expect(matrix.dashboardAuthValid, CapState.yes);
+    },
+  );
 
   testWidgets(
     'blank secret fields preserve rotations made while editor is open',
@@ -131,6 +617,57 @@ void main() {
       expect(secrets.password, 'new-test-pass');
     },
   );
+
+  testWidgets('wizard pairing saves Dashboard Basic Auth in secure storage', (
+    tester,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final manager = await ConnectionManager.create(prefs);
+    addTearDown(manager.dispose);
+    final link = PairingLink.tryParse(
+      'hermes://pair?host=100.101.102.103&port=8642&token=test-gateway'
+      '&dashboard=http%3A%2F%2F100.101.102.103%3A9119'
+      '&dashboard_user=hconsole&dashboard_password=test%2Bpassword',
+    );
+    expect(link, isNotNull);
+    await pumpEditor(tester, manager, initialLink: link);
+    await tester.pumpAndSettle();
+    await revealAndTapSave(tester);
+    final connection = manager.getConnections().single;
+    expect(connection.dashboardUrl, 'http://100.101.102.103:9119');
+    final secrets = await manager.getDashboardSecrets(connection.id);
+    expect(secrets.username, 'hconsole');
+    expect(secrets.password, 'test+password');
+    expect(
+      prefs.getKeys().any(
+        (key) => prefs.get(key).toString().contains('test+password'),
+      ),
+      isFalse,
+    );
+  });
+
+  testWidgets('direct pairing ignores Bridge details in an old link', (
+    tester,
+  ) async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    addTearDown(manager.dispose);
+    const link = PairingLink(
+      host: '100.101.102.103',
+      port: 8642,
+      token: 'test-gateway',
+      bridgeUrl: 'http://100.101.102.103:9131',
+      bridgeToken: 'old-bridge-secret',
+    );
+    await pumpEditor(tester, manager, initialLink: link);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('instance-bridge-token')), findsNothing);
+    await revealAndTapSave(tester);
+    final connection = manager.getConnections().single;
+    expect(connection.apiKey, 'test-gateway');
+    expect(secureStore.values, isNot(contains('old-bridge-secret')));
+  });
 
   testWidgets('deep link externo pide permiso antes de automatizar', (
     tester,
@@ -285,7 +822,13 @@ void main() {
 
     // El deep link y el escáner convergen en el mismo _applyLink. Usamos el
     // consentimiento "solo revisar" para mantener esta prueba 100 % sin red.
-    await pumpEditor(tester, manager, initialLink: link, fromDeepLink: true);
+    await pumpEditor(
+      tester,
+      manager,
+      initialLink: link,
+      fromDeepLink: true,
+      legacyBridgeForTesting: true,
+    );
     await tester.pump();
     await tester.tap(find.text('Solo revisar'));
     await tester.pump();
@@ -400,6 +943,7 @@ void main() {
         manager,
         initialLink: link,
         diagnostics: diagnostics,
+        legacyBridgeForTesting: true,
         bridgeClientFactory: ({required baseUrl, required token}) =>
             BridgeClient(
               baseUrl: baseUrl,
@@ -418,13 +962,17 @@ void main() {
       await tester.tap(blockedAction);
       await tester.pump();
       expect(dashboardCredentialWrites, 0);
-      expect(find.textContaining('Por seguridad, hconsole no puede'), findsWidgets);
+      expect(
+        find.textContaining('Por seguridad, hconsole no puede'),
+        findsWidgets,
+      );
 
       await pumpEditor(
         tester,
         manager,
         initialLink: link,
         diagnostics: diagnostics,
+        legacyBridgeForTesting: true,
         bridgeClientFactory: ({required baseUrl, required token}) =>
             BridgeClient(
               baseUrl: baseUrl,
@@ -443,7 +991,7 @@ void main() {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     final manager = await ConnectionManager.create(prefs);
-    await pumpEditor(tester, manager);
+    await pumpEditor(tester, manager, legacyBridgeForTesting: true);
 
     await tester.enterText(
       find.byKey(const ValueKey('instance-gateway-url')),
@@ -493,7 +1041,12 @@ void main() {
       url: 'http://100.90.80.70:19131',
     );
 
-    await pumpEditor(tester, manager, initial: manager.getConnections().single);
+    await pumpEditor(
+      tester,
+      manager,
+      initial: manager.getConnections().single,
+      legacyBridgeForTesting: true,
+    );
     await tester.pump();
     // El bridge manual vive detrás de un disclosure colapsado por defecto en
     // una instancia ya guardada (configuración excepcional, no de todos los
@@ -542,7 +1095,13 @@ void main() {
       token: 'rotated-token',
     );
 
-    await pumpEditor(tester, manager, initialLink: link, fromDeepLink: true);
+    await pumpEditor(
+      tester,
+      manager,
+      initialLink: link,
+      fromDeepLink: true,
+      legacyBridgeForTesting: true,
+    );
     await tester.pump();
     await tester.tap(find.text('Actualizar datos'));
     await tester.pumpAndSettle();

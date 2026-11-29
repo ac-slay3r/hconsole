@@ -8,12 +8,12 @@ source "${SCRIPT_DIR}/common.sh"
 
 usage() {
   printf '%s\n' \
-    'Uso: post_exit_observe.sh --capture-metadata metadata.txt --output-dir DIR' \
+    'Usage: post_exit_observe.sh --capture-metadata metadata.txt --output-dir DIR' \
     '                            [--serial SERIAL]' \
     '' \
-    'Muestrea 11 veces durante 600 s en un proceso separado de la captura.' \
-    'No lanza/detiene la app, no captura Perfetto y no resetea contadores.' \
-    'CPU/PSS/bateria quedan PENDING sin baseline idle comparable.'
+    'Takes 11 samples over 600 s in a process separate from capture.' \
+    'Does not launch or stop the app, capture Perfetto, or reset counters.' \
+    'CPU, PSS, and battery remain PENDING without a comparable idle baseline.'
 }
 
 parse_total_pss_kb() {
@@ -80,17 +80,17 @@ output_dir=''
 while (($# > 0)); do
   case "$1" in
     --capture-metadata)
-      (($# >= 2)) || perfetto_die 'falta valor para --capture-metadata'
+      (($# >= 2)) || perfetto_die 'missing value for --capture-metadata'
       capture_metadata="$2"
       shift 2
       ;;
     --output-dir)
-      (($# >= 2)) || perfetto_die 'falta valor para --output-dir'
+      (($# >= 2)) || perfetto_die 'missing value for --output-dir'
       output_dir="$2"
       shift 2
       ;;
     --serial)
-      (($# >= 2)) || perfetto_die 'falta valor para --serial'
+      (($# >= 2)) || perfetto_die 'missing value for --serial'
       serial="$2"
       shift 2
       ;;
@@ -99,16 +99,16 @@ while (($# > 0)); do
       exit 0
       ;;
     *)
-      perfetto_die "argumento desconocido: $1"
+      perfetto_die "unknown argument: $1"
       ;;
   esac
 done
 
 perfetto_validate_serial "$serial"
-[[ -n "$capture_metadata" ]] || perfetto_die '--capture-metadata es obligatorio'
+[[ -n "$capture_metadata" ]] || perfetto_die '--capture-metadata is required'
 [[ -r "$capture_metadata" ]] ||
-  perfetto_die "no se puede leer capture metadata: ${capture_metadata}"
-[[ -n "$output_dir" ]] || perfetto_die '--output-dir es obligatorio'
+  perfetto_die "cannot read capture metadata: ${capture_metadata}"
+[[ -n "$output_dir" ]] || perfetto_die '--output-dir is required'
 
 metadata_package="$(perfetto_metadata_value "$capture_metadata" package || true)"
 metadata_serial="$(perfetto_metadata_value "$capture_metadata" serial || true)"
@@ -123,12 +123,12 @@ expected_fingerprint="$(
   perfetto_metadata_value "$capture_metadata" device_fingerprint || true
 )"
 [[ "$metadata_package" == "$PERFETTO_PACKAGE" ]] ||
-  perfetto_die 'capture metadata pertenece a otro package'
+  perfetto_die 'capture metadata belongs to another package'
 [[ "$metadata_serial" == "$serial" ]] ||
-  perfetto_die "serial no coincide con capture metadata: ${metadata_serial}"
+  perfetto_die "serial does not match capture metadata: ${metadata_serial}"
 [[ "$metadata_scenario" == 'exit' ]] ||
-  perfetto_die 'la observacion de 10 min exige una captura --scenario exit'
-[[ "$capture_id" =~ ^[a-f0-9]{16}$ ]] || perfetto_die 'capture_id invalido'
+  perfetto_die 'the 10-minute observation requires a capture with --scenario exit'
+[[ "$capture_id" =~ ^[a-f0-9]{16}$ ]] || perfetto_die 'invalid capture_id'
 perfetto_validate_uint target_uid "$target_uid"
 perfetto_validate_uint target_pid "$target_pid"
 perfetto_validate_uint target_proc_start_ticks "$target_proc_start_ticks"
@@ -136,21 +136,21 @@ perfetto_validate_uint target_proc_start_ticks "$target_proc_start_ticks"
 adb_bin="$(perfetto_resolve_adb)"
 readonly adb_bin
 state="$($adb_bin -s "$serial" get-state 2>/dev/null || true)"
-[[ "$state" == 'device' ]] || perfetto_die "Pixel no disponible: ${serial}"
+[[ "$state" == 'device' ]] || perfetto_die "Pixel unavailable: ${serial}"
 current_fingerprint="$(
   $adb_bin -s "$serial" shell getprop ro.build.fingerprint 2>/dev/null |
     tr -d '\r\n'
 )"
 [[ "$current_fingerprint" == "$expected_fingerprint" ]] ||
-  perfetto_die 'fingerprint actual no coincide con la captura'
+  perfetto_die 'the current fingerprint does not match the capture'
 uid_output="$(
   $adb_bin -s "$serial" shell cmd package list packages -U \
     "$PERFETTO_PACKAGE" 2>/dev/null | tr -d '\r'
 )"
 [[ "$uid_output" =~ uid:([0-9]+) ]] ||
-  perfetto_die 'no se pudo resolver UID actual'
+  perfetto_die 'could not resolve the current UID'
 [[ "${BASH_REMATCH[1]}" == "$target_uid" ]] ||
-  perfetto_die 'UID actual no coincide con la captura'
+  perfetto_die 'the current UID does not match the capture'
 
 device_clk_tck="$(
   $adb_bin -s "$serial" shell getconf CLK_TCK 2>/dev/null | tr -d '\r[:space:]' || true
@@ -161,12 +161,12 @@ fi
 
 mkdir -p -- "$output_dir"
 output_dir="$(cd -- "$output_dir" && pwd -P)"
-[[ "$output_dir" != '/' ]] || perfetto_die 'output-dir no puede ser /'
+[[ "$output_dir" != '/' ]] || perfetto_die 'output-dir cannot be /'
 readonly samples_file="${output_dir}/post_exit_samples.csv"
 readonly summary_file="${output_dir}/post_exit_summary.txt"
 readonly observation_metadata="${output_dir}/post_exit_metadata.txt"
 for reserved in "$samples_file" "$summary_file" "$observation_metadata"; do
-  [[ ! -e "$reserved" ]] || perfetto_die "se rehusa sobrescribir: ${reserved}"
+  [[ ! -e "$reserved" ]] || perfetto_die "refusing to overwrite: ${reserved}"
 done
 
 readonly interval_seconds=60
@@ -572,6 +572,6 @@ printf '%s\n' \
   >"$observation_metadata"
 
 printf '%s\n' \
-  "Observacion post-Exit completada: ${samples_file}" \
-  "Resumen acotado: ${summary_file}" \
-  'T061 sigue PENDING hasta comparar con baselines fisicos equivalentes.'
+  "Post-Exit observation complete: ${samples_file}" \
+  "Bounded observation summary: ${summary_file}" \
+  'T061 remains PENDING until compared with equivalent physical-device baselines.'

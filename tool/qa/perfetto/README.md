@@ -1,33 +1,33 @@
-# Harness Perfetto de voz (qaProfile)
+# Perfetto voice harness (qaProfile)
 
-Este harness captura rendimiento de `dev.xpetalab.hermesconsole.qa` sin
-instalar APK, reiniciar el Pixel, forzar la parada de la app ni alterar los
-baselines globales del dispositivo. No ejecuta `batterystats reset`, `gfxinfo
-reset`, `battery unplug` ni recoge logcat. La traza contiene eventos de
-planificacion, frames, contadores de recursos y los nombres/argumentos opacos de
-la instrumentacion `hermes.voice.*`; no solicita transcript, texto, audio PCM,
-sesion, modelo, URL, token o cookie.
+This harness captures performance for `cool.n0thing.hcon.qa` without
+installing an APK, rebooting the Pixel, force-stopping the app, or changing
+system-wide baselines. It does not run `batterystats reset`, `gfxinfo reset`, or
+`battery unplug`, and does not collect logcat. The trace contains scheduling
+events, frames, resource counters, and opaque `hermes.voice.*` instrumentation
+names and arguments. It does not request transcripts, text, PCM audio, session
+or model information, URLs, tokens, or cookies.
 
-La traza es evidencia **local y confidencial**, no un artefacto anonimo ni
-publicable. `process_stats`, `sched`, Binder y las fuentes globales de energia o
-wakelocks pueden incluir nombres, PID e hilos de Hermes, Android y otras apps
-activas durante la ventana. No adjuntar `trace.pftrace`, metadata o CSV fuera
-del entorno de QA sin una revision de privacidad separada.
+Treat the trace as **local, confidential evidence**, not anonymized or suitable
+for publication. `process_stats`, `sched`, Binder, and system-wide power or
+wakelock sources may contain names, PIDs, and threads from Hermes, Android, or
+other apps active during capture. Do not attach `trace.pftrace`, metadata, or CSV
+files outside QA without a separate privacy review.
 
-El serial físico no se versiona. Debe pasarse con `--serial` o
-`HERMES_QA_SERIAL`; el package no es parametrizable para evitar medir otra app.
+The physical device serial is not tracked in Git. Pass it with `--serial` or
+`HERMES_QA_SERIAL`. The package is fixed so the harness cannot measure another app.
 
-## Fuentes cerradas
+## Data source allowlist
 
-El doctor descubre las fuentes reales exclusivamente con:
+The doctor discovers actual data sources only with:
 
 ```bash
 adb -s "$HERMES_QA_SERIAL" shell perfetto --query --long
 ```
 
-Nunca usa `--query-raw`, porque esa salida protobuf exigiría decodificacion.
+It does not use `--query-raw`, whose protobuf output would need decoding.
 
-Requeridas para abrir el gate de captura:
+Required for capture:
 
 - `linux.ftrace`
 - `linux.process_stats`
@@ -35,7 +35,7 @@ Requeridas para abrir el gate de captura:
 - `android.cpu_per_uid`
 - `track_event`
 
-Suplementarias, reportadas como disponibles o PENDING según el Pixel/kernel:
+Supplementary sources are marked available or PENDING depending on the Pixel and kernel:
 
 - `android.surfaceflinger.frame`
 - `android.app_wakelocks`
@@ -43,51 +43,47 @@ Suplementarias, reportadas como disponibles o PENDING según el Pixel/kernel:
 - `android.power`
 - `linux.sysfs_power`
 
-El template solicita exactamente esas diez fuentes. No solicita
-`android.ui.jank` standalone: `android.surfaceflinger.frametimeline` es la
-fuente canonica de frames/jank.
+The template requests exactly these ten sources. It does not request standalone
+`android.ui.jank`; `android.surfaceflinger.frametimeline` is the canonical frame
+and jank source.
 
-## Trace processor oficial y fijado
+## Pinned official trace processor
 
-`trace_processor.lock` fija el prebuilt oficial de Google Perfetto `v57.2`
-para Linux x86_64 mediante tag/commit, ruta LUCI exacta, tamano y SHA-256. El
-bootstrap `tools/trace_processor` contenido en ese tag queda registrado solo
-como dato de procedencia y declara todavia `v56.1`; por tanto no se usa como
-autoridad del binario `v57.2`. El instalador descarga la ruta LUCI fijada,
-verifica tamano+hash+version/commit antes de aceptarla y escribe solo dentro de
-`tool/qa/perfetto/.tools`; no usa la cache global de Perfetto en `~/.local` ni
-modifica `PATH`.
+`trace_processor.lock` pins Google's official Perfetto `v57.2` Linux x86_64
+prebuilt by tag and commit, exact LUCI path, file size, and SHA-256. The
+`tools/trace_processor` bootstrap at that tag is recorded for provenance only:
+it still declares `v56.1` and is not authoritative for the `v57.2` binary. The
+installer downloads the pinned LUCI artifact, checks its size, hash, version,
+and commit, and writes only inside `tool/qa/perfetto/.tools`. It does not use the
+shared Perfetto cache in `~/.local` or modify `PATH`.
 
 ```bash
 ./tool/qa/perfetto/install_trace_processor.sh
 ./tool/qa/perfetto/install_trace_processor.sh --verify-only
 ```
 
-`--verify-only` no usa red, no crea `.tools` y no cambia permisos: exige que el
-binario ya exista, sea ejecutable y coincida. El binario queda ignorado por Git,
-mientras el lock y el instalador si forman parte del harness reproducible. Ruta
-fijada en este host:
+`--verify-only` does not use the network, create `.tools`, or change permissions.
+It requires an existing executable that matches the lock. Git ignores the binary
+but tracks the lock and installer. The pinned path on this host is:
 
 ```text
 tool/qa/perfetto/.tools/trace_processor_shell-v57.2-linux-amd64
 ```
 
-## Secuencia exacta
+## Capture and analysis workflow
 
-Ejecutar desde la raiz de `hermes-android`.
+Run the commands from the repository root.
 
-1. Comprobar dispositivo, package, allowlist y fuentes sin mutar el Pixel:
+1. Check the device, package, allowlist, and data sources without changing the Pixel:
 
 ```bash
 ./tool/qa/perfetto/doctor.sh --serial "$HERMES_QA_SERIAL"
 ```
 
-2. Con la app completamente detenida, solicitar un arranque opt-in de la
-   candidata qaProfile con el puente Dart/systrace. El script falla si detecta
-   un proceso existente y nunca lo mata o reinicia:
-
-El recibo explicito queda ligado al PID lanzado y sera obligatorio para la
-captura:
+2. With the app fully stopped, request an opt-in launch of the `qaProfile`
+   candidate with the Dart/systrace bridge. The script fails if it finds a
+   running process and never kills or restarts it. The launch receipt identifies
+   the PID and is required for capture:
 
 ```bash
 ./tool/qa/perfetto/launch_trace_opt_in.sh \
@@ -95,15 +91,15 @@ captura:
   --receipt "$PWD/build/qa/perfetto/voice-server-normal/launch_receipt.txt"
 ```
 
-El comando de Activity usado incluye literalmente `--ez trace-systrace true`.
-Antes de iniciarla, el launcher resuelve el componente MAIN/LAUNCHER real con
-Package Manager, exige que pertenezca al package QA y usa `am start -n`. No usa
-el selector implicito `am start -p`, incompatible con Android 17. Su aceptacion
-no es prueba de instrumentacion; solo la traza posterior puede demostrarla.
+The Activity command includes the literal `--ez trace-systrace true`. The
+launcher resolves the actual MAIN/LAUNCHER component using Package Manager,
+requires it to belong to the QA package, and uses `am start -n`. It does not use
+the implicit `am start -p` selector, which is incompatible with Android 17.
+A successful launch is not proof of instrumentation; verify the resulting trace.
 
-3. Iniciar una captura acotada en un directorio elegido explicitamente y
-   realizar durante esos 90 segundos el escenario fisico indicado (ruta Phone
-   o Server, turno normal, barge-in, Stop o Exit):
+3. Start a bounded capture in a directory you choose. During the 90-second
+   capture, perform the identified physical-device scenario (Phone or Server
+   route; normal turn, barge-in, Stop, or Exit):
 
 ```bash
 ./tool/qa/perfetto/capture.sh \
@@ -116,20 +112,20 @@ no es prueba de instrumentacion; solo la traza posterior puede demostrarla.
   --output-dir "$PWD/build/qa/perfetto/voice-server-normal"
 ```
 
-La captura transmite Perfetto directamente a `trace.pftrace`; no crea ni borra
-un fichero remoto. El directorio contiene el config renderizado, informe del
-doctor, stderr, metadatos con SHA-256 y verificacion. Se rehusa sobrescribir
-cualquiera de esos ficheros.
+The harness streams Perfetto directly to `trace.pftrace` and does not create or
+delete a remote file. The output directory holds the rendered configuration,
+doctor report, stderr, SHA-256 metadata, and verification results. Capture
+refuses to overwrite these files.
 
-El transporte usa `adb shell -T` con stdin cerrado y stdout binario. No usa
-`adb exec-out`: en adb 37/Android 17 esa variante puede no entregar el config y
-dejar Perfetto esperando en `n_tty_read`. Un watchdog host de duracion solicitada
-mas 30 segundos termina el transporte si el trace remoto no cierra; el valor
-exacto queda registrado en `metadata.txt`.
+Transport uses `adb shell -T` with closed stdin and binary stdout. It avoids
+`adb exec-out` because on adb 37/Android 17 that variant can fail to deliver the
+configuration, leaving Perfetto blocked in `n_tty_read`. If the remote trace
+does not close, a host watchdog stops transport after the requested duration
+plus 30 seconds. `metadata.txt` records the exact timeout.
 
-4. Si la maquina no tenia `trace_processor_shell`, la captura termina con
-   estado 2 y diagnostico PENDING, conservando la traza. Instalar/verificar el
-   prebuilt fijado y ejecutar:
+4. If `trace_processor_shell` was unavailable, capture exits with status 2 and
+   PENDING diagnostics but preserves the trace. Install or verify the pinned
+   prebuilt, then run:
 
 ```bash
 ./tool/qa/perfetto/verify_trace.sh \
@@ -139,13 +135,13 @@ exacto queda registrado en `metadata.txt`.
     "$PWD/tool/qa/perfetto/.tools/trace_processor_shell-v57.2-linux-amd64"
 ```
 
-El verificador falla si no encuentra al menos un slice `hermes.voice.turn`, su
-`hermes.voice.turn_started` y al menos dos puntos `hermes.voice.*` distintos.
-Un OK aqui solo valida presencia de instrumentacion; no convierte en PASS la
-latencia, temperatura, bateria, audio, barge-in ni la QA fisica.
+Verification requires at least one `hermes.voice.turn` slice, its
+`hermes.voice.turn_started` event, and at least two distinct `hermes.voice.*`
+points. OK confirms that instrumentation is present. It does not establish a
+PASS for latency, temperature, battery, audio, barge-in, or physical-device QA.
 
-5. Generar CSV reproducibles con identidad package/UID/PID, p50/p95/p99 de
-   voz, FrameTimeline/jank, CPU sched/UID, RSS/PSS/swap, power y wakelocks:
+5. Generate reproducible CSVs for package/UID/PID identity, voice p50/p95/p99,
+   FrameTimeline/jank, CPU scheduling and UID time, RSS/PSS/swap, power, and wakelocks:
 
 ```bash
 ./tool/qa/perfetto/analyze_trace.sh \
@@ -155,32 +151,31 @@ latencia, temperatura, bateria, audio, barge-in ni la QA fisica.
     "$PWD/tool/qa/perfetto/.tools/trace_processor_shell-v57.2-linux-amd64"
 ```
 
-Cada metrica devuelve `sample_count` y `available`. Si no hay evidencia, sus
-valores permanecen `NULL`: nunca se convierten en un cero aparente. Power y
-wakelocks de kernel son contexto global limitado a la ventana de voz, no
-atribucion causal a Hermes.
+Each metric includes `sample_count` and `available`. Values remain `NULL` when
+there is no evidence; missing measurements do not count as zero. Power and
+kernel wakelocks provide system context within the voice window and cannot be
+attributed to Hermes from this trace alone.
 
-Analyzer y verificador rechazan un ejecutable indicado por argumento, variable
-de entorno o ruta local si no coincide exactamente con tamano, SHA-256,
-version y commit del lock. El SHA-256 de `trace.pftrace` debe coincidir ademas
-con `metadata.txt`; una traza intercambiada nunca puede producir PASS.
+Both the analyzer and verifier reject an executable from an argument,
+environment variable, or local path unless its size, SHA-256, version, and
+commit match the lock exactly. The `trace.pftrace` SHA-256 must also match
+`metadata.txt`; a substituted trace cannot pass.
 
-El CSV de voz separa tres clases de evidencia:
+The voice CSV separates three kinds of evidence:
 
-- percentiles offline de cada punto `hermes.voice.*`;
-- segmentos causales calculados solo cuando ambos extremos existen en el mismo
-  `run_id`/turno y mantienen orden monotono;
-- summaries acotados por turno `suffix_append_latency` y
-  `pcm_accept_latency`, con `count`, `dropped`, `p50/p95/p99/max` tal como los
-  publica la instrumentacion.
+- Offline percentiles for each `hermes.voice.*` point.
+- Causal intervals, calculated only when both endpoints are present in the same
+  `run_id`/turn and appear in monotonic order.
+- Bounded per-turn `suffix_append_latency` and `pcm_accept_latency` summaries
+  with the `count`, `dropped`, and `p50/p95/p99/max` emitted by instrumentation.
 
-Tambien conserva `stt_topology` y `last_above` con columnas de disponibilidad.
-Una topologia, un extremo de segmento o un summary ausente queda PENDING; no se
-mezclan los percentiles de summaries de distintos turnos porque no pueden
-recombinarse exactamente sin sus muestras originales.
+It also retains `stt_topology` and `last_above` with availability columns. A
+missing topology, interval endpoint, or summary remains PENDING. Per-turn
+summary percentiles are not combined because the original samples are needed
+for an exact result.
 
-6. La observacion post-Exit de diez minutos se ejecuta en otra terminal y no
-   alarga ni bloquea la captura Perfetto (que sigue limitada a 300 s):
+6. Run the ten-minute post-Exit observation in a second terminal. It does not
+   extend or block Perfetto capture, which is still capped at 300 seconds:
 
 ```bash
 ./tool/qa/perfetto/post_exit_observe.sh \
@@ -189,41 +184,40 @@ recombinarse exactamente sin sus muestras originales.
   --output-dir "$PWD/build/qa/perfetto/voice-server-exit/post-exit"
 ```
 
-Debe iniciarse al ejecutar Exit. Toma 11 muestras read-only, de 0 a 600 s. Ata
-RSS/swap, PSS de `dumpsys meminfo` y CPU de `/proc/PID/stat` al PID/starttime de
-la captura; la CPU usa el `CLK_TCK` del propio Pixel y el intervalo real entre
-muestras. Registra ademas AppOps de micro, FGS, bateria/charge counter, USB,
-thermal status y maximos skin y CPU/SoC con columnas de disponibilidad. No usa
-logcat, no resetea contadores y no inicia, detiene ni reinicia la app.
+Start it when you press Exit. It takes 11 read-only samples from 0 to 600
+seconds. RSS/swap, PSS from `dumpsys meminfo`, and CPU from `/proc/PID/stat` are
+bound to the capture PID and start time. CPU uses the Pixel's `CLK_TCK` and the
+actual interval between samples. The script also records microphone AppOps,
+FGS, battery and charge counter, USB, thermal status, and peak skin and CPU/SoC
+temperatures, with availability fields. It does not use logcat, reset counters,
+or launch, stop, or restart the app.
 
-Produce `post_exit_summary.txt` con CPU media ponderada, PSS/RSS/swap y un
-resumen de las ultimas seis muestras (cinco ciclos, aproximadamente cinco
-minutos), incluida pendiente de PSS y delta termico. Los gates CPU, PSS y
-consumo siguen marcados `PENDING`: este script no recibe ni fabrica la baseline
-idle pre-voz con la misma cadencia ni una ventana unplugged equivalente. Por
-tanto su mera ejecucion no cierra T061.
+`post_exit_summary.txt` contains weighted mean CPU, PSS/RSS/swap, and a summary
+of the last six samples (five intervals, about five minutes), including the PSS
+slope and temperature delta. CPU, PSS, and power-consumption gates stay
+`PENDING`: the script neither accepts nor invents a pre-voice idle baseline
+at the same cadence or an equivalent unplugged window. Running it does not close T061.
 
-## Limites deliberados
+## Deliberate limits
 
-- No hay lanzamiento automatico dentro de `capture.sh`: se separa el opt-in de
-  la medicion para evitar reinicios invisibles.
-- No se ejecuta una captura si falta una fuente requerida. Las fuentes de
-  energia suplementarias ausentes permanecen PENDING en el informe.
-- La configuracion esta pensada para una build `qaProfile` compilada con
-  `HERMES_VOICE_PERF_TRACE=true`; el verificador detecta una build o un arranque
-  sin eventos, pero no puede corregirlos.
-- Sin una traza con samples y un `trace_processor_shell` compatible, T042C
-  permanece PENDING aunque los scripts y SQL superen validacion estatica.
-- El lock incluido es deliberadamente `linux-amd64`; otro host debe incorporar
-  y revisar una entrada oficial distinta, no reutilizar este binario.
-- Las trazas y CSV permanecen locales/confidenciales por contener contexto de
-  procesos e hilos del sistema, aunque no recojan contenido conversacional.
-- No se infiere causalidad termica solo de Perfetto. Temperatura, carga USB,
-  ambiente y una observacion posterior a Exit deben registrarse por separado.
-- PSS, sensores skin/CPU-SoC y charge counter pueden no estar expuestos por una
-  build concreta de Android. En ese caso se conserva `available=0`/`NA`; no se
-  sustituye por RSS, temperatura de bateria o cero.
-- El APK local queda fijado por nombre, tamano y SHA-256; tambien se registran
-  fingerprint, version instalada, UID y PID. Esto no demuestra por si solo que
-  el APK local sea byte a byte el instalado: esa igualdad sigue siendo un gate
-  de instalacion/release separado.
+- `capture.sh` never launches the app. Keeping opt-in launch separate prevents
+  unnoticed restarts during measurement.
+- Capture refuses to run when required sources are missing. Unavailable
+  supplementary power sources remain PENDING in the report.
+- The configuration expects a `qaProfile` build with
+  `HERMES_VOICE_PERF_TRACE=true`. The verifier detects a build or launch with
+  no events, but cannot correct it.
+- Without a sampled trace and a compatible `trace_processor_shell`, T042C stays
+  PENDING even if the scripts and SQL pass static checks.
+- The lock targets `linux-amd64`. Add and review a separate official entry for
+  another host; do not reuse this binary.
+- Traces and CSVs stay local and confidential because they include system
+  process and thread context even without conversation content.
+- Perfetto alone cannot establish the cause of thermal changes. Record
+  temperature, USB charging, ambient conditions, and post-Exit observations separately.
+- Some Android builds may not expose PSS, skin or CPU/SoC sensors, or the charge
+  counter. Keep `available=0`/`NA`; do not substitute RSS, battery temperature, or zero.
+- Capture records the local APK's name, size, and SHA-256, plus the device
+  fingerprint, installed version, UID, and PID. This does not establish that the
+  installed and local APK are byte-identical; verify that at a separate install
+  or release gate.

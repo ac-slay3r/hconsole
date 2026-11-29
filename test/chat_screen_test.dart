@@ -2382,8 +2382,7 @@ void main() {
     CancelledTurnTombstoneStore? cancelledTurnStore,
     void Function(ActiveChat)? onChatCreated,
   }) async {
-    // Forzar locale español para que las cadenas i18n de ChatScreen coincidan
-    // con las expectativas del test (el test fue escrito en español).
+    // Keep the legacy Spanish behavior fixtures independent of the English app.
     tester.platformDispatcher.localesTestValue = [const Locale('es')];
     addTearDown(tester.platformDispatcher.clearLocalesTestValue);
 
@@ -2478,6 +2477,7 @@ void main() {
 
     await tester.pumpWidget(
       HermesApp(
+        useDeviceLocaleForTesting: true,
         connManager: connManager,
         appLock: AppLockService(prefs),
         approvalPolicy: ApprovalPolicyService(prefs),
@@ -4045,7 +4045,7 @@ void main() {
         tester.widget<TextField>(find.byType(TextField)).controller?.text,
         'Mi mensaje importante',
       );
-      expect(find.textContaining('Hermes está ocupado'), findsOneWidget);
+      expect(find.textContaining('Hermes is busy'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -16781,8 +16781,8 @@ void main() {
 
       expect(
         find.text(
-          'No se puede continuar esta conversación en directo. '
-          'El historial se conserva y puedes iniciar un chat nuevo.',
+          'This conversation can’t continue live. '
+          'Its history remains available, and you can start a new chat.',
         ),
         findsOneWidget,
       );
@@ -16797,9 +16797,9 @@ void main() {
     (tester) async {
       const prompt = 'continúa esta conversación desde el móvil';
       const safeMessage =
-          'No se puede continuar en directo porque esta conversación pertenece '
-          'a otro gateway o proceso. El historial se conserva y puedes iniciar '
-          'un chat nuevo.';
+          'This conversation can’t continue live because it belongs to '
+          'another gateway or process. Its history remains available, and '
+          'you can still start a new chat.';
       final connection = _remoteConn('conn-owned-elsewhere');
       final gateway = _SubmissionGateway()
         ..submitError = const _ReasonedPromptRejection(
@@ -16831,7 +16831,7 @@ void main() {
         safeMessage,
       );
       expect(
-        find.textContaining('No se puede continuar en directo'),
+        find.textContaining('This conversation can’t continue live'),
         findsOneWidget,
       );
       expect(find.textContaining('TuiGatewayRpcError'), findsNothing);
@@ -16871,7 +16871,7 @@ void main() {
         hasLength(1),
       );
       expect(
-        find.textContaining('No se puede continuar en directo'),
+        find.textContaining('This conversation can’t continue live'),
         findsOneWidget,
       );
       expect(find.textContaining('TuiGatewayRpcError'), findsNothing);
@@ -24604,7 +24604,7 @@ void main() {
 
     final error = find
         .textContaining(
-          'No se pudo completar la respuesta: Fallo parcial único',
+          'The response could not be completed: Fallo parcial único',
         )
         .first;
     expect(
@@ -24705,7 +24705,7 @@ void main() {
 
       final error = find
           .textContaining(
-            'No se pudo completar la respuesta: Fallo virtualizado único',
+            'The response could not be completed: Fallo virtualizado único',
           )
           .first;
       expect(

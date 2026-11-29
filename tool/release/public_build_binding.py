@@ -17,10 +17,7 @@ PUBLIC_APKS = {
     "app-armeabi-v7a-full-release.apk": "armeabi-v7a",
     "app-x86_64-full-release.apk": "x86_64",
 }
-BUILD_COMMAND = (
-    "flutter build apk --release --flavor full --split-per-abi "
-    "--dart-define=HERMES_FLAVOR=full --dart-define=HERMES_LOCAL_AGENT=true"
-)
+BUILD_COMMAND = double_build_manifest.BUILD_COMMANDS["direct-public"]
 
 
 def artifact_entry(path: Path) -> dict[str, Any]:

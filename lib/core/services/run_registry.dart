@@ -174,7 +174,7 @@ class RunRegistry {
             .toList();
       } catch (e) {
         debugPrint(
-          '[run-registry] excepción silenciada (fallback: records = []): $e',
+          '[run-registry] ignored exception (fallback: records = []): $e',
         );
         records = [];
       }

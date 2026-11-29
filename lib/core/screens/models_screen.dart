@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../l10n/app_localizations.dart';
 import '../../main.dart';
+import '../config/build_features.dart';
 import '../services/bridge_manager.dart';
 import '../services/connection_manager.dart';
 import '../services/custom_model_discovery.dart';
@@ -732,7 +733,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
           profile: _profile,
           baseUrl: providerBaseUrl,
         );
-        if (!done) throw Exception('El Dashboard rechazó el cambio');
+        if (!done) throw Exception('The Dashboard rejected the change');
         await _load();
         if (mounted) {
           HermesNotice.of(context).showSnackBar(
@@ -1511,7 +1512,8 @@ class _ModelsScreenState extends State<ModelsScreen> {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
         children: [
-          if (widget.connection.kind != InstanceKind.localhost)
+          if (kMobileBridgeEnabled &&
+              widget.connection.kind != InstanceKind.localhost)
             BridgeUpdateBanner(
               bridge: _bridge,
               connection: widget.connection,

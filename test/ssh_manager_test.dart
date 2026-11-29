@@ -69,11 +69,11 @@ void main() {
     test('mensajes de red reconocibles', () {
       expect(
         SshManager.describeError(Exception('Connection refused')),
-        contains('rechazada'),
+        'Connection refused (is SSH running?).',
       );
       expect(
         SshManager.describeError(Exception('Connection timed out')),
-        contains('espera'),
+        'Connection timed out (host or port unreachable).',
       );
     });
   });

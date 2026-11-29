@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import double_build_manifest
 import inspect_public_apk as inspector
 import play_build_binding as build_binding
 import public_build_binding
@@ -347,6 +348,8 @@ def validate_provenance(
     source_root: Path,
     tool_policy: Path = REVIEWED_POLICY,
     inspection_log: Path | None = None,
+    *,
+    double_build_manifest_path: Path | None = None,
 ) -> None:
     assets = directory(asset_directory)
     archive_file = regular_file(archive_path)
@@ -365,15 +368,31 @@ def validate_provenance(
         raise ProvenanceError(f"expectations: {expected_file}: APK package expectation does not match the reviewed contract")
     if contract["displayName"] is not None and expected["label"] != contract["displayName"]:
         raise ProvenanceError(f"expectations: {expected_file}: APK label expectation does not match the reviewed contract")
-    artifacts = [regular_file(assets / name) for name in public_build_binding.PUBLIC_APKS]
-    try:
-        source, inputs = build_binding.source_and_inputs(source_root)
-    except build_binding.BindingError as error:
-        raise ProvenanceError(f"source binding: {source_root}: source/input identity rejected: {error}") from error
+    selected = None
+    selected_artifacts = {}
+    if double_build_manifest_path is not None:
+        manifest_file = regular_file(double_build_manifest_path)
+        if is_within(manifest_file, assets):
+            raise ProvenanceError("selected private build manifest must be outside public assets")
+        try:
+            selected = double_build_manifest.validate_output(
+                manifest_file, source_root, "direct-public", expected_signer_sha256=signer
+            )
+        except double_build_manifest.ManifestError as error:
+            raise ProvenanceError("selected private build manifest or build output did not validate") from error
+        source, inputs = selected["source"], selected["inputs"]
+        selected_artifacts = {entry["name"]: entry for entry in selected["replicas"]["a"]["artifacts"]}
+    else:
+        try:
+            source, inputs = build_binding.source_and_inputs(source_root)
+        except build_binding.BindingError as error:
+            raise ProvenanceError(f"source binding: {source_root}: source/input identity rejected: {error}") from error
     with tarfile.open(archive_file, mode="r:gz") as archive:
-        rebuild, _ = read_archive_json(
+        rebuild, rebuild_bytes = read_archive_json(
             archive, "release-evidence/rebuild-comparison.json"
         )
+        if selected is not None and hashlib.sha256(rebuild_bytes).hexdigest() != selected["comparison"]["sha256"]:
+            raise ProvenanceError("archived rebuild comparison differs from selected private build")
         try:
             rebuild_artifacts = {
                 exact(item, {"name", "byteIdentical", "firstSha256", "secondSha256"})[
@@ -388,6 +407,10 @@ def validate_provenance(
         for name, abi in public_build_binding.PUBLIC_APKS.items():
             artifact = regular_file(assets / name)
             artifact_sha256 = inspector.sha256_file(artifact)
+            if selected is not None:
+                selected_entry = selected_artifacts[name]
+                if selected_entry["size"] != artifact.stat().st_size or selected_entry["sha256"] != artifact_sha256:
+                    raise ProvenanceError(f"{name}: APK differs from replica A of selected private build")
             rebuild_artifact = rebuild_artifacts[name]
             if (
                 rebuild_artifact["byteIdentical"] is not True
@@ -446,8 +469,8 @@ def validate_provenance(
                     artifact_inventory,
                     expected_fingerprint=inputs["buildInputsSha256"],
                     expected_commit=source["commit"],
-                    artifact_name=name,
-                    artifact_sha256=inspector.sha256_file(artifact),
+                    artifact=artifact,
+                    artifact_sha256=artifact_sha256,
                 )
             except (KeyError, verify_license_reviews.LicenseError) as error:
                 raise ProvenanceError(f"license evidence: {prefix + '/fullRelease.license-review.json and companion inventories'}: {error}") from error
@@ -460,11 +483,13 @@ def main() -> int:
     parser.add_argument("--trusted-toolchain", type=Path, required=True)
     parser.add_argument("--asset-directory", type=Path, required=True)
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--double-build-manifest", type=Path,
+                        help="retained owner-private manifest required by the final publication gate")
     args = parser.parse_args()
     try:
         if args.check_toolchain:
-            if args.archive is not None:
-                raise ProvenanceError(f"arguments: {'--archive'}: forbidden with --check-toolchain")
+            if args.archive is not None or args.double_build_manifest is not None:
+                raise ProvenanceError("arguments: --archive and --double-build-manifest are forbidden with --check-toolchain")
             resolve_toolchain(args.trusted_toolchain, args.asset_directory)
             message = "Trusted Android toolchain validation passed."
         else:
@@ -501,8 +526,11 @@ def main() -> int:
                     signer,
                     args.trusted_toolchain,
                     REVIEWED_ROOT,
+                    double_build_manifest_path=args.double_build_manifest,
                 )
             message = "Public APK provenance validation passed."
+            if args.double_build_manifest is None:
+                message += " Selected private build not checked; this is not the final publication gate."
     except (OSError, ProvenanceError, inspector.InspectionError, subprocess.TimeoutExpired, tarfile.TarError) as error:
         detail = str(error)
         suffix = f": {detail}" if detail else ""

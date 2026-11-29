@@ -64,9 +64,9 @@ void main() {
         );
         expect(
           args['title'],
-          'Hermes respondió en Server privado · Plan de precios detalle oculto',
+          'Hermes replied in Server privado · Plan de precios detalle oculto',
         );
-        expect(args['body'], 'Respuesta lista. Toca para abrir.');
+        expect(args['body'], 'Reply ready. Tap to open.');
         expect(android['style'], 0); // AndroidNotificationStyle.defaultStyle
         expect(android.containsKey('actions'), isFalse);
         expect(android['subText'], isNull);
@@ -98,9 +98,9 @@ void main() {
       );
       expect(
         failedArgs['title'],
-        'Problema en Server privado · Plan de precios detalle oculto',
+        'Problem in Server privado · Plan de precios detalle oculto',
       );
-      expect(failedArgs['body'], 'El agente no pudo completar la tarea.');
+      expect(failedArgs['body'], 'The agent could not complete the task.');
       expect(failedAndroid['style'], 0);
       expect(failedAndroid.containsKey('actions'), isFalse);
       expect(failedAndroid['subText'], isNull);

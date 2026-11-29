@@ -221,7 +221,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
     if (mounted) {
       setState(() {
         _stage = _OllamaStage.starting;
-        _ollamaMsg = 'Arrancando el servidor en :11434…';
+        _ollamaMsg = 'Starting the server on port 11434…';
       });
     }
     await _termux.startOllama();
@@ -237,9 +237,9 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       _stage = _OllamaStage.error;
       _errorFromInstall = false;
       _ollamaMsg =
-          'El servidor no respondió en :11434. Suele ser que Android '
-          'congeló Termux: abre Termux, déjalo en primer plano y reintenta. '
-          'Pulsa «Ver log del servidor» para la causa exacta.';
+          'The server did not respond on port 11434. Android may have '
+          'paused Termux. Open Termux, keep it in the foreground, and try again. '
+          'Tap "View server log" for details.';
     });
   }
 
@@ -299,18 +299,16 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
           ? await _termux.readOllamaServeLog()
           : await _termux.readOllamaInstallLog();
     } catch (e) {
-      log = 'No se pudo leer el log: $e';
+      log = 'Could not read the log: $e';
     }
     if (!mounted) return;
     final colors = Theme.of(context).hermes;
-    final title = server
-        ? 'Log del servidor Ollama'
-        : 'Log de instalación de Ollama';
+    final title = server ? 'Ollama server log' : 'Ollama install log';
     final empty = server
-        ? 'Sin log del servidor todavía. Pulsa «Arrancar» y vuelve a mirar aquí '
-              'si no levanta.'
-        : 'Sin log todavía. Pulsa "Instalar" y vuelve a mirar aquí si tarda o '
-              'falla.';
+        ? 'No server log yet. Tap "Start" and check here again '
+              'if the server does not start.'
+        : 'No install log yet. Tap "Install" and check here again if installation '
+              'takes too long or fails.';
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -345,8 +343,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
     if (mounted) {
       setState(() {
         _stage = _OllamaStage.installing;
-        _ollamaMsg =
-            'Descargando Ollama… (pkg install, puede tardar unos minutos)';
+        _ollamaMsg = 'Downloading Ollama… (pkg install may take a few minutes)';
       });
     }
     await _termux.installOllama();
@@ -370,15 +367,15 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
           _stage = _OllamaStage.error;
           _errorFromInstall = true;
           _ollamaMsg =
-              'La instalación no terminó a tiempo. '
-              'Pulsa "Ver log de instalación" para ver por qué.';
+              'Installation did not finish in time. '
+              'Tap "View install log" for details.';
         });
       }
       return false;
     }
     if (mounted) {
       setState(
-        () => _ollamaMsg = 'Instalado. Arrancando el servidor en :11434…',
+        () => _ollamaMsg = 'Installed. Starting the server on port 11434…',
       );
     }
     await _termux.startOllama();
@@ -398,8 +395,8 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
         _stage = _OllamaStage.error;
         _errorFromInstall = false;
         _ollamaMsg =
-            'Ollama se instaló pero no respondió en :11434. '
-            'Pulsa «Ver log del servidor» para la causa.';
+            'Ollama installed but did not respond on port 11434. '
+            'Tap "View server log" for details.';
       });
     }
     return false;
@@ -800,10 +797,10 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       );
       if (token == null || token.isEmpty) {
         summary =
-            'No se pudo conectar con el bridge local (:9131).\n'
-            '${fresh ? '' : 'Además, no pude actualizar el bridge a la versión '
-                      'de esta app (${AgentRuntimeConsts.expectedBridgeVersion}).\n'}'
-            '¿Está el agente local arrancado? Arráncalo y reintenta.';
+            'Could not connect to the local Mobile Bridge (port 9131).\n'
+            '${fresh ? '' : 'Could not update Mobile Bridge to the version required '
+                      'by this app (${AgentRuntimeConsts.expectedBridgeVersion}).\n'}'
+            'Make sure the local agent is running, then try again.';
       } else {
         final client = BridgeClient(baseUrl: base, token: token);
         try {
@@ -811,13 +808,13 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
           final s = (res['summary'] as String?)?.trim() ?? '';
           summary = s.isNotEmpty
               ? s
-              : 'El diagnóstico no devolvió resumen.\n$res';
+              : 'The diagnostic did not return a summary.\n$res';
         } finally {
           client.close();
         }
       }
     } catch (e) {
-      summary = 'No se pudo ejecutar el diagnóstico: $e';
+      summary = 'Could not run the diagnostic: $e';
     }
     if (!mounted) return;
     Navigator.of(context, rootNavigator: true).pop(); // cierra el progreso
@@ -863,10 +860,10 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       );
       if (token == null || token.isEmpty) {
         summary =
-            'No se pudo conectar con el bridge local (:9131).\n'
-            '${fresh ? '' : 'Además, no pude actualizar el bridge a la versión '
-                      'de esta app (${AgentRuntimeConsts.expectedBridgeVersion}).\n'}'
-            '¿Está el agente local arrancado? Arráncalo y reintenta.';
+            'Could not connect to the local Mobile Bridge (port 9131).\n'
+            '${fresh ? '' : 'Could not update Mobile Bridge to the version required '
+                      'by this app (${AgentRuntimeConsts.expectedBridgeVersion}).\n'}'
+            'Make sure the local agent is running, then try again.';
       } else {
         final client = BridgeClient(baseUrl: base, token: token);
         try {
@@ -874,13 +871,13 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
           final s = (res['summary'] as String?)?.trim() ?? '';
           summary = s.isNotEmpty
               ? s
-              : 'El benchmark no devolvió resumen.\n$res';
+              : 'The benchmark did not return a summary.\n$res';
         } finally {
           client.close();
         }
       }
     } catch (e) {
-      summary = 'No se pudo ejecutar el benchmark: $e';
+      summary = 'Could not run the benchmark: $e';
     }
     if (!mounted) return;
     Navigator.of(context, rootNavigator: true).pop(); // cierra el progreso
@@ -929,22 +926,24 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       );
       if (token == null || token.isEmpty) {
         summary =
-            'No se pudo conectar con el bridge local (:9131).\n'
-            '${fresh ? '' : 'Además, no pude actualizar el bridge a la versión '
-                      'de esta app (${AgentRuntimeConsts.expectedBridgeVersion}).\n'}'
-            '¿Está el agente local arrancado? Arráncalo y reintenta.';
+            'Could not connect to the local Mobile Bridge (port 9131).\n'
+            '${fresh ? '' : 'Could not update Mobile Bridge to the version required '
+                      'by this app (${AgentRuntimeConsts.expectedBridgeVersion}).\n'}'
+            'Make sure the local agent is running, then try again.';
       } else {
         final client = BridgeClient(baseUrl: base, token: token);
         try {
           final res = await client.gpuProbe();
           final s = (res['summary'] as String?)?.trim() ?? '';
-          summary = s.isNotEmpty ? s : 'La sonda no devolvió resumen.\n$res';
+          summary = s.isNotEmpty
+              ? s
+              : 'The GPU check did not return a summary.\n$res';
         } finally {
           client.close();
         }
       }
     } catch (e) {
-      summary = 'No se pudo ejecutar la sonda de GPU: $e';
+      summary = 'Could not run the GPU check: $e';
     }
     if (!mounted) return;
     Navigator.of(context, rootNavigator: true).pop(); // cierra el progreso
@@ -957,7 +956,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
 
   Future<void> _showDiagDialog(
     String summary, {
-    String title = 'Diagnóstico local',
+    String title = 'Local diagnostic',
   }) async {
     await showDialog<void>(
       context: context,
@@ -975,7 +974,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
           TextButton(
             onPressed: () {
               Clipboard.setData(ClipboardData(text: summary));
-              _toast('Diagnóstico copiado');
+              _toast('Diagnostic copied');
             },
             child: Text(Strings.of(context).commonCopy),
           ),
@@ -1044,8 +1043,8 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
   /// motor se aplica al pulsar «Usar» en un modelo del panel correspondiente.
   Widget _engineSelector(HermesThemeColors colors) {
     final caption = _engine == _LocalEngine.gpu
-        ? 'GPU: OlliteRT corre el modelo en la GPU/NPU del móvil (más rápido).'
-        : 'CPU: Ollama on-device. Fallback optimizado «por si acaso».';
+        ? 'GPU: OlliteRT runs the model on your phone’s GPU or NPU for better performance.'
+        : 'CPU: An optimized on-device fallback with Ollama.';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1094,9 +1093,8 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
     _catalogSection(colors),
   ];
 
-  /// Panel GPU: estado de OlliteRT + modelos servidos (con «Usar») + acceso a
-  /// la tienda de modelos `.litertlm`. Si OlliteRT no responde, guía para
-  /// instalarlo/abrirlo.
+  /// Shows OlliteRT status, models it serves, and the `.litertlm` model store.
+  /// Offers setup instructions when OlliteRT is not responding.
   List<Widget> _gpuPanel(HermesThemeColors colors) {
     final snap = _olliteRt;
     final running = snap?.isRunning ?? false;
@@ -1121,20 +1119,20 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
     // al re-pulsarlo porque ya había snapshot).
     final probing = _olliteRtProbing;
     final (IconData icon, String title, Color color) = probing
-        ? (Icons.hourglass_empty, 'Comprobando OlliteRT…', colors.accent)
+        ? (Icons.hourglass_empty, 'Checking OlliteRT…', colors.accent)
         : running
         ? (
             Icons.check_circle_outline,
-            'OlliteRT en marcha (:$kOlliteRtDefaultPort)',
+            'OlliteRT is running (:$kOlliteRtDefaultPort)',
             colors.success,
           )
-        : (Icons.bolt_outlined, 'OlliteRT no responde', colors.warning);
+        : (Icons.bolt_outlined, 'OlliteRT is not responding', colors.warning);
     final modelsLine = running
         ? (snap!.models.isEmpty
-              ? 'Servidor arriba, sin modelos cargados. Arranca uno en OlliteRT.'
-              : '${snap.models.length} modelo(s) servido(s).')
-        : 'Instala OlliteRT y arranca el servidor de un modelo .litertlm para '
-              'usar la GPU. La app llega por loopback a 127.0.0.1:$kOlliteRtDefaultPort.';
+              ? 'The server is running without a model. Start one in OlliteRT.'
+              : '${snap.models.length} ${snap.models.length == 1 ? 'model' : 'models'} available.')
+        : 'Install OlliteRT and start serving a .litertlm model to '
+              'use the GPU. The app connects at 127.0.0.1:$kOlliteRtDefaultPort.';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       decoration: BoxDecoration(
@@ -1195,7 +1193,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
               _pill(
                 colors,
                 icon: running ? Icons.open_in_new : Icons.download_outlined,
-                label: running ? 'Abrir OlliteRT' : 'Instalar OlliteRT (beta)',
+                label: running ? 'Open OlliteRT' : 'Install OlliteRT (beta)',
                 color: colors.accent,
                 onTap: _openOlliteRt,
               ),
@@ -1338,8 +1336,8 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       if (!ok) throw Exception('launchUrl=false');
       if (mounted) {
         _toast(
-          'Abriendo la descarga de OlliteRT (solo hay versión beta por '
-          'ahora). Instala la última a mano y vuelve a pulsar «Comprobar».',
+          'Opening the OlliteRT beta download. Install the latest beta '
+          'manually and tap "Check" again.',
         );
       }
     } catch (e) {
@@ -1348,7 +1346,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       );
       if (mounted) {
         _toast(
-          'No se pudo abrir la descarga de OlliteRT '
+          'Could not open the OlliteRT download '
           '($kOlliteRtReleasesUrl).',
         );
       }
@@ -1378,7 +1376,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       ),
       _OllamaStage.stopped => (
         Icons.pause_circle_outline,
-        'Ollama está instalado pero el servidor no responde en :11434.',
+        'Ollama is installed, but the server is not responding on port 11434.',
         colors.warning,
       ),
       _OllamaStage.notInstalled => (
@@ -1388,7 +1386,7 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
       ),
       _OllamaStage.unknown => (
         Icons.help_outline,
-        'No se pudo comprobar Ollama (Termux no respondió).',
+        'Could not check Ollama (Termux did not respond).',
         colors.warning,
       ),
       _OllamaStage.error => (
@@ -1476,16 +1474,16 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
 
     final (String hint, List<Widget> buttons) = switch (_stage) {
       _OllamaStage.stopped => (
-        'El servidor no está arrancado. Pulsa «Arrancar» para levantarlo en :11434.',
+        'The server is not running. Tap "Start" to run it on port 11434.',
         [
-          logPill('Ver log del servidor', server: true),
-          primary(Icons.play_arrow_rounded, 'Arrancar', _startDaemon),
+          logPill('View server log', server: true),
+          primary(Icons.play_arrow_rounded, 'Start', _startDaemon),
         ],
       ),
       _OllamaStage.notInstalled => (
         s.ollNotInstalledHint,
         [
-          logPill('Ver log', server: false),
+          logPill('View install log', server: false),
           primary(Icons.download_rounded, s.ollInstallNow, () async {
             final ok = await _installAndStart();
             if (ok) await _refresh();
@@ -1493,14 +1491,14 @@ class _OllamaModelsScreenState extends State<OllamaModelsScreen> {
         ],
       ),
       _OllamaStage.unknown => (
-        'Abre Termux (déjalo en primer plano) y reintenta el diagnóstico.',
+        'Open Termux, keep it in the foreground, and try the diagnostic again.',
         [primary(Icons.refresh_rounded, s.ollRetry, _refresh)],
       ),
       _OllamaStage.error => (
         _errorFromInstall ? s.ollNotInstalledHint : '',
         [
           logPill(
-            _errorFromInstall ? 'Ver log' : 'Ver log del servidor',
+            _errorFromInstall ? 'View install log' : 'View server log',
             server: !_errorFromInstall,
           ),
           primary(Icons.refresh_rounded, s.ollRetry, () async {

@@ -1,5 +1,4 @@
-// Conexión remota guiada. La ruta principal evita preguntas técnicas: escanear
-// un QR existente o preparar el servidor en tres pasos (SO → copiar → escanear).
+// Guided remote connection: scan an existing QR code or prepare a server.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -17,7 +16,7 @@ import 'server_setup_screen.dart';
 class ConnectChooserScreen extends StatefulWidget {
   final ConnectionManager connManager;
 
-  /// Se llama cuando se ha creado una conexión (para cerrar el onboarding).
+  /// Called when a connection is created so onboarding can close.
   final VoidCallback? onDone;
 
   const ConnectChooserScreen({
@@ -31,20 +30,18 @@ class ConnectChooserScreen extends StatefulWidget {
 }
 
 class _ConnectChooserScreenState extends State<ConnectChooserScreen> {
-  /// Enlace de emparejado pegado por el usuario (si lo hay).
+  /// Pairing link pasted by the user, if any.
   PairingLink? _detected;
 
-  /// Lee el portapapeles SOLO bajo demanda (botón "Pegar enlace"): la lectura
-  /// automática en initState disparaba el aviso del sistema "ha accedido al
-  /// portapapeles" en cada apertura, sin gesto del usuario (spec 028 A-009).
+  /// Read the clipboard only when the user taps "Paste link". Reading it in
+  /// initState triggered an unsolicited system clipboard notice (spec 028 A-009).
   Future<void> _pasteLink() async {
     try {
       final data = await Clipboard.getData('text/plain');
       final link = PairingLink.tryParse(data?.text ?? '');
       if (!mounted) return;
       if (link != null) {
-        // Muestra la tarjeta con host:puerto para que el usuario confirme
-        // antes de abrir el alta precargada.
+        // Let the user confirm the host and port before opening the editor.
         setState(() => _detected = link);
       } else {
         HermesNotice.of(context).showSnackBar(
@@ -53,7 +50,7 @@ class _ConnectChooserScreenState extends State<ConnectChooserScreen> {
         );
       }
     } catch (_) {
-      // El portapapeles puede no estar disponible; sin detección, sin problema.
+      // The clipboard may be unavailable; leave the link unset in that case.
     }
   }
 
@@ -269,7 +266,7 @@ class _ConnectionDiagram extends StatelessWidget {
   }
 }
 
-/// Banner destacado cuando se detecta un enlace de emparejado en el portapapeles.
+/// Banner shown when the clipboard contains a pairing link.
 class _DetectedLinkCard extends StatelessWidget {
   final HermesThemeColors colors;
   final String title;

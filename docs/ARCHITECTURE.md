@@ -1,6 +1,10 @@
-# Arquitectura — Hermes Mobile Client
+# Architecture — Hermes Mobile Client
 
-## Diagrama de alto nivel
+This is the original architecture sketch. Its proposed file layout and candidate
+endpoints do not describe the current tree. For the current setup, see
+[Installation](INSTALLATION.md) and [Configuration](CONFIGURATION.md).
+
+## High-level diagram
 
 ```
 [Android App - Flutter]
@@ -16,7 +20,7 @@
     └── MCP
 ```
 
-## Capas de la app (objetivo)
+## App layers (target structure)
 
 ```
 lib/
@@ -24,45 +28,47 @@ lib/
 ├── app/
 │   └── app.dart              # MaterialApp, router, theme
 ├── features/
-│   ├── chat/                 # Feature principal
-│   │   ├── data/             # API calls a Gateway
-│   │   ├── domain/           # Modelos, entidades
-│   │   └── presentation/     # Screens, widgets
-│   ├── settings/             # URL Gateway, API key
-│   ├── auth/                 # Gestión API key
-│   └── attachments/          # Adjuntos (fase futura)
+│   ├── chat/                 # Main feature
+│   │   ├── data/             # Gateway API calls
+│   │   ├── domain/           # Models and entities
+│   │   └── presentation/     # Screens and widgets
+│   ├── settings/             # Gateway URL, API key
+│   ├── auth/                 # API key management
+│   └── attachments/          # Attachments (future phase)
 ├── core/
-│   ├── api/                  # Cliente HTTP base
+│   ├── api/                  # Base HTTP client
 │   ├── storage/              # Secure storage wrapper
-│   ├── error/                # Tipos de error
-│   └── config/               # Constantes
+│   ├── error/                # Error types
+│   └── config/               # Constants
 └── shared/
-    ├── widgets/              # Componentes reutilizables
-    └── theme/                # Temas claro/oscuro
+    ├── widgets/              # Reusable components
+    └── theme/                # Light and dark themes
 ```
 
-## Conexión con Hermes Gateway
+## Connecting to Hermes Gateway
 
-- Protocolo: HTTP/HTTPS + SSE para streaming
-- Autenticación: API key en header `Authorization: Bearer <key>`
-- Endpoints conocidos (pendiente de verificar en audit):
-  - `/chat` — chat principal
-  - `/health` — estado del servidor
-  - (completar tras audit de hermes-android)
+- Protocol: HTTP/HTTPS with SSE for streaming
+- Authentication: API key in the `Authorization: Bearer ***` header
+- Candidate endpoints (pending audit):
+  - `/chat` — main chat endpoint
+  - `/health` — server status
+  - Complete the list after auditing hermes-android.
 
-## Almacenamiento seguro
+## Secure storage
 
 - API key: `flutter_secure_storage` → Android Keystore
-- URL del gateway: SharedPreferences (no es secreto)
-- Historial: local DB (SQLite / Isar, a decidir)
+- Gateway URL: SharedPreferences (not a secret)
+- History: local database (SQLite or Isar; undecided)
 
-## Conectividad
+## Connectivity
 
-- **Tailscale**: preferida, sin exposición pública de puertos
-- **LAN directa**: para homelab con red local
-- **HTTPS con cert propio**: requiere trust anchor en la app
-- **No requerido**: Google Play Services, FCM, ningún servicio cloud
+- **Tailscale**: preferred; no public ports required
+- **Direct LAN**: for a homelab on the local network
+- **HTTPS with a custom certificate**: requires a trust anchor in the app
+- **Not required**: Google Play Services, FCM, or any cloud service
 
-## Decisiones de diseño pendientes
+## Related documents
 
-Ver `docs/DECISIONS.md`
+- [Installation](INSTALLATION.md)
+- [Configuration](CONFIGURATION.md)
+- [Upstream contract](UPSTREAM_CONTRACT.md)

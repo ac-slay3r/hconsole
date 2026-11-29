@@ -147,10 +147,6 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
       _identityTouched && _identitySignature != _baselineIdentitySignature;
   bool get _dirty => _titleDirty || _identityDirty;
 
-  bool get _spanish =>
-      Localizations.localeOf(context).languageCode.toLowerCase() == 'es';
-  String _text(String es, String en) => _spanish ? es : en;
-
   @override
   void initState() {
     super.initState();
@@ -361,12 +357,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
       if (!mounted) return;
       messenger.showSnackBar(
         SnackBar(
-          content: Text(
-            _text(
-              'Usa una imagen PNG, JPEG, WebP o GIF de hasta 15 MB.',
-              'Use a PNG, JPEG, WebP, or GIF image up to 15 MB.',
-            ),
-          ),
+          content: Text('Use a PNG, JPEG, WebP, or GIF image up to 15 MB.'),
         ),
       );
     } finally {
@@ -478,21 +469,18 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
     _discardDialogOpen = true;
     final discard = await showHermesDialog<bool>(
       context: context,
-      title: _text('¿Descartar cambios?', 'Discard changes?'),
-      message: _text(
-                'La identidad del bot todavía no se ha guardado.',
-                'The bot identity has not been saved yet.',
-              ),
+      title: 'Discard changes?',
+      message: 'The bot identity has not been saved yet.',
       actions: [
         HermesDialogAction(
           key: const ValueKey('profile-editor-keep-editing'),
-          label: _text('Seguir editando', 'Keep editing'),
+          label: 'Keep editing',
           value: false,
           style: HermesDialogActionStyle.cancel,
         ),
         HermesDialogAction(
           key: const ValueKey('profile-editor-discard'),
-          label: _text('Descartar', 'Discard'),
+          label: 'Discard',
           value: true,
           style: HermesDialogActionStyle.destructive,
         ),
@@ -545,7 +533,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
-                    _text('Sin guardar', 'Unsaved'),
+                    'Unsaved',
                     style: TextStyle(
                       color: colors.warning,
                       fontSize: 11.5,
@@ -573,10 +561,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
                   Padding(
                     padding: const EdgeInsets.only(left: 4, top: 4),
                     child: Text(
-                      _text(
-                        'El identificador @$_profileName no cambia',
-                        'The @$_profileName identifier does not change',
-                      ),
+                      'The @$_profileName identifier does not change',
                       style: TextStyle(
                         color: colors.textDisabled,
                         fontSize: 12,
@@ -586,7 +571,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
                   ),
                   const SizedBox(height: 22),
                   Text(
-                    _text('Personalizar', 'Customize'),
+                    'Customize',
                     style: TextStyle(
                       color: colors.textPrimary,
                       fontWeight: FontWeight.w800,
@@ -598,11 +583,11 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
                     children: [
                       BotSettingsRow(
                         rowKey: const ValueKey('profile-editor-identity-row'),
-                        label: _text('Identidad visual', 'Visual identity'),
+                        label: 'Visual identity',
                         summary: switch (_mode) {
-                          _IdentityMode.pet => _text('Mascota', 'Pet'),
-                          _IdentityMode.image => _text('Imagen', 'Image'),
-                          _IdentityMode.face => _text('Cara', 'Face'),
+                          _IdentityMode.pet => 'Pet',
+                          _IdentityMode.image => 'Image',
+                          _IdentityMode.face => 'Face',
                         },
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -638,23 +623,23 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
                         ),
                       _infoRow(
                         colors,
-                        label: _text('Descripción', 'Description'),
+                        label: 'Description',
                         value: widget.profile.description.trim().isEmpty
-                            ? _text('Sin descripción', 'No description')
+                            ? 'No description'
                             : widget.profile.description,
                       ),
                       _infoRow(
                         colors,
                         label: copy.modelLabel,
                         value: widget.profile.model.trim().isEmpty
-                            ? _text('Automático', 'Automatic')
+                            ? 'Automatic'
                             : widget.profile.model,
                       ),
                       _navRow(
                         colors,
                         key: const ValueKey('profile-editor-skills-row'),
                         label: copy.skills,
-                        value: _text('Ver skills', 'View skills'),
+                        value: 'View skills',
                         onTap: widget.onOpenSkills,
                       ),
                     ],
@@ -767,7 +752,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
     children: [
       _modeTile(
         key: const ValueKey('profile-editor-mode-pet'),
-        label: _text('Mascota', 'Pet'),
+        label: 'Pet',
         icon: Icons.pets_outlined,
         selected: _mode == _IdentityMode.pet,
         onTap: () => _selectMode(_IdentityMode.pet),
@@ -775,7 +760,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
       ),
       _modeTile(
         key: const ValueKey('profile-editor-mode-image'),
-        label: _text('Imagen', 'Image'),
+        label: 'Image',
         icon: Icons.image_outlined,
         selected: _mode == _IdentityMode.image,
         onTap: () => _selectMode(_IdentityMode.image),
@@ -783,7 +768,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
       ),
       _modeTile(
         key: const ValueKey('profile-editor-mode-face'),
-        label: _text('Cara', 'Face'),
+        label: 'Face',
         icon: Icons.face_outlined,
         selected: _mode == _IdentityMode.face,
         onTap: () => _selectMode(_IdentityMode.face),
@@ -973,7 +958,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
     return HermesBotFace(
       visual: visual,
       size: size,
-      semanticLabel: _text('Cara del bot', 'Bot face'),
+      semanticLabel: 'Bot face',
       animate: true,
     );
   }
@@ -991,10 +976,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
           }),
         ),
       Text(
-        _text(
-          'PNG, JPEG, WebP o GIF. Se recorta al centro y se guarda cuadrada.',
-          'PNG, JPEG, WebP, or GIF. Center-cropped and saved square.',
-        ),
+        'PNG, JPEG, WebP, or GIF. Center-cropped and saved square.',
         style: TextStyle(color: colors.textSecondary, fontSize: 12.5),
       ),
       const SizedBox(height: 12),
@@ -1004,8 +986,8 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
         icon: Icon(_pickingImage ? Icons.hourglass_top : Icons.photo_library),
         label: Text(
           _pickedAvatar == null && _remoteAvatar == null
-              ? _text('Elegir imagen', 'Choose image')
-              : _text('Cambiar imagen', 'Change image'),
+              ? 'Choose image'
+              : 'Change image',
         ),
       ),
     ],
@@ -1025,7 +1007,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
         }),
         onClassic: (value) => _changeIdentity(() => _classic = value),
       ),
-      HermesSectionHeader(_text('Silueta', 'Silhouette')),
+      HermesSectionHeader('Silhouette'),
       Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -1046,7 +1028,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
       profileName: _profileName,
     )!;
     return Tooltip(
-      message: kind ?? _text('Automática', 'Automatic'),
+      message: kind ?? 'Automatic',
       child: Semantics(
         selected: selected,
         button: true,
@@ -1176,10 +1158,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          _text(
-            'También hay una imagen guardada. La mascota tiene prioridad.',
-            'A saved image also exists. The pet takes priority.',
-          ),
+          'A saved image also exists. The pet takes priority.',
           style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
         ),
         const SizedBox(height: 4),
@@ -1188,7 +1167,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
           onPressed: _remoteAvatar == null
               ? null
               : () => _changeIdentity(() => _mode = _IdentityMode.image),
-          child: Text(_text('Usar imagen', 'Use image')),
+          child: Text('Use image'),
         ),
       ],
     ),
@@ -1281,13 +1260,10 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
               children: [
                 Text(
                   _uncertain
-                      ? _text(
-                          'Estado incierto: revisa y vuelve a guardar.',
-                          'Uncertain state: review and save again.',
-                        )
+                      ? 'Uncertain state: review and save again.'
                       : _dirty
-                      ? _text('Cambios sin guardar', 'Unsaved changes')
-                      : _text('Sin cambios pendientes', 'No pending changes'),
+                      ? 'Unsaved changes'
+                      : 'No pending changes',
                   key: ValueKey(
                     _uncertain
                         ? 'profile-editor-uncertain'
@@ -1310,7 +1286,7 @@ class _ProfileEditorScreenState extends State<ProfileEditorScreen> {
                 const SizedBox(height: 7),
                 HermesPrimaryButton(
                   key: const ValueKey('profile-editor-save'),
-                  label: _saving ? _text('Guardando…', 'Saving…') : copy.save,
+                  label: _saving ? 'Saving…' : copy.save,
                   icon: _saving ? Icons.sync : Icons.check,
                   onTap: _saving || !_dirty ? null : _save,
                 ),

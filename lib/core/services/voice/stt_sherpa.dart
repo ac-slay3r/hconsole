@@ -94,7 +94,7 @@ const List<SherpaSttModel> kSherpaSttModels = [
   SherpaSttModel(
     kind: SherpaModelKind.whisperBase,
     displayName: 'Whisper base',
-    quality: 'Equilibrio · RAM baja · recomendado',
+    quality: 'Balanced · Low RAM · Recommended',
     sizeMb: 210,
     ramMb: 450,
     url: '$_asrRelease/sherpa-onnx-whisper-base.tar.bz2',
@@ -107,7 +107,7 @@ const List<SherpaSttModel> kSherpaSttModels = [
   SherpaSttModel(
     kind: SherpaModelKind.whisperSmall,
     displayName: 'Whisper small',
-    quality: 'Más preciso · RAM media',
+    quality: 'More accurate · Moderate RAM',
     sizeMb: 640,
     ramMb: 750,
     url: '$_asrRelease/sherpa-onnx-whisper-small.tar.bz2',
@@ -120,7 +120,7 @@ const List<SherpaSttModel> kSherpaSttModels = [
   SherpaSttModel(
     kind: SherpaModelKind.parakeetV3,
     displayName: 'Parakeet v3',
-    quality: 'Máxima precisión · ~1,2 GB RAM',
+    quality: 'Most accurate · ~1.2 GB RAM',
     sizeMb: 490,
     ramMb: 1200,
     url: '$_asrRelease/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2',
@@ -202,12 +202,12 @@ class SherpaSttModelManager {
     this.totalTimeout = defaultTotalTimeout,
   }) : _clientFactory = clientFactory ?? http.Client.new {
     if (maxArchiveBytes <= 0 || maxSileroBytes <= 0) {
-      throw ArgumentError('Los límites de descarga deben ser positivos.');
+      throw ArgumentError('Download limits must be positive.');
     }
     if (connectTimeout <= Duration.zero ||
         readTimeout <= Duration.zero ||
         totalTimeout <= Duration.zero) {
-      throw ArgumentError('Los tiempos de descarga deben ser positivos.');
+      throw ArgumentError('Download timeouts must be positive.');
     }
   }
 
@@ -406,13 +406,13 @@ class SherpaSttModelManager {
           cancellation: cancellation,
         );
         throw FormatException(
-          'La descarga STT falló (HTTP ${response.statusCode}).',
+          'The STT download failed (HTTP ${response.statusCode}).',
         );
       }
       final declared = response.contentLength;
       if (declared != null && declared > maxBytes) {
         throw const FormatException(
-          'El modelo STT supera el límite de descarga.',
+          'The STT model exceeds the download limit.',
         );
       }
       var received = 0;
@@ -427,7 +427,7 @@ class SherpaSttModelManager {
           received += chunk.length;
           if (received > maxBytes) {
             throw const FormatException(
-              'El modelo STT supera el límite de descarga.',
+              'The STT model exceeds the download limit.',
             );
           }
           sink!.add(chunk);
@@ -438,10 +438,10 @@ class SherpaSttModelManager {
       await sink.close();
       sink = null;
       if (received == 0) {
-        throw const FormatException('La descarga STT está vacía.');
+        throw const FormatException('The STT download is empty.');
       }
       if (declared != null && received != declared) {
-        throw const FormatException('La descarga STT está truncada.');
+        throw const FormatException('The STT download is truncated.');
       }
     } catch (_) {
       if (destination.existsSync()) {
@@ -478,12 +478,12 @@ class SherpaSttModelManager {
       try {
         if (redirects >= _maxRedirects) {
           throw const FormatException(
-            'Demasiadas redirecciones en descarga STT.',
+            'Too many redirects for the STT download.',
           );
         }
         final location = response.headers['location'];
         if (location == null || location.trim().isEmpty) {
-          throw const FormatException('La redirección STT no tiene destino.');
+          throw const FormatException('The STT redirect has no destination.');
         }
         current = current.resolve(location.trim());
         _requireSafeDownloadUrl(current);
@@ -503,7 +503,7 @@ class SherpaSttModelManager {
       throw ArgumentError.value(
         uri,
         'source',
-        'La descarga STT requiere HTTPS.',
+        'The STT download requires HTTPS.',
       );
     }
   }
@@ -534,13 +534,13 @@ class SherpaSttModelManager {
       idleTimer?.cancel();
       final timeout = _boundedTimeout(readTimeout, deadline);
       idleTimer = Timer(timeout, () {
-        fail(TimeoutException('La descarga STT se detuvo.', timeout));
+        fail(TimeoutException('The STT download stalled.', timeout));
       });
     }
 
     final total = _remaining(deadline);
     totalTimer = Timer(total, () {
-      fail(TimeoutException('La descarga STT superó su plazo.', total));
+      fail(TimeoutException('The STT download timed out.', total));
     });
     subscription = stream.listen(
       (chunk) {
@@ -581,7 +581,7 @@ class SherpaSttModelManager {
   Duration _remaining(DateTime deadline) {
     final remaining = deadline.difference(DateTime.now());
     if (remaining <= Duration.zero) {
-      throw TimeoutException('La descarga STT superó su plazo.');
+      throw TimeoutException('The STT download timed out.');
     }
     return remaining;
   }
@@ -593,7 +593,7 @@ class SherpaSttModelManager {
     void Function(SherpaPrepProgress)? onProgress,
   }) async {
     if (_activeDownloads.containsKey(m.id) || !_startingDownloads.add(m.id)) {
-      throw StateError('La descarga de este modelo ya está en curso.');
+      throw StateError('This model is already downloading.');
     }
     try {
       _cancelledDownloads.remove(m.id);
@@ -747,7 +747,7 @@ void extractSherpaModelArchiveToStage(
       requiredFiles.any(
         (name) => !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$').hasMatch(name),
       )) {
-    throw const FormatException('Catálogo local del modelo STT inválido.');
+    throw const FormatException('Invalid local STT model catalog.');
   }
 
   final stage = Directory(stagePath);
@@ -762,7 +762,7 @@ void extractSherpaModelArchiveToStage(
   try {
     final decoded = BZip2Decoder().decodeStream(input, output, verify: true);
     if (!decoded) {
-      throw const FormatException('El archivo BZip2 del modelo está dañado.');
+      throw const FormatException('The model BZip2 archive is corrupt.');
     }
     output.complete();
     completed = true;
@@ -833,7 +833,7 @@ Future<void> _extractSherpaModelArchiveCancellable(
     final message = await result.future;
     if (message is List<Object?>) {
       throw FormatException(
-        message.firstOrNull?.toString() ?? 'Extracción STT falló.',
+        message.firstOrNull?.toString() ?? 'STT extraction failed.',
       );
     }
   } finally {
@@ -938,10 +938,10 @@ class _SelectedModelTarSink extends OutputStream {
   }
 
   void _ensureWritable(int additional) {
-    if (_closed) throw StateError('El extractor STT ya está cerrado.');
+    if (_closed) throw StateError('The STT extractor is already closed.');
     if (additional < 0 ||
         _length + _bufferLength + additional > _maxExpandedTarBytes) {
-      throw const FormatException('El modelo STT expandido supera el límite.');
+      throw const FormatException('The extracted STT model exceeds the size limit.');
     }
   }
 
@@ -999,7 +999,7 @@ class _SelectedModelTarSink extends OutputStream {
       actualChecksum += i >= 148 && i < 156 ? 0x20 : _header[i];
     }
     if (actualChecksum != expectedChecksum) {
-      throw const FormatException('Checksum del tar STT inválido.');
+      throw const FormatException('Invalid STT tar checksum.');
     }
 
     final headerName = _normaliseTarName(
@@ -1016,7 +1016,7 @@ class _SelectedModelTarSink extends OutputStream {
           size <= 0 ||
           size > _maxGnuLongNameBytes) {
         throw const FormatException(
-          'Metadato de nombre largo del modelo STT inválido.',
+          'Invalid STT model long-name metadata.',
         );
       }
       _gnuLongNamePayload = BytesBuilder(copy: false);
@@ -1034,7 +1034,7 @@ class _SelectedModelTarSink extends OutputStream {
     if (outputName != null) {
       if (!regularFile || !_extracted.add(name)) {
         throw const FormatException(
-          'Entrada requerida del modelo STT inválida.',
+          'Invalid required STT model entry.',
         );
       }
       _file = File('${_stage.path}/$outputName').openSync(mode: FileMode.write);
@@ -1057,13 +1057,13 @@ class _SelectedModelTarSink extends OutputStream {
       final zero = raw.indexOf(0);
       if (zero >= 0 && raw.skip(zero + 1).any((byte) => byte != 0)) {
         throw const FormatException(
-          'Metadato de nombre largo del modelo STT inválido.',
+          'Invalid STT model long-name metadata.',
         );
       }
       final encodedName = zero < 0 ? raw : raw.sublist(0, zero);
       if (encodedName.isEmpty) {
         throw const FormatException(
-          'Metadato de nombre largo del modelo STT vacío.',
+          'Empty STT model long-name metadata.',
         );
       }
       _pendingGnuLongName = _normaliseTarName(
@@ -1089,7 +1089,7 @@ class _SelectedModelTarSink extends OutputStream {
         .trim();
     if (text.isEmpty) return 0;
     if (!RegExp(r'^[0-7]+$').hasMatch(text)) {
-      throw FormatException('Campo tar $field inválido.');
+      throw FormatException('Invalid tar field: $field.');
     }
     return int.parse(text, radix: 8);
   }
@@ -1125,7 +1125,7 @@ class _SelectedModelTarSink extends OutputStream {
         _file != null ||
         _gnuLongNamePayload != null ||
         _pendingGnuLongName != null) {
-      throw const FormatException('El tar del modelo STT está truncado.');
+      throw const FormatException('The STT model tar archive is truncated.');
     }
     final missing = _required.difference(_extracted);
     if (missing.isNotEmpty) {

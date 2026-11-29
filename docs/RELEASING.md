@@ -126,8 +126,10 @@ This creates canonical JSON members, inner checksums and a deterministic tar;
 manual tar assembly of raw generator output fails provenance validation. Put
 only the tar beside the three final signed `full` APKs, regenerate the outer
 `SHA256SUMS`, then run `validate_public_assets.sh` with the reviewed source
-identity and trusted toolchain manifest. Assembly does not replace the final
-provenance/license checks or authorize publication.
+identity, trusted toolchain manifest and selected private `double-build-manifest.json`.
+Keep the latter with its original replica directories and comparison report,
+outside the public assets. Assembly does not replace the final provenance/license
+checks or authorize publication.
 
 ## Required real-entrypoint regression gate
 
@@ -170,10 +172,10 @@ Final public-asset validation has no third-party build attestation. CI verifies
 source and policy only; the APKs are built and signed on the owner-controlled
 machine and have no CI-built-artifact or third-party build record. The final
 gate validates the same five-file snapshot against the reviewed source tag and
-commit, signer continuity, measured APK facts, checksums, evidence archive, and
-recorded observed two-build byte identity. This is separate from APK inspection:
-the builder records direct measurements of the signed APK and an independent
-reviewer also measures the signed APK directly.
+commit, signer continuity, measured APK facts and packaged license inventory,
+checksums, evidence archive, and the retained selected build records and APKs.
+This proves the correspondence with a local two-build result, not independent
+reproducibility or approval of publication.
 
 ## Recovery
 

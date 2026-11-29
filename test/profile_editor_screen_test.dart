@@ -711,7 +711,7 @@ void main() {
     await tester.tap(find.byType(BackButton));
     await _pumpUi(tester);
 
-    expect(find.text('¿Descartar cambios?'), findsOneWidget);
+    expect(find.text('Discard changes?'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('profile-editor-keep-editing')));
     await _pumpUi(tester);
     expect(find.byType(ProfileEditorScreen), findsOneWidget);
@@ -738,7 +738,7 @@ void main() {
     );
     await tester.pump();
     expect(assets.savedMeta, hasLength(1));
-    expect(find.text('Guardando…'), findsOneWidget);
+    expect(find.text('Saving…'), findsOneWidget);
 
     gate.complete();
     await tester.pumpAndSettle();

@@ -60,7 +60,7 @@ class CronRunsClient {
       _token = match?.group(1);
       return _token;
     } catch (e) {
-      debugPrint('[cron-runs] excepción silenciada (se devuelve null): $e');
+      debugPrint('[cron-runs] ignored exception (returning null): $e');
       return null;
     }
   }

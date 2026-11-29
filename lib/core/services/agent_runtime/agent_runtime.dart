@@ -193,7 +193,7 @@ class AgentRuntimeConsts {
       final p = await SharedPreferences.getInstance();
       return p.getBool(_agentInstalledKey) ?? false;
     } catch (e) {
-      debugPrint('[agent-runtime] excepción silenciada (se asume false): $e');
+      debugPrint('[agent-runtime] ignored exception (using false): $e');
       return false;
     }
   }
@@ -404,7 +404,7 @@ echo STOPPED
   /// no devuelve stdout; este comando es referencia para uso manual / futuro.
   static const String readLogsCommand = r'''
 export HOME=/data/data/com.termux/files/home;
-tail -30 "$HOME/.hermes/gateway.out" 2>/dev/null || echo "(sin logs)";
+tail -30 "$HOME/.hermes/gateway.out" 2>/dev/null || echo "(no logs)";
 ''';
 
   /// Arranca el agente Hermes en segundo plano dentro de Termux después de
@@ -681,12 +681,12 @@ run(){ t="$1"; shift; timeout -k 10 -s TERM "$t" "$@"; };
 # Espera (con tope) a que ningún gestor de paquetes esté ocupado: otro pkg/apt/
 # dpkg corriendo deja el lock tomado y `pkg install` fallaría al instante.
 pgrep_exact(){ pgrep -x "$1" >/dev/null 2>&1 || pgrep "^$1$" >/dev/null 2>&1; };
-wait_pkg(){ i=0; while pgrep_exact pkg || pgrep_exact apt || pgrep_exact apt-get || pgrep_exact dpkg; do [ $i -eq 0 ] && log "Esperando a que termine otra operacion de paquetes..."; i=$((i+1)); [ $i -ge 60 ] && { log "@@NETSTALL otra operacion de paquetes sigue ocupada"; break; }; sleep 2; done; };
+wait_pkg(){ i=0; while pgrep_exact pkg || pgrep_exact apt || pgrep_exact apt-get || pgrep_exact dpkg; do [ $i -eq 0 ] && log "Waiting for another package operation to finish..."; i=$((i+1)); [ $i -ge 60 ] && { log "@@NETSTALL another package operation is still running"; break; }; sleep 2; done; };
 log "@@STAGE Preparando Termux";
 # Diagnóstico de entorno: si el prefijo/PATH están mal, queda VISIBLE en el log
 # en lugar de fallar mudo (la app pinta estas líneas en el mini-terminal).
 log "PATH=$PATH";
-command -v pkg >/dev/null 2>&1 && log "pkg found" || log "@@NETSTALL no encuentro pkg (entorno Termux incompleto)";
+command -v pkg >/dev/null 2>&1 && log "pkg found" || log "@@NETSTALL pkg not found (incomplete Termux environment)";
 HERMES_BIN="$(command -v hermes 2>/dev/null)"; [ -z "$HERMES_BIN" ] && [ -x "$HOME/.hermes/hermes-agent/venv/bin/hermes" ] && HERMES_BIN="$HOME/.hermes/hermes-agent/venv/bin/hermes";
 # REPARACIÓN (HERMES_REPAIR=1): el venv de Python quedó roto (p.ej. cryptography
 # con ABI incompatible tras actualizar Python en Termux → "PyExc_Warning") y el
@@ -696,7 +696,7 @@ HERMES_BIN="$(command -v hermes 2>/dev/null)"; [ -z "$HERMES_BIN" ] && [ -x "$HO
 # datos (todo vive FUERA de hermes-agent/venv).
 if [ -n "$HERMES_REPAIR" ]; then
   log "@@STAGE Reparando entorno";
-  log "Reparación: reconstruyo el entorno de Python (venv) conservando tus datos.";
+  log "Repair: rebuilding the Python environment (venv) without removing your data.";
   rm -rf "$HOME/.hermes/hermes-agent/venv" "$HOME/.hermes-agent/venv" 2>/dev/null;
   # Matar un dashboard/bridge vivo del intento anterior (por pidfile y por nombre
   # exacto; nunca pkill -f, que se autocorta en `bash -c`) ANTES de borrar nada,
@@ -744,11 +744,11 @@ Always answer in clean, well-structured Markdown. A technical reader must grasp 
 * Separate ideas into short paragraphs with blank lines. Never produce a wall of text.
 * Flag issues by starting the line with `Problema:`, `Advertencia:` or `Error:` so the client highlights them.
 SOULFMT
-    log "SOUL: instrucciones de formato anadidas";
+    log "SOUL: added formatting instructions";
   fi
 }
 if [ -n "$HERMES_BIN" ]; then
-  log "Hermes ya instalado: $($HERMES_BIN version 2>/dev/null || echo version-desconocida)";
+  log "Hermes is already installed: $($HERMES_BIN version 2>/dev/null || echo unknown-version)";
   ensure_soul_fmt;
   log "@@STAGE Verificando";
   log "@@EXIT 0"; log "@@DONE";
@@ -758,14 +758,14 @@ fi
 # Arranca el servidor de log cuanto antes (necesita python3) para que la app vea
 # el progreso real, incluido cualquier error de red, sin ventanas ciegas.
 if ! command -v python3 >/dev/null 2>&1; then
-  log "Instalando Python (para el progreso en vivo)...";
+  log "Installing Python for live progress reporting...";
   wait_pkg;
   run 150 pkg install -y python -o Dpkg::Options::="--force-confold" >> "$LOG" 2>&1 </dev/null || log "@@NETSTALL pkg install python";
 fi;
 command -v python3 >/dev/null 2>&1 && srv;
 log "@@STAGE Actualizando Termux";
 wait_pkg;
-run 240 pkg update -y >> "$LOG" 2>&1 </dev/null; [ $? -eq 124 ] && log "@@NETSTALL pkg update supero el tiempo limite";
+run 240 pkg update -y >> "$LOG" 2>&1 </dev/null; [ $? -eq 124 ] && log "@@NETSTALL pkg update timed out";
 run 240 pkg upgrade -y -o Dpkg::Options::="--force-confold" >> "$LOG" 2>&1 </dev/null;
 log "@@STAGE Instalando dependencias base";
 # El skip exige también libjpeg y Pillow de Termux presentes: una instalación
@@ -776,7 +776,7 @@ if command -v git >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 && command
 import PIL
 PY
 then
-  log "Dependencias base ya instaladas — saltando pkg install";
+  log "Base dependencies are already installed; skipping pkg install";
 else
   wait_pkg;
   # python-pillow: Pillow precompilado de Termux. Evita que pip compile la wheel,
@@ -789,18 +789,18 @@ else
   # config modificados (openssl.cnf, sources.list); confold conserva el actual y
   # no bloquea la instalación.
   run 900 pkg install -y git python clang rust make pkg-config libffi openssl ca-certificates nodejs ripgrep ffmpeg curl libjpeg-turbo python-pillow python-cryptography -o Dpkg::Options::="--force-confold" >> "$LOG" 2>&1 </dev/null;
-  [ $? -eq 124 ] && log "@@NETSTALL la instalacion de paquetes base supero el tiempo limite";
+  [ $? -eq 124 ] && log "@@NETSTALL base package installation timed out";
 fi
 log "@@STAGE Descargando instalador";
 run 45 curl -fsSL https://hermes-agent.nousresearch.com/install.sh -o "$LOGD/inst.sh" 2>>"$LOG";
 if [ ! -s "$LOGD/inst.sh" ]; then
-  log "URL principal fallo; probando fallback raw.githubusercontent (avanzado)";
-  run 45 curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh -o "$LOGD/inst.sh" 2>>"$LOG" || log "@@NETSTALL descarga del instalador";
+  log "Primary URL failed; trying the raw.githubusercontent fallback (advanced)";
+  run 45 curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh -o "$LOGD/inst.sh" 2>>"$LOG" || log "@@NETSTALL installer download failed";
 fi;
 log "@@STAGE Instalando agente";
 wait_pkg;
 if [ -d "$HOME/.hermes/hermes-agent/venv" ] && [ ! -x "$HOME/.hermes/hermes-agent/venv/bin/hermes" ]; then
-  log "Limpiando venv parcial de una instalacion anterior fallida";
+  log "Removing the partial venv from a previous failed installation";
   rm -rf "$HOME/.hermes/hermes-agent/venv";
 fi;
 # Instalar SOLO el paquete base (`.`), no el perfil amplio `.[termux-all]`. El
@@ -815,11 +815,11 @@ fi;
 # seguiría con su perfil por defecto).
 if [ -f "$LOGD/inst.sh" ]; then
   sed -i "s/'\.\[termux-all\]'/'.'/g; s/'\.\[termux\]'/'.'/g" "$LOGD/inst.sh" 2>/dev/null \
-    && log "Instalador ajustado a perfil base (sin integraciones de mensajeria)";
+    && log "Installer configured for the base profile (without messaging integrations)";
 fi;
 run 1800 bash "$LOGD/inst.sh" --skip-setup >> "$LOG" 2>&1 </dev/null;
 RC=$?;
-[ $RC -eq 124 ] && log "@@NETSTALL la instalacion supero el tiempo limite";
+[ $RC -eq 124 ] && log "@@NETSTALL installation timed out";
 if [ $RC -eq 0 ]; then
   mkdir -p "$HOME/.hermes" 2>/dev/null;
   if [ ! -f "$HOME/.hermes/config.yaml" ]; then
@@ -834,7 +834,7 @@ security:
   allow_lazy_installs: false
 EOF
     chmod 600 "$HOME/.hermes/config.yaml" 2>/dev/null;
-    log "Config minima creada en ~/.hermes/config.yaml";
+    log "Created a minimal config at ~/.hermes/config.yaml";
   fi;
   ensure_soul_fmt;
 fi;
@@ -851,7 +851,7 @@ VVPY="$HOME/.hermes/hermes-agent/venv/bin/python3";
 VHERMES="$HOME/.hermes/hermes-agent/venv/bin/hermes";
 [ -x "$VHERMES" ] || VHERMES="$HOME/.hermes-agent/venv/bin/hermes";
 if [ -x "$VVPY" ] && "$VVPY" -c 'import hermes_cli' >/dev/null 2>&1 && [ -x "$VHERMES" ]; then
-  log "Verificacion OK: hermes_cli importable y ejecutable del venv presente";
+  log "Verification passed: hermes_cli imports and the venv executable is present";
   # Instalación completa y sana: borrar cualquier marcador/lock de install
   # interrumpido para que el dashboard NO lance la recuperación pesada del perfil
   # completo de extras al arrancar (no hace falta: el entorno ya está bien).
@@ -859,7 +859,7 @@ if [ -x "$VVPY" ] && "$VVPY" -c 'import hermes_cli' >/dev/null 2>&1 && [ -x "$VH
         "$HOME/.hermes/hermes-agent/.update-incomplete.lock" 2>/dev/null;
   ( "$VHERMES" version ) >> "$LOG" 2>&1 </dev/null || true;
 else
-  log "@@NETSTALL la instalacion quedo incompleta (hermes_cli no importa en el venv) — reintenta o usa Reparar";
+  log "@@NETSTALL installation is incomplete (hermes_cli cannot be imported in the venv); try again or use Repair";
   [ "$RC" = "0" ] && RC=1;
 fi;
 log "@@EXIT $RC"; log "@@DONE";
@@ -957,28 +957,28 @@ kill_pat KILL "hermes_bridge.py" bridge;
 kill_pat KILL "$HOME/.hermes/hermes-agent" hermes-agent;
 pkill -KILL -x hermes 2>/dev/null || true;
 kill_ports KILL 9119 8642 9131 11434;
-log "Procesos Hermes detenidos";
+log "Hermes processes stopped";
 log "@@STAGE borrando";
 # Con los procesos ya muertos (no borrar archivos en uso). Orden requerido:
 # binario/symlink del PATH, luego el directorio principal del agente, y por
 # último el temporal de instalación (~/.hermes ANTES de ~/.hermes-install).
-rm -f "$PREFIX/bin/hermes" 2>/dev/null; log "Eliminado binario: $PREFIX/bin/hermes";
-rm -rf "$HOME/.hermes" 2>/dev/null; log "Eliminado: $HOME/.hermes";
-rm -rf "$HOME/.hermes-install" 2>/dev/null; log "Eliminado: $HOME/.hermes-install";
+rm -f "$PREFIX/bin/hermes" 2>/dev/null; log "Removed executable: $PREFIX/bin/hermes";
+rm -rf "$HOME/.hermes" 2>/dev/null; log "Removed: $HOME/.hermes";
+rm -rf "$HOME/.hermes-install" 2>/dev/null; log "Removed: $HOME/.hermes-install";
 log "@@STAGE verificando";
 REMAIN=0;
-[ -d "$HOME/.hermes" ] && { log "@@WARN ~/.hermes sigue presente (permiso denegado)"; REMAIN=1; };
-[ -f "$PREFIX/bin/hermes" ] && { log "@@WARN $PREFIX/bin/hermes sigue presente"; REMAIN=1; };
-command -v hermes >/dev/null 2>&1 && { log "@@WARN hermes aun en PATH (posible instalacion extra)"; REMAIN=1; };
-pgrep -x hermes >/dev/null 2>&1 && { log "@@WARN proceso hermes aun activo"; REMAIN=1; };
+[ -d "$HOME/.hermes" ] && { log "@@WARN ~/.hermes still exists (permission denied)"; REMAIN=1; };
+[ -f "$PREFIX/bin/hermes" ] && { log "@@WARN $PREFIX/bin/hermes still exists"; REMAIN=1; };
+command -v hermes >/dev/null 2>&1 && { log "@@WARN hermes is still on PATH (there may be another installation)"; REMAIN=1; };
+pgrep -x hermes >/dev/null 2>&1 && { log "@@WARN a hermes process is still running"; REMAIN=1; };
 for port in 9119 8642 9131 11434; do
   for SS in ss /system/bin/ss; do
     command -v "$SS" >/dev/null 2>&1 || [ -x "$SS" ] || continue;
-    "$SS" -ltn 2>/dev/null | awk -v p=":$port" '$4 ~ p {found=1} END{exit found ? 0 : 1}' && { log "@@WARN puerto $port sigue ocupado"; REMAIN=1; };
+    "$SS" -ltn 2>/dev/null | awk -v p=":$port" '$4 ~ p {found=1} END{exit found ? 0 : 1}' && { log "@@WARN port $port is still in use"; REMAIN=1; };
     break;
   done;
 done;
-[ $REMAIN -eq 0 ] && log "Desinstalacion completa: no quedan restos." || log "Algunos elementos no se pudieron eliminar.";
+[ $REMAIN -eq 0 ] && log "Desinstalacion completa: no quedan restos." || log "Some items could not be removed.";
 log "@@EXIT $REMAIN";
 log "@@DONE";
 sleep 60;
@@ -1161,7 +1161,7 @@ if [ -f "$DEST" ] && [ "$(wc -c < "$DEST" 2>/dev/null || echo 0)" -lt 1000000 ];
   rm -f "$DEST";
 fi;
 LOG="$HOME/.hermes/ollama-install.out"; mkdir -p "$HOME/.hermes";
-echo "[$(date)] instalando ollama..." > "$LOG";
+echo "[$(date)] installing Ollama..." > "$LOG";
 if command -v ollama >/dev/null 2>&1; then echo "OLLAMA_YA_INSTALADO" | tee -a "$LOG"; exit 0; fi;
 pkg install -y ollama -o Dpkg::Options::="--force-confold" >> "$LOG" 2>&1;
 if command -v ollama >/dev/null 2>&1; then

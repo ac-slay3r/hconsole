@@ -238,7 +238,7 @@ void main() {
         for (final m in (card['messages'] as List).cast<Map>()) {
           expect(m['senderName'], isNot('Release checks'));
         }
-        expect(card['subText'], 'Ronda terminada · Radar y Atlas respondieron');
+        expect(card['subText'], 'Round done · Radar and Atlas replied');
       },
     );
 
@@ -279,7 +279,7 @@ void main() {
           ),
         ]);
         final first = sink.live.single;
-        expect(first['text'], 'Radar está pensando… · Atlas en espera');
+        expect(first['text'], 'Radar is thinking… · Atlas waiting');
         expect(first['segments'], [
           {'state': 'working'},
           {'state': 'pending'},
@@ -301,7 +301,7 @@ void main() {
           ),
         ]);
         final second = sink.live.last;
-        expect(second['text'], 'Atlas está trabajando… · Radar respondió');
+        expect(second['text'], 'Atlas is working… · Radar replied');
         expect(second['segments'], [
           {'state': 'done'},
           {'state': 'working'},
@@ -312,7 +312,7 @@ void main() {
         ]);
         expect(
           sink.live.last['text'] as String,
-          startsWith('La sala está trabajando…'),
+          startsWith('Room is working…'),
         );
         expect(sink.live.last['segments'], hasLength(2));
         expect(sink.live.last['trackerIconPath'] as String, contains('tile_'));
@@ -341,29 +341,13 @@ void main() {
       expect(card['accent'], RichAccent.done);
       final msg = (card['messages'] as List).single as Map;
       expect(msg['senderName'], 'Scout');
-      expect(msg['text'], 'Terminó «Resumen diario» · 3 novedades');
+      expect(msg['text'], 'Finished “Resumen diario” · 3 novedades');
       expect(msg['iconPath'] as String, contains('_done_'));
     });
   });
 
-  group('Spanish device: no English templates', () {
-    const english = [
-      'needs you',
-      'working…',
-      'Working…',
-      ' replied',
-      'Needs your OK',
-      'Round done',
-      'is working',
-      'Stop all',
-      'rooms working',
-      'New activity',
-      "couldn’t finish",
-      'Approve',
-      'Deny',
-    ];
-
-    test('notification payloads in ES', () async {
+  group('English release notification copy', () {
+    test('rich notification payloads ignore a legacy Spanish preference', () async {
       final prefs = await SharedPreferences.getInstance();
       final sink = _Sink();
       final presenter = RichRoomNoticePresenter(
@@ -399,41 +383,27 @@ void main() {
         ),
       ]);
       final text = [...sink.posts, ...sink.live].toString();
-      for (final phrase in english) {
-        expect(text, isNot(contains(phrase)), reason: phrase);
-      }
-      expect(text, contains('Necesita tu OK'));
-      expect(text, contains('3 salas trabajando'));
-      expect(text, contains('Parar ronda'));
-      expect(text, contains('Abrir sala'));
+      expect(text, contains('Needs your OK to run “gh pr ready 51”'));
+      expect(text, contains('Round done · Builder replied'));
+      expect(text, contains('3 rooms working'));
+      expect(text, contains('Stop round'));
+      expect(text, contains('Open room'));
+      expect(text, isNot(contains('Necesita tu OK')));
     });
 
-    test('Android widget strings: every key localized in ES', () {
-      Map<String, String> strings(String locale) => {
+    test('Android widget ticker uses English resource templates', () {
+      final strings = {
         for (final m
             in RegExp(r'<string name="([^"]+)">([^<]*)</string>').allMatches(
               File(
-                'android/app/src/main/res/$locale/bot_mode_widgets.xml',
+                'android/app/src/main/res/values/bot_mode_widgets.xml',
               ).readAsStringSync(),
             ))
           m.group(1)!: m.group(2)!,
       };
-      final en = strings('values');
-      final es = strings('values-es');
-      expect(es.keys.toSet(), en.keys.toSet());
-      for (final phrase in english) {
-        for (final entry in es.entries) {
-          expect(
-            entry.value,
-            isNot(contains(phrase)),
-            reason: '${entry.key}: ${entry.value}',
-          );
-        }
-      }
-      // Widget-side templates that used to leak English from Dart.
-      expect(es['botw_step_replied'], '%1\$s respondió');
-      expect(es['botw_step_working'], '%1\$s trabajando…');
-      expect(es['botw_step_needs_you'], '%1\$s te necesita');
+      expect(strings['botw_step_replied'], '%1\$s replied');
+      expect(strings['botw_step_working'], '%1\$s working…');
+      expect(strings['botw_step_needs_you'], '%1\$s needs you');
       // The widget builds the room ticker from these resources, not from
       // the published (Dart) strings.
       final glance = File(
@@ -514,7 +484,7 @@ void main() {
       expect(roomCard['accent'], RichAccent.failed);
       // Bot completion: done face + green accent.
       expect(sink.posts.last['accent'], RichAccent.done);
-      expect(sink.posts.last['summaryLabel'], 'avisos');
+      expect(sink.posts.last['summaryLabel'], 'alerts');
     });
 
     test('max two room Live Updates; the rest share one summary', () async {
@@ -548,7 +518,7 @@ void main() {
       final summary = sink.live.last;
       expect(summary['promote'], isFalse);
       expect(summary['tag'], RichNotificationBuilder.liveSummaryTag);
-      expect(summary['title'], '3 salas trabajando');
+      expect(summary['title'], '3 rooms working');
       expect(summary['text'], 'Devs · Atlas · Research');
       expect(summary['actionPayload'], isNull, reason: 'no Stop all');
       expect(presenter.overflowRooms.values, ['Research']);

@@ -6,16 +6,39 @@ import 'package:hermes_android/core/screens/mission_bot_routine_sheet.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
 
+const _spanishCopy = MissionBotRoutineSheetCopy(
+  title: 'Nueva rutina',
+  description: 'Programa algo para que este bot lo haga por ti.',
+  botLabel: 'Bot',
+  whatLabel: 'Qué',
+  whatHint: 'Describe qué debe hacer',
+  whatRequired: 'Escribe qué debe hacer el bot.',
+  whenLabel: 'Cuándo',
+  customScheduleLabel: 'Expresión cron',
+  customScheduleHint: '0 9 * * *',
+  customScheduleRequired: 'Escribe una expresión cron.',
+  moreOptions: 'Más opciones',
+  optionalNameLabel: 'Nombre opcional',
+  optionalNameHint: 'Por ejemplo, Resumen de la mañana',
+  create: 'Crear rutina',
+  creating: 'Creando…',
+  genericError: 'No se pudo crear la rutina. Inténtalo de nuevo.',
+  dailyAtNine: 'Cada día · 09:00',
+  weekdaysAtNine: 'Días laborables · 09:00',
+  weeklyMondayAtNine: 'Cada lunes · 09:00',
+  monthlyAtNine: 'Cada mes · día 1, 09:00',
+  hourly: 'Cada hora',
+  everyFifteenMinutes: 'Cada 15 minutos',
+  custom: 'Personalizado',
+);
+
 void main() {
   testWidgets(
     'starts with bot, What and When while advanced fields stay hidden',
     (tester) async {
       MissionBotRoutineDraft? submitted;
       await tester.pumpWidget(
-        _host(
-          onCreate: (draft) async => submitted = draft,
-          copy: MissionBotRoutineSheetCopy.es,
-        ),
+        _host(onCreate: (draft) async => submitted = draft, copy: _spanishCopy),
       );
 
       expect(find.text('Nueva rutina'), findsOneWidget);
@@ -58,10 +81,7 @@ void main() {
     ) async {
       MissionBotRoutineDraft? submitted;
       await tester.pumpWidget(
-        _host(
-          onCreate: (draft) async => submitted = draft,
-          copy: MissionBotRoutineSheetCopy.es,
-        ),
+        _host(onCreate: (draft) async => submitted = draft, copy: _spanishCopy),
       );
       await _pickInBuilder(tester, (tester) async {
         await tester.tap(find.byKey(ValueKey(row.$1)));
@@ -85,10 +105,7 @@ void main() {
   ) async {
     MissionBotRoutineDraft? submitted;
     await tester.pumpWidget(
-      _host(
-        onCreate: (draft) async => submitted = draft,
-        copy: MissionBotRoutineSheetCopy.es,
-      ),
+      _host(onCreate: (draft) async => submitted = draft, copy: _spanishCopy),
     );
 
     await _pickInBuilder(tester, (tester) async {
@@ -139,10 +156,7 @@ void main() {
   testWidgets('requires What', (tester) async {
     var calls = 0;
     await tester.pumpWidget(
-      _host(
-        onCreate: (_) async => calls++,
-        copy: MissionBotRoutineSheetCopy.es,
-      ),
+      _host(onCreate: (_) async => calls++, copy: _spanishCopy),
     );
 
     await tester.tap(find.byKey(const ValueKey('mission-routine-submit')));
@@ -162,7 +176,7 @@ void main() {
           calls++;
           return completion.future;
         },
-        copy: MissionBotRoutineSheetCopy.es,
+        copy: _spanishCopy,
       ),
     );
     await _enter(
@@ -199,7 +213,7 @@ void main() {
     await tester.pumpWidget(
       _host(
         onCreate: (_) async => throw StateError('secret server detail'),
-        copy: MissionBotRoutineSheetCopy.es,
+        copy: _spanishCopy,
       ),
     );
     await _enter(
@@ -242,6 +256,14 @@ void main() {
     expect(find.text('Create routine'), findsOneWidget);
   });
 
+  testWidgets('uses English by default on a Spanish device', (tester) async {
+    await tester.pumpWidget(_host(onCreate: (_) async {}));
+
+    expect(find.text('New routine'), findsOneWidget);
+    expect(find.text('Create routine'), findsOneWidget);
+    expect(find.text('Nueva rutina'), findsNothing);
+  });
+
   testWidgets('fits 320dp at 200 percent text without overflow', (
     tester,
   ) async {
@@ -253,7 +275,7 @@ void main() {
     await tester.pumpWidget(
       _host(
         onCreate: (_) async {},
-        copy: MissionBotRoutineSheetCopy.es,
+        copy: _spanishCopy,
         textScale: 2,
         width: 320,
         height: 760,
@@ -275,7 +297,7 @@ void main() {
 
 Widget _host({
   required MissionBotRoutineSubmit onCreate,
-  required MissionBotRoutineSheetCopy copy,
+  MissionBotRoutineSheetCopy? copy,
   double textScale = 1,
   double width = 520,
   double height = 700,

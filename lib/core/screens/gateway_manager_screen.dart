@@ -1,4 +1,4 @@
-// Multi-gateway management screen — "Instancias".
+// Multi-gateway management screen — "Instances".
 //
 // Backed by the existing ConnectionManager (SharedPreferences metadata +
 // API keys in Android Keystore). The "active" gateway is the
@@ -106,10 +106,8 @@ class _GatewayManagerScreenState extends State<GatewayManagerScreen> {
     _init();
   }
 
-  /// U-13 (spec 028): con la instancia local retirada de la UI
-  /// (kLocalAgentEnabled=false), las conexiones on-device guardadas se
-  /// ocultan de la lista sin borrarlas (reversible); la activa se muestra
-  /// siempre para no dejar la app conectada a algo invisible.
+  /// U-13 (spec 028): when kLocalAgentEnabled is false, hide saved on-device
+  /// connections without deleting them. Always show the active connection.
   List<SavedConnection> _visibleConnections() {
     final all = widget.connManager.getConnections();
     if (kLocalAgentEnabled) return all;
@@ -178,8 +176,8 @@ class _GatewayManagerScreenState extends State<GatewayManagerScreen> {
     );
   }
 
-  /// Fija [conn] como predeterminada (la app abrirá siempre con ella), o la
-  /// quita si ya lo era. Al fijarla, también la deja activa para reflejarlo ya.
+  /// Toggle [conn] as the default connection used at launch. Setting the
+  /// default also makes it active immediately.
   Future<void> _toggleDefault(SavedConnection conn) async {
     final makeDefault = conn.id != _defaultId;
     await widget.connManager.setDefaultConnection(makeDefault ? conn.id : null);
@@ -277,18 +275,14 @@ class _GatewayManagerScreenState extends State<GatewayManagerScreen> {
   }
 
   Future<void> _showAddDialog() async {
-    // Ofrece ambos modos (cliente remoto / agente local en este móvil), no solo
-    // remoto: así se puede añadir/instalar un Hermes local aunque ya existan
-    // instancias remotas.
+    // Offer both remote and on-device modes, even if remote instances exist.
     await Navigator.push<void>(
       context,
       MaterialPageRoute(
         builder: (_) => WelcomeModeScreen(
           connManager: widget.connManager,
-          // U-32 también aquí: tras un alta con éxito la instancia nueva queda
-          // activa (lo hace InstanceEditScreen), así que aterrizamos en la
-          // pantalla principal en vez de volver a esta lista. Si el usuario
-          // cancela, onDone no se dispara y se queda en el gestor.
+          // U-32: InstanceEditScreen activates the new instance, so open Home.
+          // If the user cancels, onDone is not called and this list remains.
           onDone: () => Navigator.of(context).popUntil((r) => r.isFirst),
         ),
       ),
@@ -300,11 +294,8 @@ class _GatewayManagerScreenState extends State<GatewayManagerScreen> {
     }
   }
 
-  // Esta pantalla lista TODAS las instancias y no tiene una "conexión
-  // actual" propia como el resto de pantallas del perfil General — usamos la
-  // instancia activa (la que HomeScreen usaría para reconectar) como ancla
-  // del dock; sin ninguna activa (lista vacía o recién arrancada) el dock
-  // simplemente no se pinta, igual que en Voz cuando falta connManager.
+  // This screen lists every instance rather than owning one connection. Use
+  // the active instance as the dock anchor; do not render a dock without one.
   SavedConnection? get _activeConnectionObj {
     final id = _activeId;
     if (id == null) return null;
@@ -425,9 +416,8 @@ class _InstanceCard extends StatelessWidget {
         InstanceStatus.checking => c.accent,
       };
 
-  // Antes cada hecho (activa / estado / solo lectura) era un fragmento de
-  // texto suelto encadenado con "·" a mano; ahora es una sola etiqueta con
-  // todo lo que aplica, coloreada por el hecho más importante.
+  // Combine active, connection, and read-only states in one badge, colored
+  // by the most important state.
   String _tagLabel(BuildContext context) {
     final parts = <String>[
       if (isActive) Strings.of(context).gwActiveBadge,
@@ -451,10 +441,8 @@ class _InstanceCard extends StatelessWidget {
 
     return AccentCard(
       margin: const EdgeInsets.only(bottom: 7),
-      // La franja de acento en el lateral se veía como un tachón de color
-      // pegado al borde — quitada. La etiqueta de estado ya dice "Activa"
-      // en texto; un fondo un poco más marcado basta para distinguir la
-      // tarjeta activa sin un borde duro de color.
+      // The badge explicitly says "Active". A stronger background is enough
+      // to distinguish the active card without a colored border.
       background: colors.surfaceVariant.withValues(alpha: isActive ? 0.7 : 0.4),
       borderRadius: const BorderRadius.all(Radius.circular(12)),
       child: InkWell(
@@ -505,9 +493,7 @@ class _InstanceCard extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 5),
-                    // Una sola etiqueta con lo que importa (antes: punto +
-                    // estado + " · Activa" + " · Solo lectura" como texto
-                    // suelto encadenado, difícil de leer de un vistazo).
+                    // Group statuses in a single badge for quick scanning.
                     _StatusTag(
                       label: _tagLabel(context),
                       color: _tagColor(colors),
@@ -556,8 +542,7 @@ class _InstanceCard extends StatelessWidget {
                   ),
                   padding: EdgeInsets.zero,
                 ),
-              // Editar ya no vive solo dentro del "⋮": era la acción más
-              // usada y estaba escondida detrás de un paso extra.
+              // Expose Edit directly; it is the most frequently used action.
               IconButton(
                 icon: Icon(
                   Icons.edit_outlined,

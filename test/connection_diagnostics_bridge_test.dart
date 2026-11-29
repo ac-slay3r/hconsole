@@ -23,6 +23,23 @@ SavedConnection _publicConn({String? dashboardUrl}) => SavedConnection(
 );
 
 void main() {
+  test('direct diagnostics never contact a saved Bridge endpoint', () async {
+    final diag = ConnectionDiagnostics(
+      httpClient: MockClient(
+        (request) async => fail('Unexpected request: ${request.url}'),
+      ),
+    );
+    addTearDown(diag.close);
+    expect(
+      await diag.probeBridge(
+        _conn(),
+        bridgeUrl: 'http://100.90.80.70:9131',
+        bridgeToken: 'test-legacy-token',
+      ),
+      isEmpty,
+    );
+  });
+
   group('ConnectionDiagnostics transport boundary', () {
     test('bloquea gateway HTTP público antes de tocar la red', () async {
       var hits = 0;
@@ -56,9 +73,10 @@ void main() {
       expect(hits, 0);
     });
 
-    test('bloquea bridge HTTP público antes de tocar la red', () async {
+    test('legacy opt-in blocks public cleartext Bridge URLs', () async {
       var hits = 0;
       final diag = ConnectionDiagnostics(
+        mobileBridgeEnabled: true,
         httpClient: MockClient((_) async {
           hits++;
           return http.Response('{}', 200);
@@ -80,7 +98,10 @@ void main() {
         }
         return http.Response('not found', 404);
       });
-      final diag = ConnectionDiagnostics(httpClient: client);
+      final diag = ConnectionDiagnostics(
+        httpClient: client,
+        mobileBridgeEnabled: true,
+      );
 
       final results = await diag.probeBridge(_conn());
 
@@ -96,7 +117,10 @@ void main() {
         hits.add(req.url.path);
         return http.Response('nope', 404);
       });
-      final diag = ConnectionDiagnostics(httpClient: client);
+      final diag = ConnectionDiagnostics(
+        httpClient: client,
+        mobileBridgeEnabled: true,
+      );
 
       final results = await diag.probeBridge(_conn());
 
@@ -121,7 +145,10 @@ void main() {
         }
         fail('No debía llamar ${req.url.path}');
       });
-      final diag = ConnectionDiagnostics(httpClient: client);
+      final diag = ConnectionDiagnostics(
+        httpClient: client,
+        mobileBridgeEnabled: true,
+      );
 
       final results = await diag.probeBridge(
         _conn(),
@@ -144,7 +171,10 @@ void main() {
           }
           return http.Response('not found', 404);
         });
-        final diag = ConnectionDiagnostics(httpClient: client);
+        final diag = ConnectionDiagnostics(
+          httpClient: client,
+          mobileBridgeEnabled: true,
+        );
 
         final results = await diag.probeBridge(_conn(apiKey: ''));
 

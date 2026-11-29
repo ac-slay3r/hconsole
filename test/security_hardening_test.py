@@ -240,7 +240,7 @@ class ReleaseWorkflowBoundaryTest(unittest.TestCase):
         self.assertNotIn("flutter build appbundle --release --flavor play", double_build)
         self.assertIn("--split-per-abi", double_build)
         self.assertIn("mv -- \"$STAGING_ROOT\" \"$OUTPUT_ROOT\"", double_build)
-        self.assertIn("Google Play staging is unavailable for Daeroh", play_stage)
+        self.assertIn("Google Play staging is unavailable for hconsole", play_stage)
         self.assertNotIn("gh release", double_build + play_stage)
 
     def test_exact_public_basenames_live_in_reviewed_contract(self):

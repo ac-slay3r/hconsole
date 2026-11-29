@@ -415,6 +415,7 @@ void main() {
     () async {
       final slow = helpers.SlowFenceStorage();
       final service = ActiveChatService(
+        mobileBridgeEnabled: true,
         compressionRestoreStore: CompressionRestoreStore(storage: slow),
       );
       final connection = SavedConnection(

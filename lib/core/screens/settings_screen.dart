@@ -12,6 +12,7 @@ import '../services/dock_preferences_store.dart';
 import 'package:http/http.dart' as http;
 
 import '../app_header_title.dart';
+import '../config/build_features.dart';
 import '../models/session_category.dart';
 import '../services/chat_draft_store.dart';
 import '../services/connection_manager.dart';
@@ -221,7 +222,6 @@ class SettingsScreen extends StatelessWidget {
                 children: [
                   _ThemesEntry(),
                   _FontStyleEntry(),
-                  _LanguageEntry(),
                   _HeaderTitleField(),
                   _UseDockTile(),
                   _DockTile(),
@@ -264,22 +264,23 @@ class SettingsScreen extends StatelessWidget {
                       ),
                     ),
                   ),
-                  HermesNavRow(
-                    icon: Icons.tune_outlined,
-                    title: Strings.of(context).setServerConfig,
-                    subtitle: Strings.of(context).setServerConfigSub,
-                    onTap: () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => BridgeFileEditorScreen(
-                          connectionId: conn.id,
-                          target: Strings.of(context).setSecConfig,
-                          titleLabel: 'config.yaml',
-                          readOnly: true,
+                  if (kMobileBridgeEnabled)
+                    HermesNavRow(
+                      icon: Icons.tune_outlined,
+                      title: Strings.of(context).setServerConfig,
+                      subtitle: Strings.of(context).setServerConfigSub,
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => BridgeFileEditorScreen(
+                            connectionId: conn.id,
+                            target: Strings.of(context).setSecConfig,
+                            titleLabel: 'config.yaml',
+                            readOnly: true,
+                          ),
                         ),
                       ),
                     ),
-                  ),
                 ],
               ),
               _SectionHeader(Strings.of(context).setSecSystem),
@@ -288,8 +289,12 @@ class SettingsScreen extends StatelessWidget {
                 connection: conn,
                 connManager: connManager,
               ),
-              _SectionHeader(Strings.of(context).setSecBridge),
-              HermesGroup(children: [_BridgeAutoUpdateTile(connection: conn)]),
+              if (kMobileBridgeEnabled) ...[
+                _SectionHeader(Strings.of(context).setSecBridge),
+                HermesGroup(
+                  children: [_BridgeAutoUpdateTile(connection: conn)],
+                ),
+              ],
               _SectionHeader(Strings.of(context).setSecData),
               HermesGroup(
                 children: [
@@ -336,11 +341,8 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-/// Contenedor único de una sección: UNA superficie sutil con las filas
-/// separadas por líneas finas, en vez de una caja por ajuste. Es la base del
-/// look minimalista (menos cajas, más aire y jerarquía limpia).
-/// Campo de preferencia (sin caja propia): título + nota breve + selector. Va
-/// dentro de un [HermesGroup]; el aire y los separadores los pone el grupo.
+/// An unboxed settings row with a title, caption, and control. The enclosing
+/// [HermesGroup] provides the shared surface and dividers.
 class _PrefField extends StatelessWidget {
   final String title;
   final String caption;
@@ -380,61 +382,7 @@ class _PrefField extends StatelessWidget {
   }
 }
 
-/// Opción seleccionable SIN borde: la elegida lleva un relleno sutil de acento;
-/// las demás son solo texto. Mucho menos ruido que un chip con borde por opción.
-class _Choice extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-  const _Choice({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).hermes;
-    // TalkBack necesita rol y estado: sin esto solo lee la etiqueta y no hay
-    // forma de saber cuál está elegida. El target táctil sube a ≥48dp sin
-    // engordar la píldora visual (spec 028 A-106).
-    return Semantics(
-      button: true,
-      selected: selected,
-      child: GestureDetector(
-        onTap: onTap,
-        behavior: HitTestBehavior.opaque,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          child: Center(
-            widthFactor: 1,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 150),
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-              decoration: BoxDecoration(
-                color: selected
-                    ? colors.accent.withValues(alpha: 0.16)
-                    : Colors.transparent,
-                borderRadius: BorderRadius.circular(9),
-              ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected ? colors.accentHover : colors.textSecondary,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Entrada compacta de Temas en Ajustes: muestra una vista previa del tema
-/// activo y abre el apartado completo (galería en cuadrícula, Oscuros/Claros).
+/// Previews the active theme and opens the theme gallery.
 class _ThemesEntry extends StatefulWidget {
   @override
   State<_ThemesEntry> createState() => _ThemesEntryState();
@@ -754,53 +702,6 @@ class _TextSizeEntryState extends State<_TextSizeEntry> {
   }
 }
 
-/// Selector de idioma de la app. Mismo patrón/estilo que [_FontStyleEntry]:
-/// aplica al instante (reactivo vía `HermesAppState.localeId`) y persiste. Por
-/// defecto sigue el idioma del sistema. La migración de textos a i18n es
-/// incremental, así que de momento solo cambian los ya traducidos.
-class _LanguageEntry extends StatefulWidget {
-  @override
-  State<_LanguageEntry> createState() => _LanguageEntryState();
-}
-
-class _LanguageEntryState extends State<_LanguageEntry> {
-  String _currentId() {
-    final root = context.findAncestorStateOfType<HermesAppState>();
-    return root?.localeId.value ?? AppLocales.defaultId;
-  }
-
-  Future<void> _select(String id) async {
-    final root = context.findAncestorStateOfType<HermesAppState>();
-    await root?.setLocaleId(id);
-    if (mounted) setState(() {});
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final current = _currentId();
-    return _PrefField(
-      title: Strings.of(context).setLanguage,
-      caption: Strings.of(context).setLanguageNote,
-      child: Wrap(
-        spacing: 4,
-        runSpacing: 4,
-        children: [
-          for (final o in AppLocales.all)
-            _Choice(
-              // "Sistema/System" se localiza; los idiomas concretos se muestran
-              // siempre en su nombre nativo (Español, English).
-              label: o.id == 'system'
-                  ? Strings.of(context).setLanguageSystem
-                  : o.label,
-              selected: o.id == current,
-              onTap: () => _select(o.id),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
 class _VoiceTile extends StatelessWidget {
   const _VoiceTile({required this.connection});
 
@@ -1106,7 +1007,7 @@ class _ActiveModelTileState extends State<_ActiveModelTile> {
       if (!mounted) return;
       setState(() => _model = info.model);
     } catch (e) {
-      debugPrint('[settings] no se pudo leer el modelo activo: $e');
+      debugPrint('[settings] could not read the active model: $e');
       if (mounted) setState(() => _model = null);
     }
   }
@@ -2330,7 +2231,7 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
         update = await _client.checkUpdate(force: forceUpdate);
       } catch (e) {
         debugPrint(
-          '[settings] no se pudo comprobar actualización de Hermes: $e',
+          '[settings] could not check for Hermes updates: $e',
         );
         update = null;
         final fallbackVersion = (status['version'] ?? '—').toString();
@@ -2623,18 +2524,15 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
         context: context,
         title: Strings.of(context).setUpdateHermes,
         message: Strings.of(
-                    context,
-                  ).setUpdateBody(behind > 0 ? ' ($behind commits)' : '', method),
+          context,
+        ).setUpdateBody(behind > 0 ? ' ($behind commits)' : '', method),
         actions: [
           HermesDialogAction(
             label: Strings.of(context).commonCancel,
             value: false,
             style: HermesDialogActionStyle.cancel,
           ),
-          HermesDialogAction(
-            label: Strings.of(context).setUpdate,
-            value: true,
-          ),
+          HermesDialogAction(label: Strings.of(context).setUpdate, value: true),
         ],
       );
       if (confirm != true || !mounted) return;
@@ -2792,10 +2690,7 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
           value: false,
           style: HermesDialogActionStyle.cancel,
         ),
-        HermesDialogAction(
-          label: Strings.of(context).setRestart,
-          value: true,
-        ),
+        HermesDialogAction(label: Strings.of(context).setRestart, value: true),
       ],
     );
     if (confirm != true || !mounted) return;
@@ -2875,7 +2770,7 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
     HermesNotice.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  // ── Diagnóstico derivado de /api/status ──────────────────────────────
+  // ── Diagnostics from /api/status ────────────────────────────────────
 
   bool get _gatewayUp => _status?['gateway_running'] == true;
 
@@ -2889,26 +2784,10 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
     return cur != null && latest != null && cur < latest;
   }
 
-  /// Estados de plataforma del gateway ("connected"…) en español legible; los
-  /// desconocidos se muestran crudos como fallback (spec 028 A-026).
-  String _platformStateEs(String state) => switch (state) {
-    'connected' => 'conectada',
-    'disconnected' => 'desconectada',
-    'connecting' => 'conectando',
-    'error' => 'con error',
-    'starting' => 'arrancando',
-    'stopped' => 'detenida',
-    _ => state,
-  };
-
-  /// Lista de avisos legibles; vacía = todo en orden. La versión del esquema de
-  /// config NO es un aviso: el agente funciona igual y solo indica que hay un
-  /// esquema más nuevo disponible (migración opcional y aditiva).
+  /// Human-readable warnings; an empty list means there are none. An optional
+  /// config schema upgrade does not affect runtime health.
   ///
-  /// En el agente LOCAL on-device el gateway (multiplexer WS de plataformas) no
-  /// se arranca: el chat va por el Mobile Bridge, no por el gateway. Por eso
-  /// `gateway_running: false` es lo NORMAL en local y no debe figurar como
-  /// aviso (era un falso positivo: "1 aviso, gateway detenido").
+  /// Do not warn about the platform multiplexer on an on-device instance.
   List<String> get _warnings {
     final w = <String>[];
     if (!_gatewayUp && !widget.connection.onDeviceLoopback) {
@@ -2919,12 +2798,17 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
         w.add(
           Strings.of(
             context,
-          ).setPlatformStatus(e.key, _platformStateEs(e.value)),
+          ).setPlatformStatus(e.key, _platformStateLabel(e.value)),
         );
       }
     }
     return w;
   }
+
+  /// The Gateway status values are already English. Keep unrecognized values
+  /// unchanged so newer server states remain visible in diagnostics.
+  String _platformStateLabel(String state) =>
+      state == 'error' ? 'has an error' : state;
 
   @override
   Widget build(BuildContext context) {
@@ -3103,7 +2987,7 @@ class _MaintenanceSectionState extends State<_MaintenanceSection> {
               _diagRow(
                 colors,
                 e.key,
-                _platformStateEs(e.value),
+                _platformStateLabel(e.value),
                 e.value == 'connected',
               ),
             _diagRow(
@@ -3374,7 +3258,7 @@ class _AboutCardState extends State<_AboutCard> {
       final info = await PackageInfo.fromPlatform();
       setState(() => _version = '${info.version}+${info.buildNumber}');
     } catch (e) {
-      debugPrint('[settings] no se pudo leer PackageInfo: $e');
+      debugPrint('[settings] could not read PackageInfo: $e');
       setState(() => _version = '1.0.0');
     }
   }

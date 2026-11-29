@@ -23,6 +23,7 @@ class _FakeDiagnostics extends ConnectionDiagnostics {
     SavedConnection conn,
     DashboardSecrets secrets, {
     String profile = '',
+    bool includeLegacyBridge = false,
     String? bridgeUrl,
     String? bridgeToken,
   }) async {

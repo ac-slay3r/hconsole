@@ -18,10 +18,12 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart' as sqflite;
+import 'package:uuid/uuid.dart';
 
 import '../../models/cron_job.dart';
 import '../../models/kanban.dart';
 import '../connection_manager.dart';
+import '../saved_gateway_binding.dart';
 import '../secure_storage.dart';
 import '../shared_gateway_pool.dart';
 import '../tui_gateway_client.dart';
@@ -146,6 +148,7 @@ class WatchedRun {
   final String sessionId;
   final bool approvalNotified;
   final String? approvalRequestId;
+  final String registration;
 
   const WatchedRun({
     required this.connId,
@@ -156,6 +159,7 @@ class WatchedRun {
     this.sessionId = '',
     bool approvalNotified = false,
     this.approvalRequestId,
+    this.registration = '',
   }) : approvalNotified = approvalNotified || approvalRequestId != null;
 
   Map<String, dynamic> toJson() => {
@@ -163,6 +167,7 @@ class WatchedRun {
     'profile': profile,
     'base': base,
     'runId': runId,
+    if (registration.isNotEmpty) 'registration': registration,
 
     if (sessionId.isNotEmpty) 'sessionId': sessionId,
     'approvalNotified': approvalNotified,
@@ -185,6 +190,7 @@ class WatchedRun {
       sessionId: j['sessionId']?.toString() ?? '',
       approvalNotified: j['approvalNotified'] == true,
       approvalRequestId: requestId,
+      registration: j['registration']?.toString() ?? '',
     );
   }
 
@@ -199,6 +205,7 @@ class WatchedRun {
     runId: runId,
     prompt: prompt,
     sessionId: sessionId,
+    registration: registration,
     approvalNotified: clearApproval
         ? false
         : (approvalNotified ?? this.approvalNotified),
@@ -209,6 +216,8 @@ class WatchedRun {
 
   ({String connId, String profile, String runId}) get notificationOwner =>
       _watchedRunOwner(this);
+
+  Object get _pollKey => (notificationOwner, base, registration);
 }
 
 /// Lista de runs vigiladas, persistida en SharedPreferences (sin secretos).
@@ -279,6 +288,7 @@ Future<String> resolveBackgroundWatchMutexDatabasePathForTest(
 
 class BackgroundWatch {
   static const String _key = 'bg_watch_runs';
+  static const _uuid = Uuid();
   static final ForegroundMutationSerializer _isolateSerializer =
       ForegroundMutationSerializer();
 
@@ -311,7 +321,7 @@ class BackgroundWatch {
       return list.map(WatchedRun.fromJson).toList();
     } catch (error) {
       if (kDebugMode) {
-        debugPrint('[hermes-notif] watch inválido (${error.runtimeType})');
+        debugPrint('[hermes-notif] invalid watch (${error.runtimeType})');
       }
       return [];
     }
@@ -329,7 +339,8 @@ class BackgroundWatch {
 
   /// Empieza a vigilar una ejecución (idempotente por dueño exacto).
   static Future<void> add(SavedRunWatch w) async {
-    final safeBase = TransportPrivacy.requireAllowed(w.base);
+    final safeBase = SavedGatewayBinding.canonicalBase(w.base);
+    if (safeBase == null) throw ArgumentError('Invalid Gateway watch URL');
     if (!NotificationService.automationNotificationsEnabled) return;
     final profile = _normalizeRunOwnerProfile(w.profile);
     await _locked((prefs) async {
@@ -349,6 +360,7 @@ class BackgroundWatch {
           // Presentation text never crosses the durable watch boundary.
           prompt: '',
           sessionId: w.sessionId,
+          registration: _uuid.v4(),
         ),
       );
       // Cota de seguridad: no acumular indefinidamente.
@@ -391,19 +403,7 @@ class BackgroundWatch {
     required List<WatchedRun> snapshot,
     required List<WatchedRun> keep,
   }) => _locked((prefs) async {
-    final latest = _read(prefs);
-    final polledOwners = snapshot.map(_watchedRunOwner).toSet();
-    final keptByOwner = {for (final run in keep) _watchedRunOwner(run): run};
-    final merged = <WatchedRun>[];
-    for (final current in latest) {
-      final owner = _watchedRunOwner(current);
-      if (!polledOwners.contains(owner)) {
-        merged.add(current);
-        continue;
-      }
-      final updated = keptByOwner[owner];
-      if (updated != null) merged.add(updated);
-    }
+    final merged = _merge(latest: _read(prefs), snapshot: snapshot, keep: keep);
     await _write(prefs, merged);
     return merged;
   });
@@ -413,17 +413,25 @@ class BackgroundWatch {
     required List<WatchedRun> latest,
     required List<WatchedRun> snapshot,
     required List<WatchedRun> keep,
+  }) => _merge(latest: latest, snapshot: snapshot, keep: keep);
+
+  static List<WatchedRun> _merge({
+    required List<WatchedRun> latest,
+    required List<WatchedRun> snapshot,
+    required List<WatchedRun> keep,
   }) {
-    final polledOwners = snapshot.map(_watchedRunOwner).toSet();
-    final keptByOwner = {for (final run in keep) _watchedRunOwner(run): run};
+    // A new watch can reuse the same connection/profile/run ID. Never apply
+    // a retired backend's poll result to a replacement registration.
+    final polled = snapshot.map((run) => run._pollKey).toSet();
+    final kept = {for (final run in keep) run._pollKey: run};
     final merged = <WatchedRun>[];
     for (final current in latest) {
-      final owner = _watchedRunOwner(current);
-      if (!polledOwners.contains(owner)) {
+      final key = current._pollKey;
+      if (!polled.contains(key)) {
         merged.add(current);
         continue;
       }
-      final updated = keptByOwner[owner];
+      final updated = kept[key];
       if (updated != null) merged.add(updated);
     }
     return merged;
@@ -465,6 +473,137 @@ String _normalizeRunOwnerProfile(String value) {
 Uri backgroundRunStatusUri(String safeBase, WatchedRun run) => Uri.parse(
   '$safeBase/${ApiClient.profileEndpoint('v1/runs/${Uri.encodeComponent(run.runId)}', profile: run.profile)}',
 );
+
+@visibleForTesting
+Future<http.Response?> pollBackgroundRunStatus(
+  WatchedRun run, {
+  required Future<String?> Function(String) readApiKey,
+  required http.Client client,
+  Duration timeout = const Duration(seconds: 4),
+  bool Function()? canContinue,
+}) async {
+  final safeBase = SavedGatewayBinding.canonicalBase(run.base);
+  if (safeBase == null || run.runId.trim().isEmpty) return null;
+  final abort = Completer<void>();
+
+  void checkActive() {
+    if (abort.isCompleted || canContinue?.call() == false) {
+      throw const _RunPollInterrupted();
+    }
+  }
+
+  Future<({String? base, String? revision})?> validateBinding() async {
+    final current = await SavedGatewayBinding.readCurrent(run.connId);
+    if (current.base != safeBase) return null;
+    final revision = current.revision;
+    if (revision == SavedGatewayBinding.pending) {
+      throw const _RunBindingChanged();
+    }
+    if (revision != null &&
+        SavedGatewayBinding.boundBase(revision) != safeBase) {
+      return null;
+    }
+    return current;
+  }
+
+  Future<http.Response?> readStatus() async {
+    checkActive();
+    final before = await validateBinding();
+    checkActive();
+    if (before == null) return null;
+    final token = await readApiKey(run.connId);
+    checkActive();
+    final after = await validateBinding();
+    checkActive();
+    if (after == null) return null;
+    if (after != before) throw const _RunBindingChanged();
+
+    final request =
+        http.AbortableRequest(
+            'GET',
+            backgroundRunStatusUri(safeBase, run),
+            abortTrigger: abort.future,
+          )
+          // A different path can route to another backend on the same origin.
+          ..followRedirects = false
+          ..headers['Accept'] = 'application/json';
+    if (token != null && token.isNotEmpty) {
+      request.headers['Authorization'] = 'Bearer $token';
+    }
+    final response = await client.send(request).then(http.Response.fromStream);
+    checkActive();
+    final received = await validateBinding();
+    checkActive();
+    if (received == null) return null;
+    if (received != before) throw const _RunBindingChanged();
+    return response;
+  }
+
+  // Include preferences, Keystore, headers and body in the same deadline.
+  // Platform reads cannot be canceled, but their late results cannot send HTTP.
+  return readStatus().timeout(
+    timeout,
+    onTimeout: () {
+      abort.complete();
+      throw TimeoutException('Background run status read timed out', timeout);
+    },
+  );
+}
+
+class _RunPollInterrupted implements Exception {
+  const _RunPollInterrupted();
+}
+
+/// Round-robin across ticks; a timeout uses one slot and moves behind watches
+/// still waiting. Four serial reads have a combined 16-second I/O budget,
+/// excluding local delivery and unrelated discovery. Unattempted and transient
+/// watches stay durable.
+@visibleForTesting
+class BackgroundRunPollLane {
+  static const maxReadsPerPass = 4;
+  final Set<Object> _queue = {};
+
+  Stream<({WatchedRun run, http.Response? response, bool retry})> poll(
+    List<WatchedRun> runs, {
+    required Future<String?> Function(String) readApiKey,
+    required http.Client client,
+    bool Function()? canContinue,
+  }) async* {
+    final current = {for (final run in runs) run._pollKey: run};
+    _queue.removeWhere((key) => !current.containsKey(key));
+    _queue.addAll(current.keys);
+    final batch = _queue.take(maxReadsPerPass).toList(growable: false);
+    for (final key in batch) {
+      if (canContinue?.call() == false) return;
+      _queue
+        ..remove(key)
+        ..add(key);
+      final run = current[key]!;
+      http.Response? response;
+      var retry = false;
+      try {
+        response = await pollBackgroundRunStatus(
+          run,
+          client: client,
+          readApiKey: readApiKey,
+          canContinue: canContinue,
+        );
+      } catch (error) {
+        retry = true;
+        if (kDebugMode) {
+          debugPrint('[hermes-notif] run read retry (${error.runtimeType})');
+        }
+      }
+      if (canContinue?.call() == false) return;
+      yield (run: run, response: response, retry: retry);
+    }
+  }
+}
+
+/// A pending edit or a same-endpoint revision change should be retried later.
+class _RunBindingChanged implements Exception {
+  const _RunBindingChanged();
+}
 
 /// QA-only delivery trace (`--dart-define=HERMES_NOTIF_TRACE=true`). Off by
 /// default and compiled out of normal builds. Prints only opaque ids, states
@@ -1065,7 +1204,7 @@ class BackgroundCronWatch {
     } catch (error) {
       if (kDebugMode) {
         debugPrint(
-          '[hermes-notif] cron targets inválidos '
+          '[hermes-notif] invalid cron targets '
           '(${error.runtimeType})',
         );
       }
@@ -1477,6 +1616,7 @@ class _HermesTaskHandler extends TaskHandler {
   /// conexión TCP nueva por run vigilada cada 30 s (handshake con la radio
   /// despierta). Se cierra en [onDestroy].
   final http.Client _http = PrivateHttpClient(http.Client());
+  final BackgroundRunPollLane _runPollLane = BackgroundRunPollLane();
   final BackgroundDashboardClientCache _dashboardClients =
       BackgroundDashboardClientCache();
   final BackgroundDiscoveryBackoff _discoveryBackoff =
@@ -1659,6 +1799,9 @@ class _HermesTaskHandler extends TaskHandler {
       final notif = _notif ??= (NotificationService(prefs)
         ..appInForeground = false);
       await notif.init();
+      // Check watched runs before slower, independent Dashboard discovery.
+      final keep = runs.isEmpty ? runs : await _pollWatchedRuns(notif, runs);
+      if (!_stopFence.allowsUpdate) return;
       final watchesCron = await _discovery.discoverCronRuns(
         notif,
         prefs,
@@ -1711,16 +1854,6 @@ class _HermesTaskHandler extends TaskHandler {
         _setPollInterval(_kActiveIntervalMs, persistentAutomation: true);
       }
 
-      final pollKeep = <WatchedRun>[];
-      for (final r in runs) {
-        final result = await _checkRun(notif, r);
-        if (result != null) pollKeep.add(result);
-      }
-      final keep = await BackgroundWatch.mergePollResults(
-        snapshot: runs,
-        keep: pollKeep,
-      );
-
       // Texto vivo en la notificación persistente.
       if (kDebugMode) {
         debugPrint('[hermes-notif] BG updateService (keep=${keep.length})');
@@ -1729,6 +1862,9 @@ class _HermesTaskHandler extends TaskHandler {
         await prefs.reload();
         if (!_stopFence.allowsUpdate) return;
         if (prefs.getBool(BackgroundListener.prefKey) != true) return;
+        if (prefs.getBool(BackgroundListener.voiceCardActiveKey) == true) {
+          return;
+        }
         final t = NotifL10n.of(prefs);
         FlutterForegroundTask.updateService(
           notificationTitle: 'hconsole',
@@ -1890,31 +2026,37 @@ class _HermesTaskHandler extends TaskHandler {
     );
   }
 
-  /// Sondea una run. Devuelve la entrada actualizada para seguir vigilando, o
-  /// `null` si ya terminó (dejar de vigilar).
-  Future<WatchedRun?> _checkRun(NotificationService notif, WatchedRun r) async {
-    final owner = r.notificationOwner;
-    late final String safeBase;
-    try {
-      safeBase = TransportPrivacy.requireAllowed(r.base);
-    } on ArgumentError {
-      // Entrada antigua/corrupta: se elimina sin leer la API key ni tocar red.
-      debugPrint('[hermes-notif] unsafe watch discarded');
-      return null;
+  Future<List<WatchedRun>> _pollWatchedRuns(
+    NotificationService notif,
+    List<WatchedRun> runs,
+  ) async {
+    final checked = <WatchedRun>[];
+    final keep = <WatchedRun>[];
+    await for (final item in _runPollLane.poll(
+      runs,
+      readApiKey: _secure.readApiKey,
+      client: _http,
+      canContinue: () => _stopFence.allowsUpdate,
+    )) {
+      if (!_stopFence.allowsUpdate) break;
+      if (item.retry) continue;
+      checked.add(item.run);
+      final result = await _applyRunStatus(notif, item.run, item.response);
+      if (result != null) keep.add(result);
     }
+    if (!_stopFence.allowsUpdate || checked.isEmpty) return runs;
+    return BackgroundWatch.mergePollResults(snapshot: checked, keep: keep);
+  }
+
+  /// Apply an authoritative status, or retire an unbound watch.
+  Future<WatchedRun?> _applyRunStatus(
+    NotificationService notif,
+    WatchedRun r,
+    http.Response? res,
+  ) async {
+    final owner = r.notificationOwner;
     try {
-      final token = await _secure.readApiKey(r.connId);
-      final uri = backgroundRunStatusUri(safeBase, r);
-      final res = await _http
-          .get(
-            uri,
-            headers: {
-              if (token != null && token.isNotEmpty)
-                'Authorization': 'Bearer $token',
-              'Accept': 'application/json',
-            },
-          )
-          .timeout(const Duration(seconds: 12));
+      if (res == null) return null;
       if (kDebugMode) {
         debugPrint('[hermes-notif] run poll HTTP ${res.statusCode}');
       }
@@ -1951,6 +2093,7 @@ class _HermesTaskHandler extends TaskHandler {
             approvalId: r.approvalRequestId,
           );
         }
+        if (!_stopFence.allowsUpdate) return r;
         await notif.approvalPending(
           tool: title,
           connId: r.connId,
@@ -1974,6 +2117,7 @@ class _HermesTaskHandler extends TaskHandler {
           runId: owner.runId,
           terminal: true,
         );
+        if (!_stopFence.allowsUpdate) return r;
         await notif.runFinished(
           title: title,
           ok: status == 'completed',
@@ -2031,6 +2175,26 @@ class BackgroundAutomationDiscovery {
   BackgroundDiscoveryBackoff get _discoveryBackoff => discoveryBackoff;
   final void Function(Object data) _sendToMain;
 
+  Future<int?> _readUiForegroundLease(SharedPreferences prefs) async {
+    try {
+      // Reload after Dashboard I/O. A lifecycle transition during the request
+      // is more authoritative than the state at the start of the tick.
+      await prefs.reload();
+      final refreshedAt = prefs.get(BackgroundListener.uiForegroundLeaseKey);
+      return refreshedAt is int ? refreshedAt : null;
+    } catch (_) {
+      // Without fresh evidence of a visible UI, leave tray delivery enabled.
+      return null;
+    }
+  }
+
+  bool _hasFreshUiForegroundLease(int? refreshedAt) {
+    if (refreshedAt == null || refreshedAt <= 0) return false;
+    final ageMs = DateTime.now().millisecondsSinceEpoch - refreshedAt;
+    return ageMs >= 0 &&
+        ageMs < BackgroundListener.uiForegroundLeaseTtl.inMilliseconds;
+  }
+
   /// The UI is in front: the system notification was withheld, so hand the
   /// completion to the main isolate for an in-app notice.
   void _forwardForegroundNotices(
@@ -2055,8 +2219,6 @@ class BackgroundAutomationDiscovery {
     List<SavedConnection> targets,
   ) async {
     if (targets.isEmpty || !notif.notifyCronResults) return false;
-    final uiForeground =
-        prefs.getBool(BackgroundListener.uiForegroundKey) == true;
     final mutes = NotificationMuteStore(prefs);
     for (final connection in targets) {
       if (!_discoveryBackoff.allowsBackgroundAttempt(
@@ -2077,7 +2239,7 @@ class BackgroundAutomationDiscovery {
         );
         if (kDebugMode) {
           debugPrint(
-            '[hermes-notif] cron discovery falló (${error.runtimeType})',
+            '[hermes-notif] cron discovery failed (${error.runtimeType})',
           );
         }
         continue;
@@ -2119,7 +2281,7 @@ class BackgroundAutomationDiscovery {
         } catch (error) {
           if (kDebugMode) {
             debugPrint(
-              '[hermes-notif] cron destinations falló '
+              '[hermes-notif] cron destinations failed '
               '(${error.runtimeType})',
             );
           }
@@ -2162,6 +2324,7 @@ class BackgroundAutomationDiscovery {
             suppressEventsWhenVersionUnchanged: true,
           );
         }
+        final uiForegroundLease = await _readUiForegroundLease(prefs);
         final t = NotifL10n.of(prefs);
         for (final execution in executions) {
           final executionProfile = execution.profile.trim().toLowerCase();
@@ -2266,6 +2429,7 @@ class BackgroundAutomationDiscovery {
             profile: normalizedProfile,
             execution: execution,
           );
+          final uiForeground = _hasFreshUiForegroundLease(uiForegroundLease);
           notifTrace(
             () =>
                 'cron job=${execution.jobId} policyAllows=$jobAllowed '
@@ -2328,7 +2492,7 @@ class BackgroundAutomationDiscovery {
         notifTrace(() => 'cron processing error ${error.runtimeType}');
         if (kDebugMode) {
           debugPrint(
-            '[hermes-notif] cron processing falló (${error.runtimeType})',
+            '[hermes-notif] cron processing failed (${error.runtimeType})',
           );
         }
       }
@@ -2346,8 +2510,6 @@ class BackgroundAutomationDiscovery {
     List<SavedConnection> targets,
   ) async {
     if (targets.isEmpty || !notif.notifyKanbanResults) return false;
-    final uiForeground =
-        prefs.getBool(BackgroundListener.uiForegroundKey) == true;
     final mutes = NotificationMuteStore(prefs);
     for (final connection in targets) {
       if (!_discoveryBackoff.allowsBackgroundAttempt(
@@ -2368,7 +2530,7 @@ class BackgroundAutomationDiscovery {
         );
         if (kDebugMode) {
           debugPrint(
-            '[hermes-notif] kanban discovery falló (${error.runtimeType})',
+            '[hermes-notif] kanban discovery failed (${error.runtimeType})',
           );
         }
         continue;
@@ -2385,6 +2547,7 @@ class BackgroundAutomationDiscovery {
         BackgroundDiscoveryCapability.kanban,
       );
       try {
+        final uiForegroundLease = await _readUiForegroundLease(prefs);
         final t = NotifL10n.of(prefs);
         final entries = BackgroundKanbanWatch.discoveryEntriesForTest(
           connId: connection.id,
@@ -2447,7 +2610,9 @@ class BackgroundAutomationDiscovery {
             lastState: status,
             sourceVersion: status,
             events: events,
-            suppressByPolicy: uiForeground && !notif.evenInForeground,
+            suppressByPolicy:
+                _hasFreshUiForegroundLease(uiForegroundLease) &&
+                !notif.evenInForeground,
             versionEventsByPreviousSnapshot: true,
             onForegroundSuppressed: (events) =>
                 _forwardForegroundNotices(connection.id, events),
@@ -2456,7 +2621,7 @@ class BackgroundAutomationDiscovery {
       } catch (error) {
         if (kDebugMode) {
           debugPrint(
-            '[hermes-notif] kanban processing falló (${error.runtimeType})',
+            '[hermes-notif] kanban processing failed (${error.runtimeType})',
           );
         }
       }
@@ -2674,7 +2839,12 @@ class BackgroundListener {
   /// muere (swipe) o el servicio resucita tras boot sin UI, el timestamp se
   /// queda estale y el isolate del servicio puede auto-detenerse sin trabajo.
   static const String uiAliveKey = 'notif_ui_alive_at';
+  // A previous build's boolean cannot prove that a UI is still visible.
+  @visibleForTesting
   static const String uiForegroundKey = 'notif_ui_foreground';
+  @visibleForTesting
+  static const String uiForegroundLeaseKey = 'notif_ui_foreground_at_v1';
+  static const Duration uiForegroundLeaseTtl = Duration(minutes: 2);
   // Solo para retirar el estado de la implementación finita de 1.2.9 al
   // activar/restaurar la escucha permanente. No gobiernan comportamiento.
   static const String _legacyAutomationDeadlinePreference =
@@ -2693,6 +2863,7 @@ class BackgroundListener {
     'hermes/foreground_external_data_sync',
   );
   static Timer? _uiHeartbeat;
+  static bool _uiIsForeground = false;
   static final OrderedForegroundStateWriter _uiForegroundWriter =
       OrderedForegroundStateWriter();
   static final ForegroundMutationSerializer _foregroundMutations =
@@ -2701,13 +2872,19 @@ class BackgroundListener {
   static Future<void> _touchUiAlive() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(uiAliveKey, DateTime.now().millisecondsSinceEpoch);
+    // The general heartbeat can run in the background. Renew this separate
+    // lease only if the main isolate still observes a resumed UI.
+    if (_uiIsForeground) await setUiForeground(true);
   }
 
-  static Future<void> setUiForeground(bool foreground) =>
-      _uiForegroundWriter.write(foreground, (value) async {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool(uiForegroundKey, value);
-      });
+  static Future<void> setUiForeground(bool foreground) {
+    _uiIsForeground = foreground;
+    final observedAt = DateTime.now().millisecondsSinceEpoch;
+    return _uiForegroundWriter.write(foreground, (value) async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(uiForegroundLeaseKey, value ? observedAt : 0);
+    });
+  }
 
   static void _armUiHeartbeat() {
     _uiHeartbeat ??= Timer.periodic(const Duration(minutes: 1), (_) async {
@@ -2780,7 +2957,7 @@ class BackgroundListener {
     } catch (error) {
       if (kDebugMode) {
         debugPrint(
-          '[hermes-notif] channel cleanup falló (${error.runtimeType})',
+          '[hermes-notif] channel cleanup failed (${error.runtimeType})',
         );
       }
     }
@@ -2845,7 +3022,7 @@ class BackgroundListener {
       }
     } catch (error) {
       if (kDebugMode) {
-        debugPrint('[hermes-notif] updateText falló (${error.runtimeType})');
+        debugPrint('[hermes-notif] updateText failed (${error.runtimeType})');
       }
     }
   }
@@ -3298,7 +3475,7 @@ class BackgroundListener {
     _activeNetworkMode = ok ? mode : _ForegroundNetworkMode.none;
     if (ok) await _persistDurableRestartContract(prefs);
     if (kDebugMode && !ok) {
-      debugPrint('[hermes-notif] start falló (${result.runtimeType})');
+      debugPrint('[hermes-notif] start failed (${result.runtimeType})');
     }
     return ok;
   }
@@ -3466,7 +3643,7 @@ class BackgroundListener {
       await _recoverNetworkAfterAudioStartFailure(prefs, t);
     }
     if (kDebugMode && !ok) {
-      debugPrint('[hermes-notif] voice start falló (${result.runtimeType})');
+      debugPrint('[hermes-notif] voice start failed (${result.runtimeType})');
     }
     return ok;
   }
@@ -3528,7 +3705,7 @@ class BackgroundListener {
     }
     if (kDebugMode && !ok) {
       debugPrint(
-        '[hermes-notif] read aloud start falló (${result.runtimeType})',
+        '[hermes-notif] read aloud start failed (${result.runtimeType})',
       );
     }
     return ok;
@@ -3630,7 +3807,7 @@ class BackgroundListener {
     } catch (error) {
       if (kDebugMode) {
         debugPrint(
-          '[hermes-notif] voice downgrade falló (${error.runtimeType})',
+          '[hermes-notif] voice downgrade failed (${error.runtimeType})',
         );
       }
     }
@@ -3660,7 +3837,7 @@ class BackgroundListener {
     } catch (error) {
       if (kDebugMode) {
         debugPrint(
-          '[hermes-notif] read aloud downgrade falló '
+          '[hermes-notif] read aloud downgrade failed '
           '(${error.runtimeType})',
         );
       }

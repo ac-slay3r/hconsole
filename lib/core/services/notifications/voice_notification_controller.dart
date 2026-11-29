@@ -47,7 +47,7 @@ class VoiceNotificationController {
   /// Id del canal dedicado (separado de hermes_alerts/transfers/listener/runs).
   static const String channelId = 'hermes_voice';
   static const String channelName = 'Hermes Voice';
-  static const String channelDesc = 'Estado del modo voz activo';
+  static const String channelDesc = 'Active voice mode status';
 
   final VoicePlatformNotifier _platform;
   VoiceNotifState? _last;

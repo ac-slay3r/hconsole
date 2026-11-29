@@ -1,12 +1,15 @@
 # Google Play — Permissions justification
 
+> Historical Play planning notes. hconsole does not distribute through Google
+> Play. The current `full` Android permission contract and APK inspection
+> procedure are in [Release and distribution](RELEASE_DISTRIBUTION.md).
+
 Justificación de cada permiso para la revisión de Google Play. Esta tabla apunta
 al candidato fuente `1.2.10` y se reconcilió el 2026-09-03 con sus manifests
 versionados. El AAB firmado definitivo todavía no se ha generado ni inspeccionado
 con bundletool, por lo que no se registra aquí ningún hash o permiso efectivo
 como si ya existiera. Antes de copiar el texto a Play Console hay que repetir la
-comprobación sobre el AAB exacto seleccionado, confirmar SDK 24/36 y demostrar
-que los permisos exclusivos de la variante completa no están presentes.
+comprobación sobre el AAB exacto seleccionado.
 
 ## Permisos del build de Play (flavor `play`)
 
@@ -44,22 +47,10 @@ que los permisos exclusivos de la variante completa no están presentes.
 - Los cuatro tipos, su impacto al aplazarse/interrumpirse y sus vídeos se detallan
   en `PLAY_FGS_DECLARATION.md`.
 
-## Permisos EXCLUSIVOS de la variante completa (`full`) — NO en Play
-
-Estos permisos viven en `src/full/AndroidManifest.xml` y **no se incluyen** en el
-AAB de Play:
-
-| Permiso | Para qué |
-|---|---|
-| `com.termux.permission.RUN_COMMAND` | Lanzar/instalar el agente local en Termux (solo en la variante de descarga directa) |
-| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Evitar que Doze mate los procesos del agente local; se solicita solo al configurar una instancia local (opt-in) |
-
-Y las `queries` de `com.termux` / `org.fdroid.fdroid` / `market`, también
-exclusivas de la variante completa.
-
 ## Permisos sensibles/restringidos — estado
-- `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`: **eliminado del build de Play** (era el
-  de mayor riesgo de objeción). Solo en la variante completa, opt-in.
+- The current `full` flavor no longer requests `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+  or `com.termux.permission.RUN_COMMAND`, and it does not declare Termux, F-Droid
+  or `market` visibility. These were previously exclusive to `full`.
 - `RECEIVE_BOOT_COMPLETED`: restaura únicamente el listener autorizado, como
   `remoteMessaging` en API ≥35 o `dataSync` en API ≤34. SSH/SFTP, micrófono y
   reproducción no se restauran tras boot.

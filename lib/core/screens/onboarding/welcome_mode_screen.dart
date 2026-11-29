@@ -1,10 +1,9 @@
-// Elección de modo de uso (primera ejecución o desde el estado vacío del home):
+// Choose a mode at first launch or from the empty Home screen:
 //
-//   A) Usar Hermes en este móvil   → agente local (Termux controlable / app)
-//   B) Conectarme a mis instancias → cliente remoto (InstanceEditScreen)
+//   A) Run Hermes on this device → local agent (Termux or standalone app)
+//   B) Connect to an instance → remote client (InstanceEditScreen)
 //
-// Explica claro la diferencia agente-local vs cliente-remoto. Al completar un
-// modo (conexión guardada o app local abierta) llama a [onDone].
+// Once a connection is saved or the local app is opened, call [onDone].
 import 'package:flutter/material.dart';
 
 import '../../../l10n/app_localizations.dart';
@@ -20,7 +19,7 @@ import '../../widgets/hermes_app_bar.dart';
 class WelcomeModeScreen extends StatefulWidget {
   final ConnectionManager connManager;
 
-  /// Se llama cuando el usuario completó un modo (p.ej. guardó una conexión).
+  /// Called when the user completes setup (for example, saves a connection).
   final VoidCallback onDone;
 
   const WelcomeModeScreen({
@@ -33,12 +32,11 @@ class WelcomeModeScreen extends StatefulWidget {
   State<WelcomeModeScreen> createState() => _WelcomeModeScreenState();
 }
 
-// Stateful para que `hasLocal` se recalcule al VOLVER de instalar o
-// desinstalar: como StatelessWidget la pantalla seguía mostrando la tarjeta
-// "agente ya instalado" sobre un agente recién desinstalado (spec 028 A-008).
+// Recheck `hasLocal` after returning from installation or uninstall so the
+// screen cannot show a stale "agent already installed" card (spec 028 A-008).
 class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
   Future<void> _openRemote(BuildContext context) async {
-    // Chooser "ambos por igual": escanear QR o introducir manualmente.
+    // Let the user scan a QR code or enter details manually.
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => ConnectChooserScreen(
@@ -58,7 +56,7 @@ class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
     if (connected == true) {
       widget.onDone();
     } else if (mounted) {
-      // Refleja el estado real (p.ej. instalación cancelada/parcial).
+      // Reflect the actual state, including cancelled or partial installs.
       setState(() {});
     }
   }
@@ -69,7 +67,7 @@ class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
         builder: (_) => LocalUninstallScreen(connManager: widget.connManager),
       ),
     );
-    // Al volver, el agente puede ya no existir: recalcular `hasLocal`.
+    // Recheck `hasLocal` because the agent may have been removed.
     if (mounted) setState(() {});
   }
 
@@ -77,8 +75,7 @@ class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
     final str = Strings.of(context);
-    // Solo cabe un agente local por dispositivo: si ya hay uno, no ofrecemos
-    // instalar/añadir otro (se muestra como ya configurado).
+    // Each device supports one local agent. Show it as configured if present.
     final hasLocal = widget.connManager
         .getConnections()
         .any((c) => c.kind == InstanceKind.localhost);
@@ -104,8 +101,7 @@ class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
               style: TextStyle(fontSize: 13, color: colors.textSecondary),
             ),
             const SizedBox(height: 18),
-            // La opción de instancia local solo existe en el flavor `full`.
-            // En `play` (Google Play, solo-remoto) se ofrece únicamente remoto.
+            // Only the `full` flavor offers local instances; `play` is remote-only.
             if (kLocalAgentEnabled) ...[
               if (hasLocal)
                 _LocalAlreadySetCard(
@@ -133,8 +129,7 @@ class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
               onTap: () => _openRemote(context),
             ),
             const SizedBox(height: 18),
-            // Permite entrar a la app sin configurar nada todavía; el home tolera
-            // el estado vacío y siempre se puede añadir una instancia después.
+            // Home supports an empty state. Users can add an instance later.
             Center(
               child: TextButton(
                 onPressed: widget.onDone,
@@ -158,9 +153,8 @@ class _WelcomeModeScreenState extends State<WelcomeModeScreen> {
   }
 }
 
-/// Sustituye a la tarjeta de "usar en este móvil" cuando ya hay un agente local
-/// configurado: solo cabe uno por dispositivo. Muestra dos acciones directas:
-/// conectar al agente ya instalado o desinstalarlo.
+/// Replaces the local setup card when an agent is already configured. Offers
+/// actions to connect to it or uninstall it.
 class _LocalAlreadySetCard extends StatelessWidget {
   final HermesThemeColors colors;
   final VoidCallback onConnect;
@@ -276,7 +270,7 @@ class _ModeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Animación de entrada (fade + leve subida), sin iconos en caja.
+    // Fade and slide up slightly; show the icon without a box.
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: const Duration(milliseconds: 450),
@@ -305,7 +299,7 @@ class _ModeCard extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  // Icono limpio, sin caja.
+                  // Unboxed icon.
                   Icon(icon, color: colors.accent, size: 30),
                   const SizedBox(width: 14),
                   Expanded(

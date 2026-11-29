@@ -33,11 +33,11 @@ enum ApprovalMode {
 
 extension ApprovalModeLabel on ApprovalMode {
   String get label => switch (this) {
-    ApprovalMode.globalDefault => 'Config. global',
+    ApprovalMode.globalDefault => 'Global setting',
     ApprovalMode.yolo => 'YOLO',
-    ApprovalMode.interactive => 'Preguntar',
-    ApprovalMode.conservative => 'Conservador',
-    ApprovalMode.readOnly => 'Solo lectura',
+    ApprovalMode.interactive => 'Ask',
+    ApprovalMode.conservative => 'Conservative',
+    ApprovalMode.readOnly => 'Read-only',
   };
 
   String get storageKey => name;
@@ -339,7 +339,7 @@ class ApprovalPolicyService extends ChangeNotifier {
     // 1) Solo lectura gana sobre todo.
     if (readOnlyInstance || mode == ApprovalMode.readOnly) {
       return ApprovalDecision.blocked(
-        'Solo lectura: no se pueden aprobar acciones de escritura.',
+        'Read-only mode: write actions cannot be approved.',
       );
     }
 
@@ -352,7 +352,7 @@ class ApprovalPolicyService extends ChangeNotifier {
         // elección igual que la TUI con `--yolo`. Solo Lectura ya ganó arriba.
         return ApprovalDecision.autoApprove(
           ApprovalScope.once,
-          reason: 'Auto-aprobado por YOLO',
+          reason: 'Automatically approved by YOLO mode',
         );
 
       case ApprovalMode.conservative:
@@ -369,7 +369,7 @@ class ApprovalPolicyService extends ChangeNotifier {
         if (hasSavedAlways && allowAlways && !highNeedsConfirm) {
           return ApprovalDecision.autoApprove(
             ApprovalScope.always,
-            reason: 'Regla guardada (permitir siempre)',
+            reason: 'Saved rule (always allow)',
           );
         }
         // Preguntar SIEMPRE para lo que el servidor decidió que necesita
@@ -383,7 +383,7 @@ class ApprovalPolicyService extends ChangeNotifier {
         );
 
       case ApprovalMode.readOnly:
-        return ApprovalDecision.blocked('Solo lectura.');
+        return ApprovalDecision.blocked('Read-only mode.');
     }
   }
 
@@ -401,7 +401,7 @@ class ApprovalPolicyService extends ChangeNotifier {
           .toList();
     } catch (e) {
       debugPrint(
-        '[approval-policy] excepción silenciada (se devuelve lista vacía): $e',
+        '[approval-policy] ignored exception (returning an empty list): $e',
       );
       return const [];
     }

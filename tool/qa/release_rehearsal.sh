@@ -10,17 +10,17 @@ readonly AAB_REL="build/app/outputs/bundle/playRelease/app-play-release.aab"
 
 usage() {
   cat <<'USAGE'
-Uso: tool/qa/release_rehearsal.sh <acción>
+Usage: tool/qa/release_rehearsal.sh <action>
 
-Acciones:
-  doctor       Verifica herramientas y configuración de firma sin mostrar valores.
-  signing      Valida la firma configurada y el fallo seguro sin upload key.
-  manifest     Fusiona e inspecciona el manifest Play sin empaquetar un AAB.
-  preflight    Ejecuta doctor + signing + manifest; no genera un AAB.
-  build        Ejecuta preflight y construye el AAB Play local.
+Actions:
+  doctor       Checks tools and signing configuration without printing values.
+  signing      Validates signing and verifies that a missing upload key fails safely.
+  manifest     Merges and inspects the Play manifest without packaging an AAB.
+  preflight    Runs doctor + signing + manifest without generating an AAB.
+  build        Runs preflight and builds the Play AAB locally.
 
-Este laboratorio no contiene comandos de publicación, subida ni Play Console.
-Solo lee configuración local y escribe artefactos dentro de build/.
+This lab has no publishing, upload, or Play Console commands.
+It reads local configuration and writes artifacts only inside build/.
 USAGE
 }
 
@@ -30,12 +30,12 @@ fail() {
 }
 
 require_command() {
-  command -v "$1" >/dev/null 2>&1 || fail "falta la herramienta requerida: $1"
+  command -v "$1" >/dev/null 2>&1 || fail "missing required tool: $1"
 }
 
 assert_project() {
-  [[ -f "$ROOT/pubspec.yaml" ]] || fail "el script no está dentro del proyecto Flutter"
-  [[ -f "$ANDROID_DIR/app/build.gradle.kts" ]] || fail "falta build.gradle.kts"
+  [[ -f "$ROOT/pubspec.yaml" ]] || fail "the script is not inside the Flutter project"
+  [[ -f "$ANDROID_DIR/app/build.gradle.kts" ]] || fail "build.gradle.kts is missing"
 }
 
 key_has_value() {
@@ -58,30 +58,30 @@ doctor() {
   require_command unshare
   require_command mount
 
-  [[ -f "$KEY_PROPERTIES" ]] || fail "falta key.properties fuera de Git"
+  [[ -f "$KEY_PROPERTIES" ]] || fail "key.properties is missing; keep it out of Git"
   git -C "$ROOT" check-ignore -q key.properties ||
-    fail "key.properties no está ignorado por Git"
+    fail "Git does not ignore key.properties"
   if git -C "$ROOT" ls-files --error-unmatch key.properties >/dev/null 2>&1; then
-    fail "key.properties está trackeado por Git"
+    fail "Git tracks key.properties"
   fi
 
   local mode permissions key
   mode="$(stat -c '%a' "$KEY_PROPERTIES")"
   permissions=$((8#$mode))
   (( (permissions & 0077) == 0 )) ||
-    fail "key.properties concede permisos a grupo/otros"
+    fail "key.properties grants permissions to group or others"
   for key in storeFile storePassword keyAlias keyPassword; do
-    key_has_value "$key" || fail "falta un campo requerido de firma"
+    key_has_value "$key" || fail "a required signing field is missing"
   done
 
-  printf 'Doctor OK: firma presente, privada, ignorada y no trackeada (modo %s).\n' "$mode"
-  printf 'No se han mostrado valores, rutas de keystore ni huellas.\n'
+  printf 'Doctor OK: signing configuration is present, private, ignored by Git, and untracked (mode %s).\n' "$mode"
+  printf 'No values, keystore paths, or fingerprints were printed.\n'
 }
 
 validate_signing_present() {
   "$ANDROID_DIR/gradlew" -p "$ANDROID_DIR" :app:validateReleaseSigning \
     --console=plain >/dev/null
-  printf 'Firma configurada: validación Gradle correcta.\n'
+  printf 'Signing configured: Gradle validation passed.\n'
 }
 
 validate_signing_absent() {
@@ -100,12 +100,12 @@ validate_signing_absent() {
   status=$?
   set -e
 
-  (( status != 0 )) || fail "release aceptó una configuración sin upload key"
+  (( status != 0 )) || fail "release signing accepted a configuration without an upload key"
   grep -q 'Release signing is not configured' "$log" ||
-    fail "el fallo sin upload key no fue el esperado"
+    fail "the missing-upload-key failure did not match the expected error"
   rm -f "$log"
   trap - RETURN
-  printf 'Sin upload key: fallo explícito y seguro confirmado en namespace aislado.\n'
+  printf 'Missing upload key: confirmed explicit, safe failure in an isolated namespace.\n'
 }
 
 signing() {
@@ -121,46 +121,46 @@ manifest() {
 
   local merged forbidden_permission
   merged="$ROOT/build/app/intermediates/merged_manifests/playRelease/processPlayReleaseManifest/AndroidManifest.xml"
-  [[ -f "$merged" ]] || fail "no se generó el manifest Play fusionado"
+  [[ -f "$merged" ]] || fail "the merged Play manifest was not generated"
   grep -q "package=\"$EXPECTED_PACKAGE\"" "$merged" ||
-    fail "applicationId Play inesperado"
-  grep -q 'android:minSdkVersion="29"' "$merged" || fail "minSdk inesperado"
-  grep -q 'android:targetSdkVersion="36"' "$merged" || fail "targetSdk inesperado"
-  grep -q 'android:allowBackup="false"' "$merged" || fail "backup no está bloqueado"
+    fail "unexpected Play applicationId"
+  grep -q 'android:minSdkVersion="29"' "$merged" || fail "unexpected minSdk"
+  grep -q 'android:targetSdkVersion="36"' "$merged" || fail "unexpected targetSdk"
+  grep -q 'android:allowBackup="false"' "$merged" || fail "backups are not disabled"
   grep -q 'android:usesCleartextTraffic="false"' "$merged" ||
-    fail "el manifest principal permite cleartext global"
+    fail "the main manifest allows cleartext globally"
   grep -q 'android:networkSecurityConfig="@xml/network_security_config"' "$merged" ||
-    fail "falta la política de red release"
+    fail "the release network policy is missing"
   grep -q '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"' "$merged" ||
-    fail "falta el permiso FGS de micrófono declarado en Play"
+    fail "the microphone FGS permission declared in Play is missing"
   grep -q '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"' "$merged" ||
-    fail "falta el permiso FGS de reproducción declarado en Play"
+    fail "the media playback FGS permission declared in Play is missing"
   grep -q '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"' "$merged" ||
-    fail "falta el permiso FGS de mensajería remota declarado en Play"
+    fail "the remote messaging FGS permission declared in Play is missing"
   grep -q 'android:foregroundServiceType="dataSync|remoteMessaging|microphone|mediaPlayback"' "$merged" ||
-    fail "el servicio Play no declara exactamente dataSync|remoteMessaging|microphone|mediaPlayback"
+    fail "the Play service does not declare exactly dataSync|remoteMessaging|microphone|mediaPlayback"
   for forbidden_permission in \
     android.permission.READ_PHONE_STATE \
     android.permission.READ_EXTERNAL_STORAGE; do
     if grep -q "<uses-permission android:name=\"$forbidden_permission\"" "$merged"; then
-      fail "el flavor Play contiene permiso implícito no utilizado: $forbidden_permission"
+      fail "the Play flavor contains an unused implicit permission: $forbidden_permission"
     fi
   done
   if grep -q '<uses-permission android:name="com.termux.permission.RUN_COMMAND"' "$merged" ||
      grep -q '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"' "$merged" ||
      grep -q '<package android:name="com.termux"' "$merged"; then
-    fail "el flavor Play contiene permisos o queries exclusivos de Termux"
+    fail "the Play flavor contains Termux-only permissions or queries"
   fi
   grep -Rqs 'TransportPrivacy.requireAllowed' "$ROOT/lib/core" ||
-    fail "no se encontró la frontera runtime de transporte"
+    fail "the runtime transport policy guard was not found"
 
-  printf 'Manifest Play OK: identidad, SDK, backup, red, voz FGS y separación Termux verificadas.\n'
+  printf 'Play manifest OK: checked identity, SDK, backups, network policy, voice FGS, and Termux separation.\n'
 }
 
 preflight() {
   signing
   manifest
-  printf 'Preflight release OK; todavía no se ha generado ningún AAB.\n'
+  printf 'Release preflight OK; no AAB has been generated.\n'
 }
 
 build_aab() {
@@ -170,9 +170,9 @@ build_aab() {
     flutter build appbundle --release --flavor play \
       --dart-define=HERMES_FLAVOR=play
   )
-  [[ -f "$ROOT/$AAB_REL" ]] || fail "Flutter no produjo el AAB esperado"
-  printf 'AAB local construido: %s\n' "$AAB_REL"
-  printf 'No se ha ejecutado ninguna publicación o subida.\n'
+  [[ -f "$ROOT/$AAB_REL" ]] || fail "Flutter did not produce the expected AAB"
+  printf 'Local AAB built: %s\n' "$AAB_REL"
+  printf 'Nothing was published or uploaded.\n'
 }
 
 main() {
@@ -183,7 +183,7 @@ main() {
     preflight) preflight ;;
     build) build_aab ;;
     -h|--help|help|'') usage ;;
-    *) usage; fail "acción desconocida: $1" ;;
+    *) usage; fail "unknown action: $1" ;;
   esac
 }
 

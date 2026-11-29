@@ -1,14 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Embed the reviewed Linux pairing helpers without requiring GitHub access."""
+"""Embed the reviewed Linux pairing and recovery helpers without a network fetch."""
 
 import argparse
+import base64
+import gzip
 import hashlib
+import io
+import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "lib/core/services/server_setup_payload.g.dart"
 DELIMITER = "HCONSOLE_SCRIPT_PAYLOAD"
+COMPANION_MARKER = "# HCONSOLE_SETUP_COMPANION_V1"
+
+
+def setup_bundle(data):
+    helper = (ROOT / "scripts/hermes-mobile-services.py").read_bytes()
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename="", fileobj=buffer, mode="wb", mtime=0) as compressed:
+        compressed.write(helper)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    bundle = COMPANION_MARKER + "\n" + "".join(f"# {line}\n" for line in textwrap.wrap(encoded, 76))
+    return data + bundle.encode("ascii")
 
 
 def render():
@@ -22,6 +37,10 @@ def render():
         ("pair", "hermes-pair.sh"),
     ):
         data = (ROOT / "scripts" / filename).read_bytes()
+        if name == "setup":
+            if not data.endswith(b"\n") or COMPANION_MARKER.encode() in data.splitlines():
+                raise ValueError("setup wrapper must end in a newline and cannot declare a companion")
+            data = setup_bundle(data)
         text = data.decode("utf-8")
         if (
             not text.endswith("\n") or "\r" in text or "\0" in text

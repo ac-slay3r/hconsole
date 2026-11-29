@@ -359,9 +359,7 @@ class LocalVoiceConversationController extends ChangeNotifier
       if (!_isCurrent(operation)) return;
       _runtime.pauseByUser();
       userPaused = true;
-      note = _isEnglish
-          ? 'The microphone is still being released.'
-          : 'El micrófono todavía se está liberando.';
+      note = 'The microphone is still being released.';
       _notify();
       return;
     }
@@ -422,9 +420,7 @@ class LocalVoiceConversationController extends ChangeNotifier
           if (!_runtime.failNormalCapture(captureToken)) {
             _runtime.failTranscription(captureToken, rearm: false);
           }
-          note = _isEnglish
-              ? 'I could not understand the microphone.'
-              : 'No pude entender el micrófono.';
+          note = 'I could not understand the microphone.';
           _notify();
         },
         onDone: () {
@@ -439,7 +435,7 @@ class LocalVoiceConversationController extends ChangeNotifier
               _runtime.finishNormalSilence(captureToken) ||
               _runtime.failTranscription(captureToken);
           if (!finished) return;
-          note = _isEnglish ? 'I did not hear you.' : 'No te he oído.';
+          note = 'I did not hear you.';
           _notify();
           _scheduleListening();
         },
@@ -453,9 +449,7 @@ class LocalVoiceConversationController extends ChangeNotifier
         _normalCaptureToken = null;
       }
       _runtime.failNormalCapture(captureToken);
-      note = _isEnglish
-          ? 'The microphone could not be started.'
-          : 'No se pudo iniciar el micrófono.';
+      note = 'The microphone could not be started.';
       _notify();
     }
   }
@@ -547,7 +541,7 @@ class LocalVoiceConversationController extends ChangeNotifier
   }) async {
     if (!_isCurrent(operation) || turn != _turnBinding) return;
     if (text.isEmpty) {
-      note = _isEnglish ? 'I did not hear you.' : 'No te he oído.';
+      note = 'I did not hear you.';
       _scheduleListening();
       return;
     }
@@ -638,9 +632,7 @@ class LocalVoiceConversationController extends ChangeNotifier
     } catch (error) {
       if (!_isCurrent(operation) || turn != _turnBinding) return;
       _runtime.failSubmission(turn);
-      note = _isEnglish
-          ? 'The message could not be sent.'
-          : 'No se pudo enviar el mensaje.';
+      note = 'The message could not be sent.';
       _notify();
       _scheduleListening();
     }
@@ -814,7 +806,7 @@ class LocalVoiceConversationController extends ChangeNotifier
         return;
       }
       _bargeRuntimeToken = null;
-      note = _isEnglish ? 'I did not hear you.' : 'No te he oído.';
+      note = 'I did not hear you.';
       _notify();
       _scheduleListening();
       return;
@@ -1172,9 +1164,7 @@ class LocalVoiceConversationController extends ChangeNotifier
           _runtime.markBackendTerminal(errorTurn);
         }
         if (chat.assistantContent.trim().isEmpty) {
-          note = _isEnglish
-              ? 'The response was interrupted.'
-              : 'La respuesta se interrumpió.';
+          note = 'The response was interrupted.';
         }
         final errorRawBefore = narration.rawObserved.length;
         final errorAppendLatency = _latencyTurn?.beginSuffixAppendLatency();
@@ -1663,9 +1653,7 @@ class LocalVoiceConversationController extends ChangeNotifier
         narration.pause();
         _runtime.pauseByUser();
         userPaused = true;
-        note = _isEnglish
-            ? 'Hermes server voice is unavailable. Voice was paused.'
-            : 'La voz del servidor Hermes no está disponible. Voz se ha pausado.';
+        note = 'Hermes server voice is unavailable. Voice was paused.';
         _notify();
         return;
       } finally {
@@ -2435,7 +2423,7 @@ class LocalVoiceConversationController extends ChangeNotifier
     } catch (_) {
       if (!_isCurrent(operation)) return;
       paused = true;
-      note = 'No se pudo guardar Stop de forma segura. Reinténtalo.';
+      note = 'Could not save the stop request securely. Try again.';
       _notify();
       return;
     }
@@ -2897,9 +2885,8 @@ class LocalVoiceConversationController extends ChangeNotifier
 
   bool get _isEnglish => voice.voiceLang.toLowerCase().startsWith('en');
 
-  String _sttUnavailableNote(SttCheck check) => _isEnglish
-      ? 'Voice recognition is not ready (${check.status.name}).'
-      : 'El reconocimiento de voz no está listo (${check.status.name}).';
+  String _sttUnavailableNote(SttCheck check) =>
+      'Voice recognition is not ready (${check.status.name}).';
 
   static String? _pendingInputKey(ActiveChat? chat) {
     if (chat == null) return null;

@@ -64,7 +64,7 @@ Future<void> _tick() async {
 
 void main() {
   for (final locale in ['en', 'es']) {
-    test('$locale: permission failure uses effective voice language', () async {
+    test('$locale: permission failure is reported in English', () async {
       SharedPreferences.setMockInitialValues({kAppLocalePrefKey: locale});
       final prefs = await SharedPreferences.getInstance();
       final engine = ServerSttEngine(
@@ -79,13 +79,11 @@ void main() {
       expect(errors, hasLength(1));
       expect(
         errors.single.toString(),
-        locale == 'es'
-            ? 'Exception: Se necesita permiso para usar el micrófono y reconocer la voz.'
-            : 'Exception: Microphone permission is required for speech recognition.',
+        'Exception: Microphone permission is required for speech recognition.',
       );
     });
 
-    test('$locale: connection failure has localized visible message', () async {
+    test('$locale: connection failure is reported in English', () async {
       SharedPreferences.setMockInitialValues({kAppLocalePrefKey: locale});
       final prefs = await SharedPreferences.getInstance();
       final recorder = _Recorder();
@@ -111,13 +109,11 @@ void main() {
       expect(errors, hasLength(1));
       expect(
         errors.single.toString(),
-        locale == 'es'
-            ? 'Exception: Error de conexión con el servidor. Inténtalo de nuevo.'
-            : 'Exception: Server connection error. Please retry.',
+        'Exception: Server connection error. Please retry.',
       );
     });
 
-    test('$locale: startup connection failure uses localized text', () async {
+    test('$locale: startup failure is reported in English', () async {
       SharedPreferences.setMockInitialValues({kAppLocalePrefKey: locale});
       final prefs = await SharedPreferences.getInstance();
       var attempts = 0;
@@ -137,9 +133,7 @@ void main() {
       expect(errors, hasLength(1));
       expect(
         errors.single.toString(),
-        locale == 'es'
-            ? 'Exception: No se pudo iniciar el reconocimiento de voz del servidor.'
-            : 'Exception: Could not start server speech recognition.',
+        'Exception: Could not start server speech recognition.',
       );
     });
   }

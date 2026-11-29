@@ -61,7 +61,7 @@ class ApprovalActivityLog {
           .toList()
         ..sort((a, b) => b.ts.compareTo(a.ts));
     } catch (e) {
-      debugPrint('[approval] excepción silenciada (se devuelve lista vacía): $e');
+      debugPrint('[approval] ignored exception (returning an empty list): $e');
       return const [];
     }
   }

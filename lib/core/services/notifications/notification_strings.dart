@@ -1,12 +1,4 @@
-// Textos de las notificaciones, localizados SIN BuildContext.
-//
-// Las notificaciones se disparan también desde un isolate de segundo plano
-// (BackgroundListener) donde no hay `BuildContext` ni `AppLocalizations`. Por eso
-// no podemos usar gen-l10n aquí: resolvemos el idioma leyendo la misma clave que
-// usa la app (`app_locale` de AppLocales) y devolvemos los textos a mano (es/en).
-// Mantener en sintonía con lib/l10n cuando cambie el tono.
-import 'dart:ui' show PlatformDispatcher;
-
+// Notification copy also runs in background isolates without a BuildContext.
 import 'package:shared_preferences/shared_preferences.dart';
 
 class NotifL10n {
@@ -14,15 +6,9 @@ class NotifL10n {
   final bool es;
   const NotifL10n(this.es);
 
-  /// Resuelve el idioma desde SharedPreferences (clave `app_locale`): 'es'/'en'
-  /// fuerzan; 'system' (o ausente) sigue el idioma del dispositivo.
-  factory NotifL10n.of(SharedPreferences prefs) {
-    final id = prefs.getString('app_locale') ?? 'system';
-    final code = id == 'system'
-        ? PlatformDispatcher.instance.locale.languageCode
-        : id;
-    return NotifL10n(code == 'es');
-  }
+  /// Release copy stays in English, including in background isolates. A legacy
+  /// app locale preference or the device locale must not change it.
+  factory NotifL10n.of(SharedPreferences _) => const NotifL10n(false);
 
   String _(String es_, String en) => es ? es_ : en;
 

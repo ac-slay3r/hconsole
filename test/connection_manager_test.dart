@@ -511,6 +511,27 @@ void main() {
       client.close();
     });
 
+    test('malformed successful run response never retries the POST', () async {
+      var posts = 0;
+      final client = ApiClient(
+        baseUrl: 'http://127.0.0.1:8642',
+        apiKey: 'k',
+        httpClient: MockClient((request) async {
+          posts++;
+          return http.Response('malformed 422 acknowledgement', 202);
+        }),
+      );
+      addTearDown(client.close);
+      await expectLater(
+        client.startRun(
+          input: 'prompt',
+          history: const [{'role': 'user', 'content': 'prior prompt'}],
+        ),
+        throwsA(isA<RunStartUnresolved>()),
+      );
+      expect(posts, 1);
+    });
+
     test('startRun envía el historial en conversation_history', () async {
       Map<String, dynamic>? body;
       final client = ApiClient(
@@ -2111,6 +2132,7 @@ void main() {
       return ConnectionManager.create(
         prefs,
         bridgeClientFactory: bridgeClientFactory,
+        mobileBridgeEnabled: true,
         bridgeProvisioner: bridgeProvisioner,
         dashboardClientFactory: dashboardClientFactory,
       );
@@ -2123,7 +2145,11 @@ void main() {
       final manager = await createManager(
         bridgeClientFactory: ({required baseUrl, required token}) {
           bridgeClients++;
-          return BridgeClient(baseUrl: baseUrl, token: token);
+          return BridgeClient(
+            baseUrl: baseUrl,
+            token: token,
+            mobileBridgeEnabled: true,
+          );
         },
         bridgeProvisioner: (baseUrl, gatewayKey) async {
           provisions++;
@@ -2152,7 +2178,11 @@ void main() {
       final manager = await createManager(
         bridgeClientFactory: ({required baseUrl, required token}) {
           bridgeClients++;
-          return BridgeClient(baseUrl: baseUrl, token: token);
+          return BridgeClient(
+            baseUrl: baseUrl,
+            token: token,
+            mobileBridgeEnabled: true,
+          );
         },
         bridgeProvisioner: (baseUrl, gatewayKey) async {
           provisions++;
@@ -2184,7 +2214,11 @@ void main() {
         final manager = await createManager(
           bridgeClientFactory: ({required baseUrl, required token}) {
             bridgeClients++;
-            return BridgeClient(baseUrl: baseUrl, token: token);
+            return BridgeClient(
+              baseUrl: baseUrl,
+              token: token,
+              mobileBridgeEnabled: true,
+            );
           },
           bridgeProvisioner: (baseUrl, gatewayKey) async {
             provisions++;
@@ -2217,6 +2251,7 @@ void main() {
         final manager = await createManager(
           bridgeClientFactory: ({required baseUrl, required token}) =>
               BridgeClient(
+                mobileBridgeEnabled: true,
                 baseUrl: baseUrl,
                 token: token,
                 httpClient: MockClient((request) async {
@@ -2268,6 +2303,7 @@ void main() {
           secureValues: {'bridge_token_cron-conn': 'stored-token'},
           bridgeClientFactory: ({required baseUrl, required token}) =>
               BridgeClient(
+                mobileBridgeEnabled: true,
                 baseUrl: baseUrl,
                 token: token,
                 httpClient: MockClient((request) async {
@@ -2323,6 +2359,7 @@ void main() {
           secureValues: {'bridge_token_cron-conn': 'stored-token'},
           bridgeClientFactory: ({required baseUrl, required token}) =>
               BridgeClient(
+                mobileBridgeEnabled: true,
                 baseUrl: baseUrl,
                 token: token,
                 httpClient: MockClient((request) async {

@@ -77,7 +77,8 @@ void main() {
         final top = chat.messages.first;
         expect(top['role'], 'assistant_error');
         final msg = (top['content'] as String?) ?? '';
-        expect(msg, 'No se pudo recuperar el turno. Inténtalo de nuevo.');
+        expect(msg, contains('may still be running'));
+        expect(chat.awaitingDurableTurnRecovery, isTrue);
         expect(msg, isNot(contains('Timeout')));
         expect(msg, isNot(contains('sin respuesta del gateway')));
         expect(msg, isNot(contains('#0')));
@@ -88,8 +89,7 @@ void main() {
     );
 
     test(
-      '1a-bis. corte del stream con la respuesta ya en el servidor: reconcilia '
-      'el transcript y la muestra, no falla',
+      '1a-bis. SSE disconnect uses the run status before projecting the transcript',
       () async {
         // startRun responde, pero el SSE se cae a mitad. La diferencia con 1a: el
         // servidor SÍ produjo la respuesta del turno, así que releer la
@@ -102,6 +102,12 @@ void main() {
           }
           if (request.method == 'GET' && path == '/v1/runs/run_1/events') {
             throw const SocketException('stream caído a mitad');
+          }
+          if (request.method == 'GET' && path == '/v1/runs/run_1') {
+            return http.Response(
+              '{"run_id":"run_1","status":"completed","output":"Aquí está la respuesta."}',
+              200,
+            );
           }
           if (request.method == 'GET' &&
               path == '/api/sessions/sess-1/messages') {
@@ -166,6 +172,9 @@ void main() {
           if (!clock.isRunning) clock.start();
           // Stream vacío que cierra limpio → onDone sin texto final.
           return http.Response('', 200);
+        }
+        if (request.method == 'GET' && path == '/v1/runs/run_1') {
+          return http.Response('{"run_id":"run_1","status":"completed"}', 200);
         }
         if (request.method == 'GET' &&
             path == '/api/sessions/sess-1/messages') {
@@ -300,6 +309,7 @@ void main() {
       baseUrl: 'http://127.0.0.1:9131',
       token: 'bridge-token',
       httpClient: client,
+      mobileBridgeEnabled: true,
     );
 
     test(

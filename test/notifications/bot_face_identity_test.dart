@@ -378,7 +378,7 @@ void main() {
           expect(card['isGroup'], isFalse);
           final msg = (card['messages'] as List).single as Map;
           expect(msg['senderKey'], 'bot:scout');
-          expect(msg['text'], 'Terminó «Resumen diario» · 3 novedades');
+          expect(msg['text'], 'Finished “Resumen diario” · 3 novedades');
           expect(calls.where((c) => c.method == 'show'), isEmpty);
         },
       );
@@ -415,8 +415,8 @@ void main() {
           expect(card['title'], 'Resumen de noticias');
           expect(card['accent'], RichAccent.failed);
           final msg = (card['messages'] as List).single as Map;
-          expect(msg['senderName'], 'Tareas programadas');
-          expect(msg['text'], 'Falló · Resumen de noticias');
+          expect(msg['senderName'], 'Scheduled tasks');
+          expect(msg['text'], 'Failed · Resumen de noticias');
           expect(msg['iconPath'] as String, contains('glyph_'));
           expect(msg['iconPath'] as String, contains('failed'));
           final actions = [
@@ -429,7 +429,7 @@ void main() {
             )!.route,
             NotificationActionRoute.cron,
           );
-          expect(card['publicText'], 'No pudo terminar');
+          expect(card['publicText'], 'Couldn’t finish');
           expect(calls.where((c) => c.method == 'show'), isEmpty);
         },
       );

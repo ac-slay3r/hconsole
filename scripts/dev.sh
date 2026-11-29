@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# dev.sh — flujo completo de desarrollo: build(opcional) → install → launch → scrcpy interactivo
+# dev.sh — full development workflow: build (optional) → install → launch → interactive scrcpy
 #
-# Uso:
-#   scripts/dev.sh              → instala APK existente, lanza app, abre scrcpy
-#   scripts/dev.sh --build      → compila primero, luego instala, lanza y abre scrcpy
-#   scripts/dev.sh --build --no-scrcpy  → compila, instala y lanza sin abrir ventana
+# Usage:
+#   scripts/dev.sh              → installs the existing APK, launches the app, and opens scrcpy
+#   scripts/dev.sh --build      → builds first, then installs, launches, and opens scrcpy
+#   scripts/dev.sh --build --no-scrcpy  → builds, installs, and launches without opening a window
 #
-# Equivale a correr en secuencia:
+# Equivalent to running these steps in order:
 #   scripts/install_debug_apk.sh [--build]
 #   argent run launch-app ...
 #   scripts/open_scrcpy.sh
@@ -34,33 +34,33 @@ for arg in "$@"; do
     esac
 done
 
-# ── 0. Verificar emulador ────────────────────────────────────────────────────
+# ── 0. Check emulator ────────────────────────────────────────────────────
 if ! adb -s "$SERIAL" get-state 2>/dev/null | grep -q "device"; then
-    echo "[dev] Emulador $SERIAL no detectado — arrancando lab..."
+    echo "[dev] Emulator $SERIAL not detected; starting the lab..."
     "$SCRIPT_DIR/start_android_lab.sh"
 fi
 
-# ── 1. Build (opcional) ──────────────────────────────────────────────────────
+# ── 1. Build (optional) ──────────────────────────────────────────────────────
 if $BUILD; then
-    echo "[dev] Compilando APK debug..."
+    echo "[dev] Building the debug APK..."
     cd "$REPO_DIR"
     "$FLUTTER" build apk --debug
 fi
 
 if [ ! -f "$APK" ]; then
-    echo "[dev] ERROR: APK no encontrada en $APK"
-    echo "[dev] Ejecuta con --build para compilar primero."
+    echo "[dev] ERROR: APK not found at $APK"
+    echo "[dev] Run with --build to build the APK first."
     exit 1
 fi
 
-# ── 2. Instalar ───────────────────────────────────────────────────────────────
+# ── 2. Install ───────────────────────────────────────────────────────────────
 APK_SIZE=$(du -sh "$APK" | cut -f1)
-echo "[dev] Instalando $APK ($APK_SIZE) en $SERIAL..."
+echo "[dev] Installing $APK ($APK_SIZE) on $SERIAL..."
 adb -s "$SERIAL" install -r "$APK"
-echo "[dev] Instalado."
+echo "[dev] Installed."
 
-# ── 3. Lanzar app ─────────────────────────────────────────────────────────────
-echo "[dev] Lanzando $BUNDLE_ID en $SERIAL..."
+# ── 3. Launch the app ─────────────────────────────────────────────────────────────
+echo "[dev] Launching $BUNDLE_ID on $SERIAL..."
 adb -s "$SERIAL" shell monkey -p "$BUNDLE_ID" -c android.intent.category.LAUNCHER 1 \
     > /dev/null 2>&1 \
     || adb -s "$SERIAL" shell am start \
@@ -69,15 +69,15 @@ adb -s "$SERIAL" shell monkey -p "$BUNDLE_ID" -c android.intent.category.LAUNCHE
     || true
 
 sleep 1
-echo "[dev] App lanzada."
+echo "[dev] App launched."
 
-# ── 4. Abrir scrcpy interactivo ───────────────────────────────────────────────
+# ── 4. Open interactive scrcpy ───────────────────────────────────────────────
 if $OPEN_SCRCPY; then
-    echo "[dev] Abriendo scrcpy interactivo..."
+    echo "[dev] Opening interactive scrcpy..."
     "$SCRIPT_DIR/open_scrcpy.sh"
-    echo "[dev] Listo — interactúa con la app en la ventana de scrcpy."
-    echo "[dev] Controles: click=tap · arrastrar=swipe · Ctrl+H=Home · Ctrl+Z=Atrás"
+    echo "[dev] Use the scrcpy window to interact with the app."
+    echo "[dev] Controls: click=tap · drag=swipe · Ctrl+H=Home · Ctrl+Z=Back"
 else
-    echo "[dev] scrcpy omitido (--no-scrcpy)."
-    echo "[dev] Para abrir después: scripts/open_scrcpy.sh"
+    echo "[dev] Skipping scrcpy (--no-scrcpy)."
+    echo "[dev] To open it later: scripts/open_scrcpy.sh"
 fi

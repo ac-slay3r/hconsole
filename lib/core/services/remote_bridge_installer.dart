@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/services.dart' show rootBundle;
-
 import 'bridge_client.dart';
+import '../config/build_features.dart';
 import 'bridge_release_channel.dart';
 import 'bridge_version.dart';
 import 'connection_manager.dart';
@@ -25,7 +24,13 @@ class RemoteBridgeInstaller {
   final ApiClient _api;
   final SavedConnection _conn;
 
-  RemoteBridgeInstaller(this._api, this._conn);
+  final bool mobileBridgeEnabled;
+
+  RemoteBridgeInstaller(
+    this._api,
+    this._conn, {
+    this.mobileBridgeEnabled = kMobileBridgeEnabled,
+  });
 
   /// Marca de éxito que el script imprime al final (la buscamos en la salida del
   /// run para confirmar sin depender del texto del modelo).
@@ -228,13 +233,14 @@ fi
     String? bridgeSource,
     BridgeRelease? release,
   }) async {
+    if (!mobileBridgeEnabled) {
+      throw UnsupportedError(mobileBridgeUnavailableMessage);
+    }
     if (release?.remote == true) {
       throw UnsupportedError('Remote Mobile Bridge releases are disabled.');
     }
-    final py =
-        release?.source ??
-        bridgeSource ??
-        await rootBundle.loadString('assets/bridge/hermes_bridge.py');
+    final py = release?.source ?? bridgeSource;
+    if (py == null) throw UnsupportedError(mobileBridgeUnavailableMessage);
     final bridgeB64 = base64.encode(gzip.encode(utf8.encode(py)));
     return buildInstallScript(bridgeB64, _conn.host.trim());
   }
@@ -279,6 +285,9 @@ fi
     Duration timeout = const Duration(minutes: 4),
     String? verificationUrl,
   }) async {
+    if (!mobileBridgeEnabled) {
+      return (ok: false, detail: mobileBridgeUnavailableMessage, command: '');
+    }
     final expectedVersion = release?.version ?? targetVersion;
     final script = await installScript(
       bridgeSource: bridgeSource,
@@ -352,7 +361,11 @@ fi
     for (var i = 0; i < 6; i++) {
       final token = await _safeProvision(url);
       if (token != null && token.isNotEmpty) {
-        final client = BridgeClient(baseUrl: url, token: token);
+        final client = BridgeClient(
+          baseUrl: url,
+          token: token,
+          mobileBridgeEnabled: mobileBridgeEnabled,
+        );
         try {
           final h = await client.healthDiagnose();
           if (h.ok) {
@@ -364,9 +377,12 @@ fi
               continue;
             }
             if (expectedVersion != null) {
-              final running = await (versionProbe ?? BridgeClient.probeVersion)(
-                url,
-              );
+              final running =
+                  await (versionProbe ??
+                      (base) => BridgeClient.probeVersion(
+                        base,
+                        mobileBridgeEnabled: mobileBridgeEnabled,
+                      ))(url);
               if (running == null ||
                   BridgeVersion.compare(running, expectedVersion) < 0) {
                 onProgress?.call(
@@ -404,7 +420,11 @@ fi
 
   Future<String?> _safeProvision(String url) async {
     try {
-      return await BridgeClient.provision(url, _conn.apiKey.trim());
+      return await BridgeClient.provision(
+        url,
+        _conn.apiKey.trim(),
+        mobileBridgeEnabled: mobileBridgeEnabled,
+      );
     } catch (_) {
       return null;
     }

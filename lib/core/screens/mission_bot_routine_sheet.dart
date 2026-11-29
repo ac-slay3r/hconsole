@@ -79,32 +79,6 @@ final class MissionBotRoutineSheetCopy {
     required this.custom,
   });
 
-  static const es = MissionBotRoutineSheetCopy(
-    title: 'Nueva rutina',
-    description: 'Programa algo para que este bot lo haga por ti.',
-    botLabel: 'Bot',
-    whatLabel: 'Qué',
-    whatHint: 'Describe qué debe hacer',
-    whatRequired: 'Escribe qué debe hacer el bot.',
-    whenLabel: 'Cuándo',
-    customScheduleLabel: 'Expresión cron',
-    customScheduleHint: '0 9 * * *',
-    customScheduleRequired: 'Escribe una expresión cron.',
-    moreOptions: 'Más opciones',
-    optionalNameLabel: 'Nombre opcional',
-    optionalNameHint: 'Por ejemplo, Resumen de la mañana',
-    create: 'Crear rutina',
-    creating: 'Creando…',
-    genericError: 'No se pudo crear la rutina. Inténtalo de nuevo.',
-    dailyAtNine: 'Cada día · 09:00',
-    weekdaysAtNine: 'Días laborables · 09:00',
-    weeklyMondayAtNine: 'Cada lunes · 09:00',
-    monthlyAtNine: 'Cada mes · día 1, 09:00',
-    hourly: 'Cada hora',
-    everyFifteenMinutes: 'Cada 15 minutos',
-    custom: 'Personalizado',
-  );
-
   static const en = MissionBotRoutineSheetCopy(
     title: 'New routine',
     description: 'Schedule something for this bot to do for you.',
@@ -130,9 +104,6 @@ final class MissionBotRoutineSheetCopy {
     everyFifteenMinutes: 'Every 15 minutes',
     custom: 'Custom',
   );
-
-  static MissionBotRoutineSheetCopy forLocale(Locale locale) =>
-      locale.languageCode == 'en' ? en : es;
 }
 
 class MissionBotRoutineSheet extends StatefulWidget {
@@ -177,8 +148,7 @@ class _MissionBotRoutineSheetState extends State<MissionBotRoutineSheet> {
   String? _submitError;
 
   MissionBotRoutineSheetCopy get _copy =>
-      widget.copy ??
-      MissionBotRoutineSheetCopy.forLocale(Localizations.localeOf(context));
+      widget.copy ?? MissionBotRoutineSheetCopy.en;
 
   @override
   void dispose() {

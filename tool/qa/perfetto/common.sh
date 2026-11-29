@@ -37,16 +37,16 @@ perfetto_die() {
 
 perfetto_validate_serial() {
   local serial="$1"
-  [[ -n "$serial" ]] || perfetto_die 'el serial del dispositivo esta vacio'
+  [[ -n "$serial" ]] || perfetto_die 'the device serial is empty'
   [[ "$serial" =~ ^[A-Za-z0-9._:-]+$ ]] ||
-    perfetto_die "serial no valido: ${serial}"
+    perfetto_die "invalid serial: ${serial}"
 }
 
 perfetto_validate_uint() {
   local label="$1"
   local value="$2"
   [[ "$value" =~ ^[0-9]+$ ]] ||
-    perfetto_die "${label} debe ser un entero no negativo: ${value}"
+    perfetto_die "${label} must be a nonnegative integer: ${value}"
 }
 
 perfetto_metadata_value() {
@@ -70,7 +70,7 @@ perfetto_trace_processor_lock_value() {
 perfetto_validate_trace_processor_lock() {
   local trace_lock_file="${SCRIPT_DIR}/trace_processor.lock"
   [[ -r "$trace_lock_file" ]] ||
-    perfetto_die "falta lock oficial: ${trace_lock_file}"
+    perfetto_die "official lock is missing: ${trace_lock_file}"
 
   local release
   local release_commit
@@ -125,36 +125,36 @@ perfetto_validate_trace_processor_lock() {
   )"
 
   [[ "$schema_version" == '1' ]] ||
-    perfetto_die 'schema_version no soportado en trace_processor.lock'
+    perfetto_die 'unsupported schema_version in trace_processor.lock'
   [[ "$project" == 'google_perfetto' ]] ||
-    perfetto_die 'project invalido en trace_processor.lock'
+    perfetto_die 'invalid project in trace_processor.lock'
   [[ "$release" =~ ^v[0-9]+([.][0-9]+)+$ ]] ||
-    perfetto_die 'release invalida en trace_processor.lock'
+    perfetto_die 'invalid release in trace_processor.lock'
   [[ "$release_tag_object" =~ ^[a-f0-9]{40}$ ]] ||
-    perfetto_die 'release_tag_object invalido en trace_processor.lock'
+    perfetto_die 'invalid release_tag_object in trace_processor.lock'
   [[ "$release_commit" =~ ^[a-f0-9]{40}$ ]] ||
-    perfetto_die 'release_commit invalido en trace_processor.lock'
+    perfetto_die 'invalid release_commit in trace_processor.lock'
   [[ "$bootstrap_manifest_url" == \
     "https://raw.githubusercontent.com/google/perfetto/${release}/tools/trace_processor" ]] ||
-    perfetto_die 'bootstrap_manifest_url no coincide con el tag fijado'
+    perfetto_die 'bootstrap_manifest_url does not match the pinned tag'
   [[ "$bootstrap_manifest_sha256" =~ ^[a-f0-9]{64}$ ]] ||
-    perfetto_die 'bootstrap_manifest_sha256 invalido en trace_processor.lock'
+    perfetto_die 'invalid bootstrap_manifest_sha256 in trace_processor.lock'
   [[ "$bootstrap_manifest_declared_release" == 'v56.1' ]] ||
-    perfetto_die 'release declarada por el bootstrap no auditada'
+    perfetto_die 'the release declared by the bootstrap has not been audited'
   [[ "$artifact_provenance" == \
     'direct_luci_release_path_and_pinned_digest' ]] ||
-    perfetto_die 'artifact_provenance invalido en trace_processor.lock'
+    perfetto_die 'invalid artifact_provenance in trace_processor.lock'
   [[ "$artifact_platform" == 'linux-amd64' ]] ||
-    perfetto_die 'solo se admite el lock linux-amd64 revisado'
+    perfetto_die 'only the reviewed linux-amd64 lock is supported'
   [[ "$artifact_file" == \
     "trace_processor_shell-${release}-${artifact_platform}" ]] ||
-    perfetto_die 'artifact_file no coincide con release/plataforma fijados'
+    perfetto_die 'artifact_file does not match the pinned release and platform'
   [[ "$artifact_url" == \
     "https://commondatastorage.googleapis.com/perfetto-luci-artifacts/${release}/${artifact_platform}/trace_processor_shell" ]] ||
-    perfetto_die 'artifact_url no coincide con la ruta LUCI fijada'
+    perfetto_die 'artifact_url does not match the pinned LUCI path'
   perfetto_validate_uint artifact_size_bytes "$artifact_size"
   [[ "$artifact_sha256" =~ ^[a-f0-9]{64}$ ]] ||
-    perfetto_die 'artifact_sha256 invalido en trace_processor.lock'
+    perfetto_die 'invalid artifact_sha256 in trace_processor.lock'
 }
 
 perfetto_default_trace_processor() {
@@ -167,11 +167,11 @@ perfetto_default_trace_processor() {
 perfetto_validate_trace_processor() {
   local candidate="$1"
   perfetto_validate_trace_processor_lock
-  [[ -n "$candidate" ]] || perfetto_die 'trace_processor_shell vacio'
+  [[ -n "$candidate" ]] || perfetto_die 'trace_processor_shell path is empty'
   [[ ! -L "$candidate" ]] ||
-    perfetto_die "trace_processor_shell no puede ser symlink: ${candidate}"
+    perfetto_die "trace_processor_shell cannot be a symlink: ${candidate}"
   [[ -f "$candidate" && -x "$candidate" ]] ||
-    perfetto_die "trace_processor_shell no es regular/ejecutable: ${candidate}"
+    perfetto_die "trace_processor_shell is not a regular executable file: ${candidate}"
 
   local candidate_dir
   local canonical_candidate
@@ -197,14 +197,14 @@ perfetto_validate_trace_processor() {
   expected_version="Perfetto ${release}-${release_commit:0:9} (${release_commit})"
 
   [[ "$actual_size" == "$expected_size" ]] ||
-    perfetto_die 'trace_processor_shell no coincide en tamano con el lock'
+    perfetto_die 'trace_processor_shell size does not match the lock'
   [[ "$actual_sha256" == "$expected_sha256" ]] ||
-    perfetto_die 'trace_processor_shell no coincide en SHA-256 con el lock'
+    perfetto_die 'trace_processor_shell SHA-256 does not match the lock'
   actual_version="$("$canonical_candidate" --version 2>&1)"
   actual_version="${actual_version%%$'\n'*}"
   [[ "$actual_version" == "$expected_version" ]] ||
     perfetto_die \
-      "trace_processor_shell no coincide en version/commit: ${actual_version}"
+      "trace_processor_shell version or commit does not match the lock: ${actual_version}"
 
   printf '%s\n' "$canonical_candidate"
 }
@@ -212,10 +212,10 @@ perfetto_validate_trace_processor() {
 perfetto_resolve_adb() {
   local candidate="${ADB_BIN:-adb}"
   if [[ "$candidate" == */* ]]; then
-    [[ -x "$candidate" ]] || perfetto_die "ADB_BIN no es ejecutable: ${candidate}"
+    [[ -x "$candidate" ]] || perfetto_die "ADB_BIN is not executable: ${candidate}"
   else
     command -v -- "$candidate" >/dev/null 2>&1 ||
-      perfetto_die "no se encontro adb en PATH: ${candidate}"
+      perfetto_die "adb was not found in PATH: ${candidate}"
   fi
   printf '%s\n' "$candidate"
 }

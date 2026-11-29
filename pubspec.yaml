@@ -111,7 +111,7 @@ flutter:
     - assets/
     - assets/branding/daeroh_logo.png
     - assets/fonts/OFL.txt
-    - assets/bridge/hermes_bridge.py
+
     # Branding "Spark" (chispa de marca). El widget de mascota es CustomPaint
     # (sin asset); estos son el logo/símbolo estático para splash/about/header.
     - assets/branding/spark_mark.png

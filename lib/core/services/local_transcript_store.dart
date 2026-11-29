@@ -730,7 +730,7 @@ class LocalTranscriptStore {
         msgs = _decodeSnapshot(raw).messages;
       } catch (error) {
         debugPrint(
-          '[transcript-store] transcript de sesión corrupto, se omite '
+          '[transcript-store] skipping corrupt session transcript '
           '(${error.runtimeType})',
         );
         continue;

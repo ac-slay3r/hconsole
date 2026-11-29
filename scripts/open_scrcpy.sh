@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# open_scrcpy.sh — abre una ventana interactiva del emulador.
-# Requiere que el emulador esté corriendo (usa start_android_lab.sh primero).
+# open_scrcpy.sh — opens an interactive emulator window.
+# Requires a running emulator (run start_android_lab.sh first).
 #
-# Uso:
-#   scripts/open_scrcpy.sh              → interactivo (click/swipe en la ventana)
-#   scripts/open_scrcpy.sh --view-only  → solo observación (sin control táctil)
+# Usage:
+#   scripts/open_scrcpy.sh              → interactive (click or swipe in the window)
+#   scripts/open_scrcpy.sh --view-only  → view only (no touch input)
 #
-# Controles en modo interactivo:
-#   Click izquierdo = tap | Arrastrar = swipe | Scroll = scroll
-#   Ctrl+H = Home | Ctrl+Z = Atrás | Ctrl+A = Recientes
+# Interactive controls:
+#   Left click = tap | Drag = swipe | Scroll = scroll
+#   Ctrl+H = Home | Ctrl+Z = Back | Ctrl+A = Recents
 
 set -euo pipefail
 
-# Asegura que scrcpy pueda abrir ventana aunque el terminal no herede el entorno gráfico
+# Let scrcpy open a window even when the terminal does not inherit the graphical environment.
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-    # Intenta detectar la sesión gráfica del usuario activo
+    # Try to detect the active user's graphical session.
     _USER="${USER:-$(id -un)}"
     _DBUS=$(grep -z DBUS_SESSION_BUS_ADDRESS /proc/$(pgrep -u "$_USER" -n)/environ 2>/dev/null | tr -d '\0' | cut -d= -f2-) || true
     [ -n "$_DBUS" ] && export DBUS_SESSION_BUS_ADDRESS="$_DBUS"
-    # Fallback a valores conocidos de Wayland/X11
+    # Fall back to known Wayland/X11 values.
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
     export DISPLAY="${DISPLAY:-:0}"
 fi
@@ -36,30 +36,30 @@ for arg in "$@"; do
     esac
 done
 
-# Verificar que el emulador está disponible
+# Check that the emulator is available.
 if ! adb -s "$SERIAL" get-state 2>/dev/null | grep -q "device"; then
-    echo "[scrcpy] ERROR: $SERIAL no está disponible. Ejecuta start_android_lab.sh primero."
+    echo "[scrcpy] ERROR: $SERIAL is unavailable. Run start_android_lab.sh first."
     exit 1
 fi
 
-# Cerrar instancia anterior si existe
+# Close the previous instance if it exists.
 if pgrep -x scrcpy > /dev/null 2>&1; then
-    echo "[scrcpy] Cerrando instancia anterior de scrcpy..."
+    echo "[scrcpy] Closing the previous scrcpy instance..."
     pkill -x scrcpy
     sleep 1
 fi
 
 if $VIEW_ONLY; then
-    TITLE="Hermes Android · Lab (solo vista)"
+    TITLE="Hermes Android · Lab (view only)"
     EXTRA_FLAGS="--no-control"
-    echo "[scrcpy] Modo solo-vista — sin control táctil por la ventana."
+    echo "[scrcpy] View-only mode: the window does not send touch input."
 else
     TITLE="Hermes Android · Lab"
     EXTRA_FLAGS=""
-    echo "[scrcpy] Modo interactivo — click/swipe en la ventana para controlar el emulador."
+    echo "[scrcpy] Interactive mode: click or swipe in the window to control the emulator."
 fi
 
-echo "[scrcpy] Abriendo ventana ${WIDTH}x${HEIGHT} para $SERIAL..."
+echo "[scrcpy] Opening a ${WIDTH}x${HEIGHT} window for $SERIAL..."
 
 # shellcheck disable=SC2086
 scrcpy \
@@ -74,7 +74,7 @@ scrcpy \
     &
 
 SCRCPY_PID=$!
-disown "$SCRCPY_PID"   # desvincula del shell — sobrevive al cierre del terminal
+disown "$SCRCPY_PID"   # detach from the shell so the window survives terminal closure
 
-echo "[scrcpy] PID: $SCRCPY_PID — ventana abierta."
-echo "[scrcpy] Para cerrar: pkill scrcpy   (o ejecuta stop_android_lab.sh)"
+echo "[scrcpy] PID: $SCRCPY_PID — window open."
+echo "[scrcpy] To close: pkill scrcpy   (or run stop_android_lab.sh)"

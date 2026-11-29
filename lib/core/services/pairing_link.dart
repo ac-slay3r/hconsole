@@ -1,13 +1,9 @@
 import '../models/connection.dart';
 import 'package:flutter/foundation.dart';
 
-/// Enlace de emparejado de una instancia remota: codifica host + puerto + token
-/// (y opcionalmente etiqueta, HTTPS, Dashboard y credenciales del Bridge) en
-/// una URI `hermes://pair?...`
-/// que el servidor imprime como QR. La app la escanea (o se pega) y precarga la
-/// instancia, evitando teclear IP y un token largo en el móvil.
-///
-/// Núcleo PURO (sin Flutter) para poder testearlo sin dispositivo.
+/// A remote instance pairing URI with Gateway access and, optionally,
+/// Dashboard and Bridge access. The app can scan or paste it to prefill the
+/// connection editor without asking the user to type credentials.
 class PairingLink {
   static const scheme = 'hermes';
   static const authority = 'pair';
@@ -18,6 +14,8 @@ class PairingLink {
   final String? label;
   final bool useHttps;
   final String? dashboardUrl;
+  final String? dashboardUsername;
+  final String? dashboardPassword;
   final String? bridgeUrl;
   final String? bridgeToken;
 
@@ -28,11 +26,13 @@ class PairingLink {
     this.label,
     this.useHttps = false,
     this.dashboardUrl,
+    this.dashboardUsername,
+    this.dashboardPassword,
     this.bridgeUrl,
     this.bridgeToken,
   });
 
-  /// Construye la URI canónica `hermes://pair?host=...&port=...&token=...`.
+  /// Builds the canonical `hermes://pair?host=...&port=...&token=...` URI.
   String build() {
     final q = <String, String>{
       'host': host,
@@ -42,20 +42,24 @@ class PairingLink {
       if (useHttps) 'https': '1',
       if (dashboardUrl != null && dashboardUrl!.trim().isNotEmpty)
         'dashboard': dashboardUrl!.trim(),
+      if (_canPairDashboardAuth(
+        host,
+        dashboardUrl,
+        dashboardUsername,
+        dashboardPassword,
+      )) ...{
+        'dashboard_user': dashboardUsername!.trim(),
+        'dashboard_password': dashboardPassword!,
+      },
       if (bridgeUrl != null && bridgeUrl!.trim().isNotEmpty)
         'bridge': bridgeUrl!.trim(),
       if (bridgeToken != null && bridgeToken!.trim().isNotEmpty)
         'bridge_token': bridgeToken!.trim(),
     };
-    return Uri(
-      scheme: scheme,
-      host: authority,
-      queryParameters: q,
-    ).toString();
+    return Uri(scheme: scheme, host: authority, queryParameters: q).toString();
   }
 
-  /// Intenta parsear una URI de emparejado. Devuelve null si no es válida
-  /// (esquema/authority incorrectos o faltan host/token).
+  /// Parses a pairing URI, returning null when required fields are invalid.
   static PairingLink? tryParse(String raw) {
     final text = raw.trim();
     if (text.isEmpty) return null;
@@ -79,6 +83,14 @@ class PairingLink {
     if (port == null || port <= 0 || port > 65535) return null;
     final https = (q['https'] ?? '').trim();
     final dash = (q['dashboard'] ?? '').trim();
+    final dashUser = q['dashboard_user']?.trim();
+    final dashPassword = q['dashboard_password'];
+    final hasDashAuth = _canPairDashboardAuth(
+      host,
+      dash,
+      dashUser,
+      dashPassword,
+    );
     final bridge = (q['bridge'] ?? '').trim();
     final bridgeToken = (q['bridge_token'] ?? '').trim();
     final label = (q['label'] ?? '').trim();
@@ -89,12 +101,36 @@ class PairingLink {
       label: label.isEmpty ? null : label,
       useHttps: https == '1' || https.toLowerCase() == 'true',
       dashboardUrl: dash.isEmpty ? null : dash,
+      dashboardUsername: hasDashAuth ? dashUser : null,
+      dashboardPassword: hasDashAuth ? dashPassword : null,
       bridgeUrl: bridge.isEmpty ? null : bridge,
       bridgeToken: bridgeToken.isEmpty ? null : bridgeToken,
     );
   }
 
-  /// Borrador de instancia a precargar en el editor (el usuario revisa y guarda).
+  // Do not pair Dashboard credentials with a URL to a different host.
+  static bool _canPairDashboardAuth(
+    String host,
+    String? dashboard,
+    String? username,
+    String? password,
+  ) {
+    if (dashboard == null ||
+        username == null ||
+        password == null ||
+        username.trim().isEmpty ||
+        username.contains(':') ||
+        password.isEmpty) {
+      return false;
+    }
+    final uri = Uri.tryParse(dashboard.trim());
+    return uri != null &&
+        uri.host.toLowerCase() == host.toLowerCase() &&
+        uri.userInfo.isEmpty &&
+        (uri.scheme == 'http' || uri.scheme == 'https');
+  }
+
+  /// Creates a draft for the user to review and save in the editor.
   SavedConnection toDraftConnection() {
     final lbl = (label != null && label!.trim().isNotEmpty)
         ? label!.trim()

@@ -272,7 +272,6 @@ class _ServerSetupWizardState extends State<_ServerSetupWizard> {
       onPressed: () => _openEditor(),
       child: Text(s.wizardManual),
     ),
-    const SizedBox(height: 10),
-    Text(s.wizardOptional),
+    if (_skippedServer) ...[const SizedBox(height: 10), Text(s.wizardOptional)],
   ];
 }

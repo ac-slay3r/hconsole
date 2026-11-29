@@ -432,14 +432,18 @@ void main() {
       await tester.tap(start);
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('hermes-mobile-setup.sh'), findsOneWidget);
+      final copySetup = find.byKey(const ValueKey('wizard-copy-setup'));
+      await tester.scrollUntilVisible(copySetup, 160);
+      expect(copySetup, findsOneWidget);
       expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('mostrar QR explica el comando antes de abrir la cámara', (
+    testWidgets('Show QR explains Linux pairing before opening the camera', (
       tester,
     ) async {
+      await tester.binding.setSurfaceSize(const Size(800, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
       final manager = await emptyManager();
       await tester.pumpWidget(
         _host(
@@ -455,19 +459,10 @@ void main() {
 
       await tester.tap(find.text('Linux / Termux'));
       await tester.pump();
-      final pageScroll = find.byType(Scrollable).first;
-      await tester.scrollUntilVisible(
-        find.text('Ya veo el QR · abrir cámara'),
-        160,
-        scrollable: pageScroll,
-      );
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       expect(find.text('Ya veo el QR · abrir cámara'), findsOneWidget);
-      expect(
-        find.textContaining('hermes-pair.sh', skipOffstage: false),
-        findsOneWidget,
-      );
+      expect(find.text(ServerSetupGenerator.pairCommand), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

@@ -70,6 +70,7 @@ void main() {
       final p = LocalTermuxAgentProvider(
         apps: FakeAppBridge(),
         client: refused(),
+        managedTermuxAgentEnabled: true,
       );
       expect(await p.status(), AgentRuntimeStatus.notInstalled);
     });
@@ -78,6 +79,7 @@ void main() {
       final p = LocalTermuxAgentProvider(
         apps: FakeAppBridge(installed: {AgentRuntimeConsts.termuxPackage}),
         client: refused(),
+        managedTermuxAgentEnabled: true,
       );
       expect(await p.status(), AgentRuntimeStatus.needsSetup);
     });
@@ -89,7 +91,11 @@ void main() {
         }
         return http.Response('nope', 404);
       });
-      final p = LocalTermuxAgentProvider(apps: FakeAppBridge(), client: client);
+      final p = LocalTermuxAgentProvider(
+        apps: FakeAppBridge(),
+        client: client,
+        managedTermuxAgentEnabled: true,
+      );
       expect(await p.status(), AgentRuntimeStatus.ready);
     });
 
@@ -108,13 +114,17 @@ void main() {
         final p = LocalTermuxAgentProvider(
           apps: FakeAppBridge(),
           client: client,
+          managedTermuxAgentEnabled: true,
         );
         expect(await p.isAgentRunning(), isFalse);
       },
     );
 
     test('installCommand es el instalador documentado', () {
-      final p = LocalTermuxAgentProvider(apps: FakeAppBridge());
+      final p = LocalTermuxAgentProvider(
+        apps: FakeAppBridge(),
+        managedTermuxAgentEnabled: true,
+      );
       expect(p.installCommand, contains('install.sh'));
     });
   });
@@ -539,7 +549,10 @@ void main() {
   group('LocalTermuxAgentProvider — OAuth', () {
     test('runOAuthFlow lanza el comando OAuth en segundo plano', () async {
       final fake = FakeAppBridge(termuxOk: true);
-      final p = LocalTermuxAgentProvider(apps: fake);
+      final p = LocalTermuxAgentProvider(
+        apps: fake,
+        managedTermuxAgentEnabled: true,
+      );
       await p.runOAuthFlow(provider: 'nous');
       expect(
         fake.lastTermuxCommand,
@@ -658,7 +671,7 @@ void main() {
       }
       expect(u, contains('kill_ports TERM'));
       expect(u, contains('kill_ports KILL'));
-      expect(u, contains('@@WARN puerto'));
+      expect(u, contains(r'@@WARN port $port is still in use'));
     });
   });
 
@@ -697,7 +710,7 @@ void main() {
       final r = AgentRuntimeConsts.readLogsCommand;
       expect(r, contains('tail -30'));
       expect(r, contains('gateway.out'));
-      expect(r, contains('(sin logs)'));
+      expect(r, contains('(no logs)'));
     });
   });
 
@@ -706,7 +719,10 @@ void main() {
       'stopAgent llama runInTermux con stopAgentCommand en background',
       () async {
         final fake = FakeAppBridge(termuxOk: true);
-        final p = LocalTermuxAgentProvider(apps: fake);
+        final p = LocalTermuxAgentProvider(
+          apps: fake,
+          managedTermuxAgentEnabled: true,
+        );
         await p.stopAgent();
         expect(fake.lastTermuxCommand, contains('STOPPED'));
         expect(fake.lastTermuxBackground, isTrue);
@@ -812,7 +828,10 @@ void main() {
       'installOllama lanza runInTermux en background con comando correcto',
       () async {
         final fake = FakeAppBridge(termuxOk: true);
-        final p = LocalTermuxAgentProvider(apps: fake);
+        final p = LocalTermuxAgentProvider(
+          apps: fake,
+          managedTermuxAgentEnabled: true,
+        );
         final result = await p.installOllama();
         expect(result, isTrue);
         expect(fake.lastTermuxCommand, contains('OLLAMA_INSTALADO'));
@@ -825,7 +844,10 @@ void main() {
       'startOllama lanza runInTermux en background con ollama serve',
       () async {
         final fake = FakeAppBridge(termuxOk: true);
-        final p = LocalTermuxAgentProvider(apps: fake);
+        final p = LocalTermuxAgentProvider(
+          apps: fake,
+          managedTermuxAgentEnabled: true,
+        );
         await p.startOllama();
         expect(fake.lastTermuxCommand, contains('ollama serve'));
         expect(fake.lastTermuxBackground, isTrue);
@@ -836,7 +858,10 @@ void main() {
       'pullOllamaModel lanza runInTermux en background con el tag correcto',
       () async {
         final fake = FakeAppBridge(termuxOk: true);
-        final p = LocalTermuxAgentProvider(apps: fake);
+        final p = LocalTermuxAgentProvider(
+          apps: fake,
+          managedTermuxAgentEnabled: true,
+        );
         await p.pullOllamaModel('phi3:mini');
         expect(fake.lastTermuxCommand, contains('ollama pull'));
         expect(fake.lastTermuxCommand, contains('phi3:mini'));
@@ -847,7 +872,10 @@ void main() {
     test('configureWithOllama llama configureAgent con provider ollama, '
         'apiKey vacío y baseUrl :11434', () async {
       final fake = FakeAppBridge(termuxOk: true);
-      final p = LocalTermuxAgentProvider(apps: fake);
+      final p = LocalTermuxAgentProvider(
+        apps: fake,
+        managedTermuxAgentEnabled: true,
+      );
       await p.configureWithOllama('phi3:mini');
       final cmd = fake.lastTermuxCommand!;
       // Los valores se codifican en base64 (ver writeConfigCommand).
@@ -867,6 +895,7 @@ void main() {
       final p = LocalTermuxAgentProvider(
         apps: FakeAppBridge(),
         client: MockClient((_) async => throw Exception('connection refused')),
+        managedTermuxAgentEnabled: true,
       );
       expect(await p.isOllamaRunning(), isFalse);
     });
@@ -879,6 +908,7 @@ void main() {
           client: MockClient(
             (_) async => http.Response('Ollama is running', 200),
           ),
+          managedTermuxAgentEnabled: true,
         );
         expect(await p.isOllamaRunning(), isTrue);
       },
@@ -898,6 +928,7 @@ void main() {
             }
             return http.Response('', 404);
           }),
+          managedTermuxAgentEnabled: true,
         );
         expect(await p.isOllamaModelAvailable('phi3:mini'), isTrue);
         expect(await p.isOllamaModelAvailable('mistral:7b'), isFalse);
@@ -908,7 +939,10 @@ void main() {
       'stopOllama lanza runInTermux en background con pkill ollama',
       () async {
         final fake = FakeAppBridge(termuxOk: true);
-        final p = LocalTermuxAgentProvider(apps: fake);
+        final p = LocalTermuxAgentProvider(
+          apps: fake,
+          managedTermuxAgentEnabled: true,
+        );
         await p.stopOllama();
         expect(fake.lastTermuxCommand, contains('pkill'));
         expect(fake.lastTermuxCommand, contains('ollama'));

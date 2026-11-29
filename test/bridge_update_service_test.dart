@@ -75,7 +75,10 @@ void main() {
       readOnly: true,
     );
 
-    final result = await BridgeUpdateService.update(connection);
+    final result = await BridgeUpdateService.update(
+      connection,
+      mobileBridgeEnabled: true,
+    );
     expect(result.ok, isFalse);
     expect(result.detail, contains('solo lectura'));
   });
@@ -86,6 +89,7 @@ void main() {
       allowRemote: true,
       targetResolver: () async => _release('1.17.0', remote: true).target,
       versionProbe: (_) async => '1.16.0',
+      mobileBridgeEnabled: true,
     );
 
     expect(result.reachable, isTrue);
@@ -103,6 +107,7 @@ void main() {
         allowRemote: true,
         targetResolver: () async => throw const FormatException('bad manifest'),
         versionProbe: (_) async => '1.15.0',
+        mobileBridgeEnabled: true,
       );
 
       expect(result.reachable, isTrue);
@@ -128,6 +133,7 @@ void main() {
         versionProbe: (_) async => probes.removeAt(0),
         verificationTimeout: const Duration(milliseconds: 20),
         verificationRetryDelay: const Duration(milliseconds: 1),
+        mobileBridgeEnabled: true,
       );
 
       expect(result.ok, isTrue);
@@ -147,6 +153,7 @@ void main() {
         return (ok: true, detail: 'unexpected');
       },
       versionProbe: (_) async => '1.18.0',
+      mobileBridgeEnabled: true,
     );
 
     expect(result.ok, isTrue);
@@ -164,6 +171,7 @@ void main() {
         versionProbe: (_) async => '1.16.0',
         verificationTimeout: const Duration(milliseconds: 5),
         verificationRetryDelay: const Duration(milliseconds: 1),
+        mobileBridgeEnabled: true,
       );
 
       expect(result.ok, isFalse);
@@ -185,6 +193,7 @@ void main() {
           return (ok: true, detail: 'unexpected');
         },
         versionProbe: (_) async => '1.16.0',
+        mobileBridgeEnabled: true,
       );
 
       expect(result.ok, isFalse);
@@ -215,6 +224,7 @@ void main() {
         versionProbe: (_) async => probes.removeAt(0),
         verificationTimeout: const Duration(milliseconds: 20),
         verificationRetryDelay: const Duration(milliseconds: 1),
+        mobileBridgeEnabled: true,
       );
 
       expect(result.ok, isTrue);
@@ -240,6 +250,7 @@ void main() {
         versionProbe: (_) async => probes.removeAt(0),
         verificationTimeout: const Duration(milliseconds: 20),
         verificationRetryDelay: const Duration(milliseconds: 1),
+        mobileBridgeEnabled: true,
       );
 
       expect(result.ok, isTrue);
@@ -267,6 +278,7 @@ void main() {
       versionProbe: (_) async => probes.removeAt(0),
       verificationTimeout: const Duration(milliseconds: 20),
       verificationRetryDelay: const Duration(milliseconds: 1),
+      mobileBridgeEnabled: true,
     );
 
     expect(result.ok, isTrue);
@@ -288,6 +300,7 @@ void main() {
         return (ok: true, detail: 'unexpected');
       },
       versionProbe: (_) async => '1.16.0',
+      mobileBridgeEnabled: true,
     );
 
     expect(result.ok, isFalse);
@@ -318,6 +331,7 @@ void main() {
         },
         verificationTimeout: const Duration(milliseconds: 50),
         verificationRetryDelay: const Duration(milliseconds: 1),
+        mobileBridgeEnabled: true,
       );
 
       expect(result.ok, isTrue);
@@ -348,6 +362,7 @@ void main() {
       },
       verificationTimeout: const Duration(milliseconds: 50),
       verificationRetryDelay: const Duration(milliseconds: 1),
+      mobileBridgeEnabled: true,
     );
 
     expect(result.ok, isTrue);
@@ -382,6 +397,7 @@ void main() {
         updates++;
         return (ok: true, detail: 'unexpected');
       },
+      mobileBridgeEnabled: true,
     );
 
     expect(result.checked, isTrue);
@@ -409,6 +425,7 @@ void main() {
               updates++;
               return (ok: true, detail: 'updated');
             },
+            mobileBridgeEnabled: true,
           );
 
       final first = start();
@@ -452,6 +469,7 @@ void main() {
             updates++;
             return (ok: true, detail: 'unexpected');
           },
+          mobileBridgeEnabled: true,
         );
 
     final first = await run();

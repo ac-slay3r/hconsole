@@ -1182,6 +1182,7 @@ void main() {
             }
             return http.Response('not found', 404);
           }),
+          mobileBridgeEnabled: true,
         );
         final response = await bridge.chat('¿qué tal?', history: const []);
         expect(response, 'Bien');
@@ -1359,7 +1360,11 @@ void main() {
           (m) => m['role'] == 'assistant_error',
           orElse: () => <String, dynamic>{},
         );
-        expect(errEntry['content']?.toString(), contains('503'));
+        expect(
+          errEntry['content']?.toString(),
+          contains('may still be running'),
+        );
+        expect(chat.awaitingDurableTurnRecovery, isTrue);
         expect(errEntry['_prompt'], 'nuevo intento');
 
         // El turno previo sigue intacto: el fallo no corrompe la conversación.

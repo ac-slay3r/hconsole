@@ -29,11 +29,9 @@ class ReasoningBlock extends StatefulWidget {
 class _ReasoningBlockState extends State<ReasoningBlock> {
   bool _expanded = false;
 
-  bool get _isEs => Localizations.localeOf(context).languageCode == 'es';
-
   String get _title {
-    if (widget.inProgress) return _isEs ? 'Pensando…' : 'Thinking…';
-    return _isEs ? 'Razonamiento' : 'Reasoning';
+    if (widget.inProgress) return 'Thinking…';
+    return 'Reasoning';
   }
 
   @override

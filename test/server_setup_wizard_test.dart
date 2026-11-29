@@ -8,7 +8,11 @@ import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-Future<void> openWizard(WidgetTester tester, {VoidCallback? onDone}) async {
+Future<void> openWizard(
+  WidgetTester tester, {
+  VoidCallback? onDone,
+  Locale? locale = const Locale('en'),
+}) async {
   SharedPreferences.setMockInitialValues({});
   final manager = await ConnectionManager.create(
     await SharedPreferences.getInstance(),
@@ -16,7 +20,7 @@ Future<void> openWizard(WidgetTester tester, {VoidCallback? onDone}) async {
   await tester.pumpWidget(
     MaterialApp(
       theme: AppTheme.fromId('dark'),
-      locale: const Locale('en'),
+      locale: locale,
       localizationsDelegates: Strings.localizationsDelegates,
       supportedLocales: Strings.supportedLocales,
       home: Builder(
@@ -61,6 +65,8 @@ void main() {
     expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
 
     await press(tester, 'wizard-start');
+    expect(find.textContaining('Hermes Gateway and Dashboard'), findsOneWidget);
+    expect(find.textContaining('Mobile Bridge'), findsNothing);
     expect(find.byKey(const ValueKey('wizard-copy-setup')), findsOneWidget);
     expect(find.byKey(const ValueKey('wizard-private-output')), findsOneWidget);
     expect(find.byKey(const ValueKey('wizard-scan')), findsNothing);
@@ -138,5 +144,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Step 1 of 3: Get ready'), findsOneWidget);
     expect(find.byType(ServerSetupScreen), findsOneWidget);
+  });
+
+  testWidgets('Spanish locale keeps wizard steps in English', (tester) async {
+    final dispatcher = tester.binding.platformDispatcher;
+    dispatcher.localesTestValue = const [Locale('es')];
+    addTearDown(dispatcher.clearLocalesTestValue);
+    await openWizard(tester, locale: null);
+    expect(
+      Localizations.localeOf(tester.element(find.byType(ServerSetupScreen))),
+      const Locale('es'),
+    );
+    expect(find.text('Set up hconsole'), findsOneWidget);
+    await press(tester, 'wizard-start');
+    expect(find.text('Step 2 of 3: Prepare your server'), findsOneWidget);
+    await press(tester, 'wizard-ready');
+    expect(find.text('Step 3 of 3: Pair and check'), findsOneWidget);
   });
 }

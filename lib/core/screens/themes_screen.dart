@@ -100,8 +100,6 @@ class _ThemesScreenState extends State<ThemesScreen> {
 
   HermesAppState? get _root =>
       context.findAncestorStateOfType<HermesAppState>();
-  bool get _es => Localizations.localeOf(context).languageCode == 'es';
-  String _t(String es, String en) => _es ? es : en;
 
   Future<void> _select(String id) async {
     final root = _root;
@@ -207,7 +205,7 @@ class _ThemesScreenState extends State<ThemesScreen> {
       ]);
     } on Object {
       if (mounted) {
-        _message(_t('No se pudo exportar.', 'Could not export.'));
+        _message('Could not export.');
       }
     }
   }

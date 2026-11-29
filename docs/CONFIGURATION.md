@@ -22,16 +22,25 @@ Lab does not proxy conversations or operate a conversation backend.
    it yourself in a trusted terminal. Automatic setup asks you to type `yes`
    before making changes. It binds the API to the host's Tailscale address,
    preserves an existing API key or creates one, and only restarts the existing
-   gateway if needed. The guided command makes no changes and explains how to
-   set up and verify the server yourself.
+   Gateway if needed. It also sets up a separate password-protected Dashboard
+   on Tailscale when the installed Hermes supports native password sign-in and
+   has prebuilt Dashboard files. If that check fails, it explains why and still
+   offers Gateway-only pairing. Guided setup does not change the server.
 3. Connect your phone to the same Tailscale network. Scan the private QR code,
    paste the `hermes://pair` link directly into Daeroh, or enter your existing
    Gateway URL and API key manually. Review the connection, run the Gateway
    check, then save. Send one message to check that the model answers.
 
-The wizard does not install Hermes, sign in to Tailscale, configure a model
-provider, or install Dashboard/Mobile Bridge. Those components are separate;
-Dashboard and Bridge are not required for basic chat and sessions.
+The wizard does not install Hermes, sign in to Tailscale, or configure a model
+provider. hconsole connects directly to Hermes. The Gateway provides chat and
+sessions; the Dashboard enables administration. The legacy Mobile Bridge is
+not bundled or needed by hconsole. Features that required the Bridge, including
+app-managed Termux setup, are unavailable in this build. You can still connect
+to a separately configured Hermes Gateway.
+
+hconsole uses English for its interface and Android widgets, regardless of the
+device language. Speech and recognition settings remain separate. Existing
+messages and content supplied by the server are not translated.
 
 Decline the prompt or run `sh scripts/hermes-mobile-setup.sh --guide` from a
 checkout for a step-by-step walkthrough that makes no changes. A
@@ -73,10 +82,8 @@ If pairing is unavailable, enter the relevant values manually:
 - **Gateway token**: the `API_SERVER_KEY` for this Hermes instance.
 - **Dashboard/Admin URL**: optional; enables administrative features exposed by
   the server.
-- **Dashboard authentication**: automatic, session token, or Basic Auth,
-  according to the real server configuration.
-- **Mobile Bridge**: optional; the app can discover its URL and store its token
-  securely for features that require it.
+- **Dashboard authentication**: use the username and password configured for
+  the Dashboard. Automatic setup includes them in the private pairing data.
 
 Credentials are stored through Android Keystore. Do not reuse sample tokens or
 paste OpenAI, OpenRouter, or other provider keys into the Gateway token field.
@@ -88,7 +95,7 @@ After saving the instance:
 1. Open it and run the connection/capability check.
 2. Confirm that Gateway responds and that the expected profile and model are
    shown.
-3. If you use Dashboard or Mobile Bridge, verify each surface separately.
+3. If you use Dashboard, verify it separately from the Gateway.
 4. Enable read-only mode when the phone must not make remote changes.
 5. Configure App Lock before storing additional credentials or using
    administrative actions.

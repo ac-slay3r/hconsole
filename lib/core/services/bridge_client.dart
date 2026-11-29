@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart'
     show Uint8List, debugPrint, immutable, visibleForTesting;
 import 'package:http/http.dart' as http;
+import '../config/build_features.dart';
 import '../utils/private_http_client.dart';
 
 import '../utils/transport_privacy.dart';
@@ -283,18 +284,24 @@ class BridgeClient {
   static const Duration _standardTimeout = Duration(seconds: 20);
   final String baseUrl;
   final String token;
+  final bool mobileBridgeEnabled;
   final http.Client _http;
 
   BridgeClient({
     required String baseUrl,
     required this.token,
     http.Client? httpClient,
-  }) : baseUrl = TransportPrivacy.requireAllowed(
-         baseUrl.endsWith('/')
-             ? baseUrl.substring(0, baseUrl.length - 1)
-             : baseUrl,
-       ),
-       _http = PrivateHttpClient(httpClient ?? http.Client());
+    this.mobileBridgeEnabled = kMobileBridgeEnabled,
+  }) : baseUrl = !mobileBridgeEnabled
+           ? ''
+           : TransportPrivacy.requireAllowed(
+               baseUrl.endsWith('/')
+                   ? baseUrl.substring(0, baseUrl.length - 1)
+                   : baseUrl,
+             ),
+       _http = mobileBridgeEnabled
+           ? PrivateHttpClient(httpClient ?? http.Client())
+           : _UnavailableBridgeTransport();
 
   Map<String, String> get _headers => {
     'Authorization': 'Bearer $token',
@@ -311,6 +318,9 @@ class BridgeClient {
     Duration timeout = const Duration(seconds: 45),
     int maxBytes = 8 * 1024 * 1024,
   }) async {
+    if (!mobileBridgeEnabled) {
+      throw const BridgeException('disabled', mobileBridgeUnavailableMessage);
+    }
     final length = await file.length();
     if (length <= 0 || length > maxBytes) {
       throw const BridgeException(
@@ -402,6 +412,12 @@ class BridgeClient {
   /// la causa real (conexión rechazada, host no resuelto, timeout, TLS, HTTP)
   /// en vez de un genérico "no disponible". Nunca lanza.
   Future<BridgeHealth> healthDiagnose() async {
+    if (!mobileBridgeEnabled) {
+      return const BridgeHealth(
+        BridgeReach.badResponse,
+        detail: mobileBridgeUnavailableMessage,
+      );
+    }
     try {
       final res = await _http
           .get(Uri.parse('$baseUrl/bridge/health'))
@@ -507,10 +523,12 @@ class BridgeClient {
     String baseUrl,
     String gatewayKey, {
     http.Client? httpClient,
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
   }) async => (await provisionDetailed(
     baseUrl,
     gatewayKey,
     httpClient: httpClient,
+    mobileBridgeEnabled: mobileBridgeEnabled,
   )).token;
 
   /// Variante tipada para reparación. El resultado nunca incluye URL, query,
@@ -521,7 +539,14 @@ class BridgeClient {
     http.Client? httpClient,
     Duration timeout = const Duration(seconds: 8),
     bool allowEmptyGatewayKey = false,
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
   }) async {
+    if (!mobileBridgeEnabled) {
+      return const BridgeProvisionResult.failure(
+        BridgeProvisionFailure.provisionDisabled,
+        safeDetail: mobileBridgeUnavailableMessage,
+      );
+    }
     late final String base;
     try {
       base = TransportPrivacy.requireAllowed(
@@ -639,7 +664,9 @@ class BridgeClient {
   static Future<String?> probeVersion(
     String baseUrl, {
     http.Client? httpClient,
+    bool mobileBridgeEnabled = kMobileBridgeEnabled,
   }) async {
+    if (!mobileBridgeEnabled) return null;
     late final String base;
     try {
       base = TransportPrivacy.requireAllowed(
@@ -1328,4 +1355,11 @@ class BridgeClient {
   }
 
   void close() => _http.close();
+}
+
+class _UnavailableBridgeTransport extends http.BaseClient {
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    throw const BridgeException('disabled', mobileBridgeUnavailableMessage);
+  }
 }

@@ -1293,7 +1293,10 @@ void main() {
       await _waitFor(() => h.controller.userPaused);
 
       expect(h.controller.phase, VoicePhase.idle);
-      expect(h.controller.note, contains('servidor Hermes'));
+      expect(
+        h.controller.note,
+        'Hermes server voice is unavailable. Voice was paused.',
+      );
       expect(h.voice.captures, hasLength(1));
       await h.close();
     },

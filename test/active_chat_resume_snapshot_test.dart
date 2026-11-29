@@ -2467,7 +2467,7 @@ void main() {
     },
   );
 
-  test('resume retenido fallido deja el chat terminal y recuperable', () async {
+  test('retained failure stays recoverable and uses English release copy', () async {
     final gateway = _SnapshotGateway()
       ..snapshot = _snapshot({
         'session_id': 'runtime-retained-failure',
@@ -2484,12 +2484,26 @@ void main() {
           'recoverable': true,
         },
       });
-    final chat = _chat(
-      'resume-retained-failure',
-      gateway,
-      client: MockClient((_) async => http.Response('{"data":[]}', 200)),
+    SharedPreferences.setMockInitialValues({'app_locale': 'es'});
+    final service = ActiveChatService(
+      prefs: await SharedPreferences.getInstance(),
+      compressionRestoreStore: CompressionRestoreStore(
+        storage: _MemoryCompressionFenceStorage(),
+      ),
     );
-    addTearDown(chat.dispose);
+    addTearDown(service.dispose);
+    final chat = service.attach(
+      connection: _connection('resume-retained-failure'),
+      sessionId: 'stored-chat',
+      sessionTitle: 'Snapshot',
+      desktopGateway: gateway,
+      allowUnownedDesktopSnapshotForTesting: true,
+      api: ApiClient(
+        baseUrl: 'http://127.0.0.1:8642',
+        apiKey: 'test-key',
+        httpClient: MockClient((_) async => http.Response('{"data":[]}', 200)),
+      ),
+    );
 
     await chat.loadMessages();
 
@@ -2502,7 +2516,7 @@ void main() {
     ]);
     expect(
       chat.messages.first['content'],
-      'No se pudo recuperar el turno. Inténtalo de nuevo.',
+      'The turn could not be recovered. Try again.',
     );
     expect(
       chat.messages.first['content'],

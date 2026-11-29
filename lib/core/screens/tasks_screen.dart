@@ -435,7 +435,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
         );
         if (result.failed.isNotEmpty) {
           if (!mounted) return;
-          final copy = _Kanban020Copy.forContext(context);
+          final copy = const _Kanban020Copy();
           await _showBulkFailures(result, copy);
           if (!mounted) return;
           _scheduleRefresh();
@@ -1744,7 +1744,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
 
   Future<void> _openTaskSheet(KanbanTask task) async {
     final colors = Theme.of(context).hermes;
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     Future<KanbanTaskDetail> detailFuture = _client.getTaskDetail(
       task.id,
       board: _selectedBoard,
@@ -2008,7 +2008,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _uploadTaskAttachment(String taskId) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: false,
       withData: false,
@@ -2035,7 +2035,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _downloadTaskAttachment(KanbanAttachment attachment) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     final download = await _client.downloadAttachment(
       attachment.id,
       board: _selectedBoard,
@@ -2049,7 +2049,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _deleteTaskAttachment(KanbanAttachment attachment) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     final confirmed = await _confirm020(
       title: copy.deleteAttachment,
       body: copy.deleteAttachmentBody(attachment.safeFilename),
@@ -2063,7 +2063,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _showTaskLog(String taskId) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     final future = _client.getTaskLog(
       taskId,
       tailBytes: 65536,
@@ -2108,7 +2108,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
 
   Future<void> _showRunInspection(KanbanRun run) async {
     final colors = Theme.of(context).hermes;
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     final future = _client.inspectRun(run.id, board: _selectedBoard);
     await showHermesFloatingSurface<void>(
       context: context,
@@ -2191,7 +2191,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   );
 
   Future<void> _terminateRun(KanbanRun run) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     if (!await _confirm020(
       title: copy.terminateTitle,
       body: copy.terminateBody(run.id),
@@ -2210,7 +2210,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _reclaimTask(KanbanTask task) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     if (!await _confirm020(
       title: copy.reclaimTitle,
       body: copy.reclaimBody,
@@ -2229,7 +2229,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _reassignTask(KanbanTask task) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     await _ensureProfiles();
     if (!mounted) return;
     if (_profiles.isEmpty) {
@@ -2264,7 +2264,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _configureTaskModel(KanbanTask task) async {
-    final copy = _Kanban020Copy.forContext(context);
+    final copy = const _Kanban020Copy();
     KanbanModelOptions options;
     try {
       options = await _client.getModelOptions();
@@ -3104,138 +3104,90 @@ class _KanbanModelChoice {
   const _KanbanModelChoice({required this.provider, required this.model});
 }
 
-/// Copy transitorio del lote 0.20. Las mismas claves viven en los ARB; se
-/// mantiene aquí hasta el próximo `gen-l10n` global para no regenerar archivos
-/// compartidos mientras otros lotes editan el catálogo en paralelo.
+/// Copy for Kanban 0.20 operations.
 class _Kanban020Copy {
-  final bool spanish;
+  const _Kanban020Copy();
 
-  const _Kanban020Copy._(this.spanish);
-
-  factory _Kanban020Copy.forContext(BuildContext context) => _Kanban020Copy._(
-    Strings.of(context).localeName.toLowerCase().startsWith('es'),
-  );
-
-  String get bulkPartialTitle =>
-      spanish ? 'Algunas tareas no cambiaron' : 'Some tasks were not changed';
-  String bulkPartial(int ok, int failed) => spanish
-      ? '$ok archivadas; $failed no se pudieron cambiar.'
-      : '$ok archived; $failed could not be changed.';
-  String get actionUnavailable => spanish
-      ? 'Esta operación no está disponible en el servidor.'
-      : 'This operation is not available on the server.';
-  String get specify => spanish ? 'Especificar' : 'Specify';
-  String get specifyTitle => spanish ? 'Especificar tarea' : 'Specify task';
-  String get specifyBody => spanish
-      ? 'Hermes usará el modelo auxiliar para completar esta tarea de triage. Puede tardar varios minutos.'
-      : 'Hermes will use the auxiliary model to flesh out this triage task. This can take several minutes.';
-  String get specifyStarted =>
-      spanish ? 'La tarea se ha especificado.' : 'The task was specified.';
-  String get decompose => spanish ? 'Descomponer' : 'Decompose';
-  String get decomposeTitle =>
-      spanish ? 'Descomponer en subtareas' : 'Decompose into child tasks';
-  String get decomposeBody => spanish
-      ? 'Hermes creará un grafo de subtareas y las asignará a perfiles compatibles. Puede tardar varios minutos.'
-      : 'Hermes will create a child-task graph and route it to compatible profiles. This can take several minutes.';
-  String decomposeResult(int count) => spanish
-      ? 'Descomposición completada: $count subtareas.'
-      : 'Decomposition complete: $count child tasks.';
-  String get attachmentTooLarge => spanish
-      ? 'El adjunto supera el límite oficial de 25 MiB.'
-      : 'The attachment exceeds the official 25 MiB limit.';
-  String get attachmentUnavailable => spanish
-      ? 'Android no pudo proporcionar este archivo.'
-      : 'Android could not provide this file.';
-  String get attachmentUploaded =>
-      spanish ? 'Adjunto subido.' : 'Attachment uploaded.';
-  String get saveAttachment => spanish ? 'Guardar adjunto' : 'Save attachment';
-  String get attachmentSaved =>
-      spanish ? 'Adjunto guardado.' : 'Attachment saved.';
-  String get deleteAttachment =>
-      spanish ? 'Eliminar adjunto' : 'Delete attachment';
-  String deleteAttachmentBody(String name) => spanish
-      ? '¿Eliminar «$name» del servidor? Esta acción no se puede deshacer.'
-      : 'Delete “$name” from the server? This cannot be undone.';
-  String get delete => spanish ? 'Eliminar' : 'Delete';
-  String get attachmentDeleted =>
-      spanish ? 'Adjunto eliminado.' : 'Attachment deleted.';
-  String get workerLog => spanish ? 'Log del worker' : 'Worker log';
-  String get noLog => spanish
-      ? 'Esta tarea todavía no tiene log.'
-      : 'This task does not have a log yet.';
-  String get logTruncated => spanish
-      ? 'Se muestra únicamente la cola más reciente del log.'
-      : 'Only the most recent log tail is shown.';
-  String get runInspection =>
-      spanish ? 'Estado de la ejecución' : 'Run inspection';
-  String get alive => spanish ? 'Activo' : 'Alive';
-  String get yes => spanish ? 'Sí' : 'Yes';
+  String get bulkPartialTitle => 'Some tasks were not changed';
+  String bulkPartial(int ok, int failed) =>
+      '$ok archived; $failed could not be changed.';
+  String get actionUnavailable =>
+      'This operation is not available on the server.';
+  String get specify => 'Specify';
+  String get specifyTitle => 'Specify task';
+  String get specifyBody =>
+      'Hermes will use the auxiliary model to flesh out this triage task. This can take several minutes.';
+  String get specifyStarted => 'The task was specified.';
+  String get decompose => 'Decompose';
+  String get decomposeTitle => 'Decompose into child tasks';
+  String get decomposeBody =>
+      'Hermes will create a child-task graph and route it to compatible profiles. This can take several minutes.';
+  String decomposeResult(int count) =>
+      'Decomposition complete: $count child tasks.';
+  String get attachmentTooLarge =>
+      'The attachment exceeds the official 25 MiB limit.';
+  String get attachmentUnavailable => 'Android could not provide this file.';
+  String get attachmentUploaded => 'Attachment uploaded.';
+  String get saveAttachment => 'Save attachment';
+  String get attachmentSaved => 'Attachment saved.';
+  String get deleteAttachment => 'Delete attachment';
+  String deleteAttachmentBody(String name) =>
+      'Delete “$name” from the server? This cannot be undone.';
+  String get delete => 'Delete';
+  String get attachmentDeleted => 'Attachment deleted.';
+  String get workerLog => 'Worker log';
+  String get noLog => 'This task does not have a log yet.';
+  String get logTruncated => 'Only the most recent log tail is shown.';
+  String get runInspection => 'Run inspection';
+  String get alive => 'Alive';
+  String get yes => 'Yes';
   String get no => 'No';
-  String get status => spanish ? 'Estado' : 'Status';
+  String get status => 'Status';
   String get memory => 'RAM';
-  String get threads => spanish ? 'Hilos' : 'Threads';
-  String get reason => spanish ? 'Motivo' : 'Reason';
+  String get threads => 'Threads';
+  String get reason => 'Reason';
   String get error => 'Error';
-  String get terminate => spanish ? 'Terminar' : 'Terminate';
-  String get terminateTitle => spanish ? 'Terminar ejecución' : 'Terminate run';
-  String terminateBody(int id) => spanish
-      ? 'Se detendrá el worker de la ejecución #$id y la tarea volverá a la cola. ¿Continuar?'
-      : 'The worker for run #$id will stop and the task will return to the queue. Continue?';
-  String get runTerminated => spanish
-      ? 'Ejecución terminada y reencolada.'
-      : 'Run terminated and requeued.';
-  String get reclaim => spanish ? 'Recuperar' : 'Reclaim';
-  String get reclaimTitle =>
-      spanish ? 'Recuperar tarea atascada' : 'Reclaim stuck task';
-  String get reclaimBody => spanish
-      ? 'Se detendrá el worker actual y la tarea volverá a «En cola». Úsalo solo si la ejecución está atascada.'
-      : 'The current worker will stop and the task will return to the queue. Use this only for a stuck run.';
-  String get taskReclaimed => spanish
-      ? 'Tarea recuperada y reencolada.'
-      : 'Task reclaimed and requeued.';
-  String get chooseProfile => spanish ? 'Elegir perfil' : 'Choose profile';
-  String get reassign => spanish ? 'Reasignar' : 'Reassign';
-  String get reassignTitle => spanish ? 'Reasignar tarea' : 'Reassign task';
-  String reassignBody(String profile, bool reclaims) => spanish
-      ? 'La tarea se asignará a «$profile».${reclaims ? ' El worker actual se detendrá primero.' : ''}'
-      : 'The task will be assigned to “$profile”.${reclaims ? ' The current worker will be stopped first.' : ''}';
-  String get taskReassigned =>
-      spanish ? 'Tarea reasignada.' : 'Task reassigned.';
-  String get modelOptionsUnavailable => spanish
-      ? 'Este servidor no publica opciones de modelo para Kanban.'
-      : 'This server does not publish Kanban model options.';
-  String get chooseModel =>
-      spanish ? 'Modelo para esta tarea' : 'Model for this task';
-  String get inheritModel =>
-      spanish ? 'Heredar modelo del perfil' : 'Inherit model from profile';
-  String get reasoningEffort =>
-      spanish ? 'Esfuerzo de razonamiento' : 'Reasoning effort';
-  String get inheritEffort =>
-      spanish ? 'Heredar esfuerzo del perfil' : 'Inherit effort from profile';
+  String get terminate => 'Terminate';
+  String get terminateTitle => 'Terminate run';
+  String terminateBody(int id) =>
+      'The worker for run #$id will stop and the task will return to the queue. Continue?';
+  String get runTerminated => 'Run terminated and requeued.';
+  String get reclaim => 'Reclaim';
+  String get reclaimTitle => 'Reclaim stuck task';
+  String get reclaimBody =>
+      'The current worker will stop and the task will return to the queue. Use this only for a stuck run.';
+  String get taskReclaimed => 'Task reclaimed and requeued.';
+  String get chooseProfile => 'Choose profile';
+  String get reassign => 'Reassign';
+  String get reassignTitle => 'Reassign task';
+  String reassignBody(String profile, bool reclaims) =>
+      'The task will be assigned to “$profile”.${reclaims ? ' The current worker will be stopped first.' : ''}';
+  String get taskReassigned => 'Task reassigned.';
+  String get modelOptionsUnavailable =>
+      'This server does not publish Kanban model options.';
+  String get chooseModel => 'Model for this task';
+  String get inheritModel => 'Inherit model from profile';
+  String get reasoningEffort => 'Reasoning effort';
+  String get inheritEffort => 'Inherit effort from profile';
   String effortLabel(String value) {
-    if (value == 'none') return spanish ? 'Desactivado' : 'Off';
-    if (value == 'minimal') return spanish ? 'Mínimo' : 'Minimal';
-    if (value == 'low') return spanish ? 'Bajo' : 'Low';
-    if (value == 'medium') return spanish ? 'Medio' : 'Medium';
-    if (value == 'high') return spanish ? 'Alto' : 'High';
-    if (value == 'xhigh') return spanish ? 'Muy alto' : 'XHigh';
-    if (value == 'max') return spanish ? 'Máximo' : 'Max';
+    if (value == 'none') return 'Off';
+    if (value == 'minimal') return 'Minimal';
+    if (value == 'low') return 'Low';
+    if (value == 'medium') return 'Medium';
+    if (value == 'high') return 'High';
+    if (value == 'xhigh') return 'XHigh';
+    if (value == 'max') return 'Max';
     return 'Ultra';
   }
 
-  String get applyModelTitle =>
-      spanish ? 'Aplicar configuración de modelo' : 'Apply model configuration';
+  String get applyModelTitle => 'Apply model configuration';
   String applyModelBody(String model, String effort) {
     final effortLabelValue = effort.isEmpty
         ? inheritEffort
         : effortLabel(effort);
-    return spanish
-        ? 'Modelo: $model\nRazonamiento: $effortLabelValue'
-        : 'Model: $model\nReasoning: $effortLabelValue';
+    return 'Model: $model\nReasoning: $effortLabelValue';
   }
 
-  String get apply => spanish ? 'Aplicar' : 'Apply';
-  String get modelApplied => spanish
-      ? 'Configuración de modelo aplicada.'
-      : 'Model configuration applied.';
+  String get apply => 'Apply';
+  String get modelApplied => 'Model configuration applied.';
 }

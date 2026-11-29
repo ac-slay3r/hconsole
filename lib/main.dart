@@ -15,6 +15,7 @@ import 'core/companion/hatch/mock_hatch_provider.dart';
 import 'core/companion/state/companion_controller.dart';
 import 'core/companion/state/companion_presence_controller.dart';
 import 'core/config/flavor.dart';
+import 'core/config/build_features.dart';
 import 'core/models/new_session_launch_action.dart';
 import 'core/models/home_widget_snapshot.dart';
 import 'core/navigation/chat_route.dart';
@@ -238,6 +239,7 @@ void main() async {
   final compressionRestoreStore = CompressionRestoreStore();
   final connManager = await ConnectionManager.create(
     prefs,
+    mobileBridgeEnabled: kMobileBridgeEnabled,
     clearCancelledTurns: (connectionId) async {
       var removed = 0;
       Object? firstError;
@@ -262,13 +264,18 @@ void main() async {
   final appLock = AppLockService(prefs);
   final approvalPolicy = ApprovalPolicyService(prefs);
   final fontSize = FontSizeService(prefs);
-  final bridgeManager = BridgeManager(SecureStorage(), connManager);
+  final bridgeManager = BridgeManager(
+    SecureStorage(),
+    connManager,
+    mobileBridgeEnabled: kMobileBridgeEnabled,
+  );
   final sshManager = SshManager(SecureStorage(), connManager);
   final notifications = NotificationService(prefs);
   await ScreenSecurityService(prefs).apply();
   final sftpTransfers = SftpTransferService(sshManager, notifications);
   final sshSessions = SshSessionService(sshManager);
   final activeChats = ActiveChatService(
+    mobileBridgeEnabled: kMobileBridgeEnabled,
     notifications: notifications,
     policy: approvalPolicy,
     prefs: prefs,
@@ -375,32 +382,30 @@ class AppFonts {
   }
 }
 
-/// Una opción del selector de idioma. `locale` es null para "seguir el idioma
-/// del sistema"; el resto fijan un idioma concreto soportado por la app.
+/// An app interface language, separate from speech and user content.
 class AppLocaleOption {
   const AppLocaleOption(this.id, this.label, this.locale);
 
   final String id;
   final String label;
 
-  /// Locale forzado, o null = idioma del sistema.
+  /// The locale used for first-party UI.
   final Locale? locale;
 }
 
-/// Catálogo de idiomas disponibles y persistencia del elegido. Mismo patrón que
-/// [AppFonts]. Por defecto sigue el idioma del sistema; los textos traducidos
-/// viven en `lib/l10n/*.arb` y se migran de forma incremental.
+/// hconsole ships English UI. Old preferences such as `system` and `es`
+/// resolve to English without changing speech or user content settings.
 class AppLocales {
   AppLocales._();
 
-  /// Clave en SharedPreferences. Valor por defecto: [defaultId].
+  /// Retained so an upgrade can read an existing preference.
   static const String prefKey = 'app_locale';
-  static const String defaultId = 'system';
+  static const String defaultId = 'en';
+  static const locale = Locale('en');
+  static const List<Locale> supported = [locale];
 
   static const List<AppLocaleOption> all = [
-    AppLocaleOption('system', 'Sistema', null),
-    AppLocaleOption('es', 'Español', Locale('es')),
-    AppLocaleOption('en', 'English', Locale('en')),
+    AppLocaleOption('en', 'English', locale),
   ];
 
   static AppLocaleOption byId(String? id) =>
@@ -474,6 +479,10 @@ class HermesApp extends StatefulWidget {
   runDetailBuilderForTesting;
   @visibleForTesting
   final Future<void>? missionControlBarrierForTesting;
+
+  /// Lets older widget fixtures exercise the retained translation catalog.
+  @visibleForTesting
+  final bool useDeviceLocaleForTesting;
   const HermesApp({
     required this.connManager,
     required this.appLock,
@@ -490,6 +499,7 @@ class HermesApp extends StatefulWidget {
     this.externalSessionLookupForTesting,
     this.runDetailBuilderForTesting,
     this.missionControlBarrierForTesting,
+    this.useDeviceLocaleForTesting = false,
     super.key,
   });
 
@@ -517,13 +527,9 @@ class HermesApp extends StatefulWidget {
     await prefs.setString(AppFonts.prefKey, id);
   }
 
-  /// Id del idioma activo (`system`, `es`, `en`). Por defecto, el del sistema.
+  /// Returns the supported UI language, including for old installations.
   static String getLocaleId(SharedPreferences prefs) {
-    return prefs.getString(AppLocales.prefKey) ?? AppLocales.defaultId;
-  }
-
-  static Future<void> setLocaleId(SharedPreferences prefs, String id) async {
-    await prefs.setString(AppLocales.prefKey, id);
+    return AppLocales.byId(prefs.getString(AppLocales.prefKey)).id;
   }
 }
 
@@ -562,12 +568,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
   /// vía `context.findAncestorStateOfType<HermesAppState>()?.fontId`.
   late final ValueNotifier<String> fontId;
 
-  /// Id del idioma activo (selector de Ajustes). Reactivo: cambiarlo reconstruye
-  /// el [MaterialApp] con el nuevo `locale` sin reiniciar la app.
-  late final ValueNotifier<String> localeId;
-
-  /// Navigator raíz: el gate de App Lock presenta la pantalla de bloqueo como
-  /// ruta sobre este Navigator (no en un Overlay casero).
+  /// Root navigator used by App Lock to present its blocking route.
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final AppNavigationIntentFence _appNavigationFence =
       AppNavigationIntentFence();
@@ -674,9 +675,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
     try {
       await homeWidgetPublisher.update(transform);
     } catch (error) {
-      debugPrint(
-        '[home-widget] publicación no disponible (${error.runtimeType})',
-      );
+      debugPrint('[home-widget] publishing unavailable (${error.runtimeType})');
     }
   }
 
@@ -1153,7 +1152,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
       unawaited(refreshThemeProfiles(force: true));
     }
     fontId = ValueNotifier(HermesApp.getFontId(widget.connManager.prefs));
-    localeId = ValueNotifier(HermesApp.getLocaleId(widget.connManager.prefs));
+
     loadHeaderTitle(widget.connManager.prefs);
     _showOnboarding =
         widget.connManager.prefs.getBool('onboarding_done') != true;
@@ -1948,7 +1947,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
       }
     } catch (error) {
       debugPrint(
-        'main: acceso Nueva conversación no disponible '
+        'main: New conversation shortcut unavailable '
         '(${error.runtimeType})',
       );
     }
@@ -2176,13 +2175,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
     fontId.value = id;
   }
 
-  Future<void> setLocaleId(String id) async {
-    await HermesApp.setLocaleId(widget.connManager.prefs, id);
-    localeId.value = id;
-  }
-
-  /// Inicializa la escucha de deep links `hermes://pair` (enlace de emparejado).
-  /// Cubre el arranque en frío (getInitialLink) y la app ya abierta (stream).
+  /// Handles pairing links on cold start and while the app is open.
   Future<void> _initDeepLinks() async {
     try {
       final links = AppLinks();
@@ -2195,7 +2188,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
       );
     } catch (e) {
       // Sin deep links disponibles: el resto del onboarding sigue funcionando.
-      debugPrint('main: _initDeepLinks falló (sin deep links disponibles): $e');
+      debugPrint('main: deep link initialization failed (${e.runtimeType})');
     }
   }
 
@@ -2351,7 +2344,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
     themeId.dispose();
     themeProfiles.dispose();
     fontId.dispose();
-    localeId.dispose();
+
     voice.prepareReadAloudPlayback = null;
     voice.readAloud.removeListener(_onReadAloudRuntimeChanged);
     FlutterForegroundTask.removeTaskDataCallback(_onVoiceTaskData);
@@ -2383,87 +2376,68 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
             : AppTheme.fromProfile(custom, componentProfile: component);
         return ValueListenableBuilder<String>(
           valueListenable: fontId,
-          builder: (context, font, _) => ValueListenableBuilder<String>(
-            valueListenable: localeId,
-            builder: (context, locId, _) => MaterialApp(
-              title: 'hconsole',
-              debugShowCheckedModeBanner: false,
-              // Scroll con inercia (coasting) en toda la app: un flick sigue
-              // rodando y frena solo, en vez del frenazo seco de Material.
-              scrollBehavior: const MomentumScrollBehavior(),
-              locale: AppLocales.byId(locId).locale,
-              localizationsDelegates: Strings.localizationsDelegates,
-              supportedLocales: Strings.supportedLocales,
-              // El único idioma completo además del inglés es el español: si el
-              // sistema (o la elección manual) es español lo usamos; en cualquier
-              // otro caso caemos a inglés, nunca a un español a medias. Cubre los
-              // tres casos: elección manual 'es'/'en' y modo "Sistema" (locale
-              // nulo → llega el idioma del dispositivo).
-              localeResolutionCallback: (locale, supported) {
-                if (locale?.languageCode == 'es') return const Locale('es');
-                return const Locale('en');
-              },
-              theme: AppFonts.applyToTheme(activeTheme, AppFonts.byId(font)),
-              // Transición suave al cambiar de tema (sensación premium).
-              themeAnimationDuration: const Duration(milliseconds: 420),
-              themeAnimationCurve: Curves.easeInOutCubic,
-              navigatorKey: _navigatorKey,
-              scaffoldMessengerKey: _messengerKey,
-              navigatorObservers: [hermesRouteObserver, _appNavigationFence],
-              // El gate orquesta una ruta de bloqueo sobre el Navigator raíz: cubre
-              // también las rutas empujadas, sin Overlay casero.
-              builder: (context, navChild) => ListenableBuilder(
-                // Escala global de texto: reconstruye el MediaQuery raíz al cambiar
-                // el nivel, sin reiniciar la app. Envuelve también el AppLockGate
-                // para que la pantalla de bloqueo respete el tamaño elegido.
-                listenable: widget.fontSize,
-                builder: (context, _) => MediaQuery(
-                  data: MediaQuery.of(context).copyWith(
-                    // Composición, no reemplazo: si el usuario activó texto
-                    // grande en Ajustes del sistema (accesibilidad), esa
-                    // preferencia debe notarse aunque no toque el selector de
-                    // tamaño interno de la app. Multiplicar el factor del
-                    // sistema por el nuestro respeta ambos ajustes a la vez
-                    // (auditoría 2026-07-02, hallazgo C5b).
-                    textScaler: TextScaler.linear(
-                      MediaQuery.of(context).textScaler.scale(1.0) *
-                          widget.fontSize.scale,
-                    ),
+          builder: (context, font, _) => MaterialApp(
+            title: 'hconsole',
+            debugShowCheckedModeBanner: false,
+            // Keep scroll momentum consistent across screens.
+            scrollBehavior: const MomentumScrollBehavior(),
+            locale: widget.useDeviceLocaleForTesting ? null : AppLocales.locale,
+            localizationsDelegates: Strings.localizationsDelegates,
+            supportedLocales: widget.useDeviceLocaleForTesting
+                ? Strings.supportedLocales
+                : AppLocales.supported,
+            theme: AppFonts.applyToTheme(activeTheme, AppFonts.byId(font)),
+
+            themeAnimationDuration: const Duration(milliseconds: 420),
+            themeAnimationCurve: Curves.easeInOutCubic,
+            navigatorKey: _navigatorKey,
+            scaffoldMessengerKey: _messengerKey,
+            navigatorObservers: [hermesRouteObserver, _appNavigationFence],
+            // App Lock also covers routes pushed onto the root navigator.
+            builder: (context, navChild) => ListenableBuilder(
+              // Apply text scaling to the whole app, including App Lock.
+              listenable: widget.fontSize,
+              builder: (context, _) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  // Combine Android's accessibility scaling with the app's factor.
+                  textScaler: TextScaler.linear(
+                    MediaQuery.of(context).textScaler.scale(1.0) *
+                        widget.fontSize.scale,
                   ),
-                  child: WithForegroundTask(
-                    child: AppLockGate(
-                      lock: widget.appLock,
-                      navigatorKey: _navigatorKey,
-                      child: navChild!,
-                    ),
+                ),
+                child: WithForegroundTask(
+                  child: AppLockGate(
+                    lock: widget.appLock,
+                    navigatorKey: _navigatorKey,
+                    child: navChild!,
                   ),
                 ),
               ),
-              home: _showOnboarding
-                  ? _showSplash
-                        ? SplashScreen(onDone: _finishSplash)
-                        : OnboardingScreen(
-                            connManager: widget.connManager,
-                            onDone: _finishOnboarding,
-                          )
-                  : Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        if (_startHomeInitialLoad)
-                          HomeDashboardScreen(
-                            connManager: widget.connManager,
-                            onInitialLoadProgress: _reportStartupProgress,
-                            onInitialLoadComplete: _markHomeInitialLoadComplete,
-                          ),
-                        if (_showSplash)
-                          SplashScreen(
-                            ready: _homeInitialLoadComplete,
-                            progress: _startupProgress,
-                            onDone: _finishSplash,
-                          ),
-                      ],
-                    ),
             ),
+            home: _showOnboarding
+                ? _showSplash
+                      ? SplashScreen(onDone: _finishSplash)
+                      : OnboardingScreen(
+                          connManager: widget.connManager,
+                          onDone: _finishOnboarding,
+                        )
+                : Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (_startHomeInitialLoad)
+                        HomeDashboardScreen(
+                          connManager: widget.connManager,
+                          onInitialLoadProgress: _reportStartupProgress,
+                          onInitialLoadComplete: _markHomeInitialLoadComplete,
+                        ),
+                      if (_showSplash)
+                        SplashScreen(
+                          ready: _homeInitialLoadComplete,
+                          progress: _startupProgress,
+                          onDone: _finishSplash,
+                        ),
+                    ],
+                  ),
           ),
         );
       },

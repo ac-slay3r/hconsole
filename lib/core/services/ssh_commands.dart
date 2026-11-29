@@ -48,7 +48,7 @@ class SshCommandsStore {
           .toList();
       return list;
     } catch (e) {
-      debugPrint('[ssh] excepción silenciada (se continúa sin propagar): $e');
+      debugPrint('[ssh] ignored exception: $e');
       return List.of(defaults);
     }
   }

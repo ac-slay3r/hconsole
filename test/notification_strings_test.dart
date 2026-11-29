@@ -1,5 +1,8 @@
+import 'dart:ui' show Locale;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/services/notifications/notification_strings.dart';
+import 'package:hermes_android/core/services/notifications/rich_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -97,11 +100,27 @@ void main() {
       expect(en.replyReadyBody, 'Reply ready. Tap to open.');
     });
 
-    test('of() resuelve el idioma desde app_locale', () async {
-      SharedPreferences.setMockInitialValues({'app_locale': 'es'});
-      expect(NotifL10n.of(await SharedPreferences.getInstance()).es, isTrue);
-      SharedPreferences.setMockInitialValues({'app_locale': 'en'});
-      expect(NotifL10n.of(await SharedPreferences.getInstance()).es, isFalse);
+    testWidgets('notification copy ignores legacy preferences and device locale', (
+      tester,
+    ) async {
+      final dispatcher = tester.platformDispatcher;
+      dispatcher.localeTestValue = const Locale('es', 'MX');
+      addTearDown(dispatcher.clearLocaleTestValue);
+
+      for (final preference in ['es', 'system', 'en', null]) {
+        SharedPreferences.setMockInitialValues({
+          if (preference != null) 'app_locale': preference,
+        });
+        final copy = NotifL10n.of(await SharedPreferences.getInstance());
+        expect(copy.chApprovals, 'Approvals', reason: 'app_locale=$preference');
+        expect(copy.voicePause, 'Pause');
+        expect(copy.actRetry, 'Retry');
+        expect(copy.replyTitle('Revisión'), 'Hermes replied in Revisión');
+        expect(
+          copy.botFinished('Águila', 'Ya está listo.'),
+          'Águila finished · Ya está listo.',
+        );
+      }
     });
   });
 }
