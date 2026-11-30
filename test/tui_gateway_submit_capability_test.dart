@@ -8,6 +8,7 @@ import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/compression_dispatcher.dart';
 import 'package:hermes_android/core/models/desktop_compression_outcome.dart';
+import 'package:hermes_android/core/models/desktop_session_config.dart';
 
 import 'support/rpc_frame_helpers.dart';
 
@@ -68,7 +69,21 @@ void main() {
           final frame = jsonDecode(raw as String) as Map<String, dynamic>;
           final params = frame['params'] as Map<String, dynamic>;
           final method = frame['method'];
-          if (method == 'session.create') expect(params['source'], 'gui');
+          final supportedCreate = scenario == 'accepted'
+              ? const {
+                  'source': 'gui',
+                  'model': 'fixture-model',
+                  'provider': 'fixture-provider',
+                  'reasoning': 'high',
+                  'service_tier': 'normal',
+                }
+              : const {'source': 'gui'};
+          final invalidCreateFields = method == 'session.create'
+              ? params.keys.toSet().difference(supportedCreate.keys.toSet())
+              : <String>{};
+          if (method == 'session.create' && invalidCreateFields.isEmpty) {
+            expect(params, supportedCreate);
+          }
           if (method == 'prompt.submit') {
             sends.add(params);
             event('message.complete', {'admission_id': 'prior'}, 1);
@@ -103,8 +118,14 @@ void main() {
             jsonEncode({
               'jsonrpc': '2.0',
               'id': frame['id'],
-              if (method == 'prompt.submit' && scenario == 'shared 4001')
-                'error': {'code': 4001, 'message': 'invalid_params'}
+              if (invalidCreateFields.isNotEmpty ||
+                  (method == 'prompt.submit' && scenario == 'shared 4001'))
+                'error': {
+                  'code': 4001,
+                  'message': 'invalid_params',
+                  if (invalidCreateFields.isNotEmpty)
+                    'data': {'fields': invalidCreateFields.toList()},
+                }
               else
                 'result': result,
             }),
@@ -133,7 +154,18 @@ void main() {
         expect(sends, isEmpty);
         return;
       }
-      final session = await client.createForFirstSubmit();
+      final session = scenario == 'accepted'
+          ? await client.createForFirstSubmitConfigured(
+              config: DesktopSessionCreateConfig(
+                model: DesktopModelSelection(
+                  modelId: 'fixture-model',
+                  providerSlug: 'fixture-provider',
+                ),
+                reasoningEffort: DesktopReasoningEffort.high,
+                fastMode: DesktopFastMode.normal,
+              ),
+            )
+          : await client.createForFirstSubmit();
       await expectLater(
         client.submitPromptIdempotent(
           session.runtimeSessionId,

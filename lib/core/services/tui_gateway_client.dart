@@ -2961,7 +2961,16 @@ class TuiGatewayClient
           'Shared Gateway does not support this session creation',
         );
       }
+      // The shared owner persists the session independently of the socket.
+      // Its strict create RPC rejects the legacy lifetime and config keys.
       wire['source'] = 'gui';
+      wire.remove('close_on_disconnect');
+      if (wire.remove('reasoning_effort') case final String reasoning) {
+        wire['reasoning'] = reasoning;
+      }
+      if (wire.remove('fast') case final bool fast) {
+        wire['service_tier'] = fast ? 'fast' : 'normal';
+      }
     } else if (method == 'session.resume') {
       wire.remove('source');
     } else {

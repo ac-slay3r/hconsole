@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hermes_android/core/models/desktop_session_config.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:http/http.dart' as http;
@@ -178,7 +179,14 @@ void main() {
       await client.connect();
       expect(await client.probeNow(), isTrue);
       expect(client.usesSharedSessionAuthority, shared);
-      final session = await client.createForFirstSubmit();
+      final session = shared
+          ? await client.createForFirstSubmitConfigured(
+              config: const DesktopSessionCreateConfig(
+                reasoningEffort: DesktopReasoningEffort.high,
+                fastMode: DesktopFastMode.normal,
+              ),
+            )
+          : await client.createForFirstSubmit();
       expect(session.storedSessionId, isNotEmpty);
       final terminal = Completer<TuiGatewayEvent>();
       final subscription = client.events.listen((event) {
