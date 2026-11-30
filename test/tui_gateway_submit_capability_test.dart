@@ -3,14 +3,56 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/compression_dispatcher.dart';
 import 'package:hermes_android/core/models/desktop_compression_outcome.dart';
 import 'package:hermes_android/core/models/desktop_session_config.dart';
+import 'package:hermes_android/core/models/prepared_turn.dart';
+import 'package:hermes_android/core/services/active_chat_service.dart';
+import 'package:hermes_android/core/services/turn_outbox_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/rpc_frame_helpers.dart';
+import 'support/in_memory_compression_restore_storage.dart';
+
+class _RecordingOutbox implements TurnOutboxPersistence {
+  final writes = <PreparedTurn>[];
+  final deletes = <PreparedTurn>[];
+  bool failAcceptance = false;
+  Completer<void>? enteredAcceptance;
+  Completer<void>? releaseAcceptance;
+  bool failPreflight = false;
+  Completer<void>? enteredPreflight;
+  Completer<void>? releasePreflight;
+  @override
+  Future<void> save(PreparedTurn turn) async {
+    if (failPreflight &&
+        turn.isUnsettledSharedDelivery &&
+        turn.state == PreparedTurnState.submitting) {
+      throw StateError('secure preflight write failed');
+    }
+    if (turn.isUnsettledSharedDelivery &&
+        turn.state == PreparedTurnState.submitting &&
+        enteredPreflight != null) {
+      enteredPreflight!.complete();
+      await releasePreflight!.future;
+    }
+    if (turn.state == PreparedTurnState.accepted && enteredAcceptance != null) {
+      enteredAcceptance!.complete();
+      await releaseAcceptance!.future;
+    }
+    if (failAcceptance && turn.state == PreparedTurnState.accepted) {
+      throw StateError('secure acceptance write failed');
+    }
+    writes.add(turn);
+  }
+
+  @override
+  Future<void> delete(PreparedTurn turn) async => deletes.add(turn);
+}
 
 class _CapabilityDashboardClient extends DashboardClient {
   _CapabilityDashboardClient()
@@ -34,13 +76,57 @@ SavedConnection _connectionFor(int port) => SavedConnection(
 );
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+  SharedPreferences.setMockInitialValues({});
   for (final scenario in [
     'unadvertised',
     'wrong receipt',
     'shared 4001',
     'accepted',
+    'durable Shared receipt is saved before early terminal cleanup',
+    'cold recovery requires exact terminal receipt without resubmitting',
+    'cold recovery drains FIFO only after a nonterminal receipt becomes terminal',
+    'cold recovery binds a provisional route and drains FIFO from its canonical outbox',
+    'cold recovery reopens the provisional route after predecessor retirement before FIFO dispatch',
+    'cold recovery stale reader settles the exact compacted admission without draining twice',
+    'cold recovery stale reader cannot settle a different admission after compaction',
+    'cold recovery does not query a provisional route with a conflicting saved binding',
+    'cold recovery fences old Shared records that have no stored admission ID',
+    'cold recovery fences old Shared records even after editing to standalone',
+    'failed Shared receipt save retains the pre-ACK marker and fences sends',
+    'remount consumer never sees a held then failed ACK as durable',
+    'failed Shared preflight save admits no prompt without fencing the chat',
+    'Stop during the Shared scope save prevents wire dispatch',
+    'Stop after Shared wire dispatch retains the missing-ACK fence',
   ]) {
     test('shared admission: $scenario', () async {
+      final cold = scenario.startsWith('cold recovery');
+      final oldShared = scenario.contains('old Shared records');
+      final editedToStandalone = scenario.contains('editing to standalone');
+      final heldAck = scenario.startsWith('remount consumer');
+      final failAcceptance =
+          heldAck || scenario.startsWith('failed Shared receipt');
+      final failPreflight = scenario.startsWith('failed Shared preflight');
+      final stopDuringSave = scenario.startsWith('Stop during');
+      final stopAfterWire = scenario.startsWith('Stop after');
+      final promptOnWire = Completer<WebSocket>();
+      final durable =
+          stopDuringSave ||
+          stopAfterWire ||
+          failPreflight ||
+          failAcceptance ||
+          scenario.startsWith('durable Shared receipt');
+      var receiptReads = 0;
+      final staleReader = scenario.contains('stale reader');
+      final wrongAdmission = scenario.contains('different admission');
+      final provisional = staleReader || scenario.contains('provisional route');
+      final conflictingBinding = scenario.contains('conflicting saved binding');
+      final retiresBeforeDrain =
+          staleReader || scenario.contains('retirement before FIFO');
+      final fifo = retiresBeforeDrain || scenario.contains('drains FIFO');
+      var matchingReceipt = fifo;
+      final drained = Completer<void>();
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
       final sends = <Map<String, dynamic>>[];
@@ -62,7 +148,7 @@ void main() {
         }
 
         event('gateway.ready', {
-          'session_authority': true,
+          'session_authority': !editedToStandalone,
           'replay_epoch': 'fixture-epoch',
         });
         await for (final raw in socket) {
@@ -78,16 +164,44 @@ void main() {
                   'service_tier': 'normal',
                 }
               : const {'source': 'gui'};
-          final invalidCreateFields = method == 'session.create'
+          final invalidCreateFields = method == 'session.create' && !durable
               ? params.keys.toSet().difference(supportedCreate.keys.toSet())
               : <String>{};
-          if (method == 'session.create' && invalidCreateFields.isEmpty) {
+          if (method == 'session.create' &&
+              invalidCreateFields.isEmpty &&
+              !durable) {
             expect(params, supportedCreate);
+          }
+          if (method == 'prompt.receipt') {
+            receiptReads++;
+            expect(params, {
+              'session_id': 'fixture-session',
+              'admission_id': wrongAdmission && receiptReads == 2
+                  ? 'other-admission'
+                  : 'current',
+              'include_result': true,
+              'profile': 'default',
+            });
           }
           if (method == 'prompt.submit') {
             sends.add(params);
-            event('message.complete', {'admission_id': 'prior'}, 1);
-            event('message.complete', {'admission_id': 'current'}, 2);
+            if (stopAfterWire) {
+              promptOnWire.complete(socket);
+              continue;
+            }
+            if (fifo) {
+              event('message.complete', {
+                'admission_id': 'successor-${sends.length}',
+                'text': 'done',
+              }, sends.length);
+              if (sends.length == 2) drained.complete();
+            } else {
+              event('message.complete', {'admission_id': 'prior'}, 1);
+              event('message.complete', {
+                'admission_id': 'current',
+                'text': 'done',
+              }, 2);
+            }
           }
           final result = switch (method) {
             'gateway.capabilities' => {'per_session_exclusive_submit': true},
@@ -103,10 +217,29 @@ void main() {
             'session.create' => {
               'session_id': 'fixture-session',
               'stored_session_id': 'fixture-session',
+              if (durable) 'info': {'profile_id': 'owner'},
+            },
+            'session.resume' => {
+              'session_id': 'fixture-session',
+              'stored_session_id': 'fixture-session',
+              'info': {'profile_id': 'owner'},
+              'messages': [],
+            },
+            'prompt.receipt' => {
+              'status': fifo && !retiresBeforeDrain && receiptReads == 1
+                  ? 'started'
+                  : 'terminal',
+              if (!fifo || retiresBeforeDrain || receiptReads != 1)
+                'outcome': 'completed',
+              'admission_id': params['admission_id'],
+              'ref': {
+                'session_id': 'fixture-session',
+                'profile_id': matchingReceipt ? 'owner' : 'other-owner',
+              },
             },
             'prompt.submit' => {
               'status': 'queued',
-              'admission_id': 'current',
+              'admission_id': fifo ? 'successor-${sends.length}' : 'current',
               'ref': {
                 'session_id': 'fixture-session',
                 'profile_id': scenario == 'wrong receipt' ? 'wrong' : 'owner',
@@ -118,7 +251,10 @@ void main() {
             jsonEncode({
               'jsonrpc': '2.0',
               'id': frame['id'],
-              if (invalidCreateFields.isNotEmpty ||
+              if ((stopDuringSave || stopAfterWire) &&
+                  method == 'session.interrupt')
+                'error': {'code': 4007, 'message': 'not running'}
+              else if (invalidCreateFields.isNotEmpty ||
                   (method == 'prompt.submit' && scenario == 'shared 4001'))
                 'error': {
                   'code': 4001,
@@ -138,6 +274,491 @@ void main() {
       );
       addTearDown(client.close);
       final terminals = <TuiGatewayEvent>[];
+      if (cold) {
+        final connection = _connectionFor(server.port);
+        final chat = ActiveChat(
+          compressionRestoreStore: testCompressionRestoreStore(),
+          connection: connection,
+          sessionId: oldShared || provisional
+              ? 'mob-fixture'
+              : 'fixture-session',
+          initialStoredSessionId: provisional ? null : 'fixture-session',
+          sessionTitle: 'Fixture',
+          notifications: null,
+          onTerminal: () {},
+          desktopGateway: client,
+          storedMessageLoader: (_, _) async => const [],
+        );
+        addTearDown(chat.dispose);
+        final persisted = PreparedTurn.fromJson({
+          ...PreparedTurn(
+            connectionId: connection.id,
+            sessionId: 'mob-fixture',
+            clientTurnId: 'outbox-id',
+            createdAtMs: 1,
+            updatedAtMs: 1,
+            text: 'previous',
+            attachments: const [],
+            model: '',
+            profile: '',
+            state: PreparedTurnState.accepted,
+          ).toJson(),
+          'transport': oldShared ? 'desktop' : 'sharedDesktop',
+          if (provisional)
+            'retry_boundary': {
+              'kind': 'knownMissing',
+              'created_session_id': conflictingBinding
+                  ? 'other-session'
+                  : 'fixture-session',
+            },
+          if (!oldShared)
+            'shared_prompt': {
+              'dashboard_base': 'http://127.0.0.1:${server.port}',
+              'session_id': 'fixture-session',
+              'profile_id': 'owner',
+              'profile_selector': 'default',
+              'submission_id': 'outbox-id',
+              'admission_id': 'current',
+            },
+        });
+        if (provisional) {
+          FlutterSecureStorage.setMockInitialValues({});
+          final store = TurnOutboxStore();
+          await store.save(persisted);
+          final now = DateTime.now().millisecondsSinceEpoch;
+          for (final (index, id) in ['p-first', 'p-second'].indexed) {
+            await store.save(
+              PreparedTurn(
+                connectionId: connection.id,
+                sessionId: 'fixture-session',
+                clientTurnId: id,
+                createdAtMs: now,
+                updatedAtMs: now,
+                text: id,
+                model: '',
+                profile: 'default',
+                attachments: const [],
+                queued: true,
+                queueOrder: index,
+                queueDashboardBase: 'http://127.0.0.1:${server.port}',
+              ),
+            );
+          }
+          // A fresh reader recovers the provisional marker and the separately
+          // keyed canonical FIFO before permitting authoritative receipt reads.
+          final reader = TurnOutboxStore();
+          final restored = await chat.loadPreparedTurnsForRecovery(
+            reader,
+            profile: 'default',
+            provisional: true,
+          );
+          if (conflictingBinding) {
+            expect(chat.serverSessionId, 'mob-fixture');
+            final unresolved = await chat.reconcileAmbiguousTurn(
+              restored.single,
+              reader,
+            );
+            expect(unresolved.state, PreparedTurnState.accepted);
+            expect(chat.deliveryBlocksDispatch, isTrue);
+            expect(receiptReads, 0);
+            expect(sends, isEmpty);
+            return;
+          }
+          expect(chat.serverSessionId, 'fixture-session');
+          final predecessor = restored.singleWhere((turn) => !turn.queued);
+          expect(chat.registerSharedRecovery(predecessor, reader), isNotNull);
+          if (staleReader) {
+            final canonicalClient = TuiGatewayClient(
+              connection,
+              dashboard: _CapabilityDashboardClient(),
+            );
+            final canonical = ActiveChat(
+              compressionRestoreStore: testCompressionRestoreStore(),
+              connection: connection,
+              sessionId: 'fixture-session',
+              sessionTitle: 'Fixture',
+              notifications: null,
+              onTerminal: () {},
+              desktopGateway: canonicalClient,
+              storedMessageLoader: (_, _) async => const [],
+            );
+            addTearDown(canonical.dispose);
+            final secondReader = TurnOutboxStore();
+            final secondSnapshot = await canonical.loadPreparedTurnsForRecovery(
+              secondReader,
+              profile: 'default',
+              provisional: false,
+            );
+            final exact = secondSnapshot.singleWhere((turn) => !turn.queued);
+            final stale = wrongAdmission
+                ? exact.copyWith(
+                    sharedPrompt: exact.sharedPrompt!.admitted(
+                      'other-admission',
+                    ),
+                  )
+                : exact;
+            expect(
+              canonical.registerSharedRecovery(stale, secondReader),
+              isNotNull,
+            );
+            await canonical.restoreQueuedTurns(
+              secondSnapshot.where((turn) => turn.queued),
+              secondReader,
+            );
+            expect(
+              (await chat.reconcileAmbiguousTurn(predecessor, reader)).state,
+              PreparedTurnState.terminal,
+            );
+            expect(
+              (await secondReader.loadAllForChat(
+                connection.id,
+                'fixture-session',
+                profile: 'default',
+              )).every((turn) => turn.queued),
+              isTrue,
+            );
+            final second = await canonical.reconcileAmbiguousTurn(
+              stale,
+              secondReader,
+            );
+            expect(receiptReads, 2);
+            expect(
+              second.state,
+              wrongAdmission
+                  ? PreparedTurnState.accepted
+                  : PreparedTurnState.terminal,
+            );
+            expect(canonical.deliveryBlocksDispatch, wrongAdmission);
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(
+              sends,
+              isEmpty,
+              reason: 'the losing settlement must not wake its duplicate FIFO',
+            );
+            await chat.restoreQueuedTurns(
+              restored.where((turn) => turn.queued),
+              reader,
+            );
+            await drained.future.timeout(const Duration(seconds: 3));
+            expect(sends.map((wire) => wire['submission_id']), [
+              'p-first',
+              'p-second',
+            ]);
+            return;
+          }
+          if (retiresBeforeDrain) {
+            final settled = await chat.reconcileAmbiguousTurn(
+              predecessor,
+              reader,
+            );
+            expect(settled.state, PreparedTurnState.terminal);
+            expect(sends, isEmpty);
+            expect(receiptReads, 1);
+            // A previous pairing may share the local profile and canonical ID.
+            await store.save(
+              PreparedTurn(
+                connectionId: connection.id,
+                sessionId: 'fixture-session',
+                clientTurnId: 'foreign',
+                createdAtMs: now,
+                updatedAtMs: now,
+                text: 'foreign',
+                model: '',
+                profile: 'default',
+                attachments: const [],
+                queued: true,
+                queueOrder: 8,
+                queueDashboardBase: 'https://different-dashboard.example',
+              ),
+            );
+            // Simulate death after retirement, before any queue is restored or sent.
+            chat.dispose();
+            await client.close();
+            final replacement = TuiGatewayClient(
+              connection,
+              dashboard: _CapabilityDashboardClient(),
+            );
+            final reopened = ActiveChat(
+              compressionRestoreStore: testCompressionRestoreStore(),
+              connection: connection,
+              sessionId: 'mob-fixture',
+              sessionTitle: 'Fixture',
+              notifications: null,
+              onTerminal: () {},
+              desktopGateway: replacement,
+              storedMessageLoader: (_, _) async => const [],
+            );
+            addTearDown(reopened.dispose);
+            final coldReader = TurnOutboxStore();
+            final afterDeath = await reopened.loadPreparedTurnsForRecovery(
+              coldReader,
+              profile: 'default',
+              provisional: true,
+            );
+            expect(afterDeath.map((turn) => turn.clientTurnId), [
+              'p-first',
+              'p-second',
+            ]);
+            expect(reopened.serverSessionId, 'fixture-session');
+            expect(sends, isEmpty);
+            await reopened.restoreQueuedTurns(afterDeath, coldReader);
+            await drained.future.timeout(const Duration(seconds: 3));
+            expect(sends.map((wire) => wire['submission_id']), [
+              'p-first',
+              'p-second',
+            ]);
+            return;
+          }
+          await chat.restoreQueuedTurns(
+            restored.where((turn) => turn.queued),
+            reader,
+          );
+          final first = await chat.reconcileAmbiguousTurn(predecessor, reader);
+          expect(first.state, PreparedTurnState.accepted);
+          expect(receiptReads, 1);
+          expect(sends, isEmpty);
+          expect(chat.queuedMessages, ['p-first', 'p-second']);
+          await drained.future.timeout(const Duration(seconds: 3));
+          expect(sends.map((wire) => wire['submission_id']), [
+            'p-first',
+            'p-second',
+          ]);
+          return;
+        }
+        final store = _RecordingOutbox();
+        final recovery = chat.reconcileAmbiguousTurn(persisted, store);
+        expect(chat.awaitingDurableTurnRecovery, isTrue);
+        expect(
+          await chat.send(fullText: 'next', model: '', history: const []),
+          isFalse,
+        );
+        expect((await recovery).state, PreparedTurnState.accepted);
+        if (oldShared) {
+          expect(
+            await chat.composerTurnDeliveredPerTranscript(persisted),
+            isFalse,
+          );
+          await chat.reconcileAfterResume();
+          expect(receiptReads, 0);
+          expect(store.deletes, isEmpty);
+          expect(chat.awaitingDurableTurnRecovery, isTrue);
+          expect(sends, isEmpty);
+          return;
+        }
+        expect(receiptReads, 1);
+        if (provisional) expect(chat.serverSessionId, 'fixture-session');
+        expect(store.deletes, isEmpty);
+        expect(chat.awaitingDurableTurnRecovery, isTrue);
+        if (fifo) {
+          final now = DateTime.now().millisecondsSinceEpoch;
+          for (final id in ['first-follow-up', 'second-follow-up']) {
+            expect(
+              await chat.enqueuePreparedTurn(
+                ActiveTurnDelivery(
+                  prepared: PreparedTurn(
+                    connectionId: connection.id,
+                    sessionId: 'fixture-session',
+                    clientTurnId: id,
+                    createdAtMs: now,
+                    updatedAtMs: now,
+                    text: id,
+                    attachments: const [],
+                    model: '',
+                    profile: 'default',
+                    queued: true,
+                  ),
+                  store: store,
+                ),
+              ),
+              isTrue,
+            );
+          }
+          expect(sends, isEmpty);
+          expect(chat.queuedMessages, ['first-follow-up', 'second-follow-up']);
+          expect(
+            store.writes
+                .where((turn) => turn.queued)
+                .map((turn) => turn.toJson()['queue_dashboard_base']),
+            everyElement('http://127.0.0.1:${server.port}'),
+          );
+          await drained.future.timeout(const Duration(seconds: 3));
+          expect(sends.map((wire) => wire['submission_id']), [
+            'first-follow-up',
+            'second-follow-up',
+          ]);
+          expect(store.deletes.first.clientTurnId, 'outbox-id');
+          return;
+        }
+        matchingReceipt = true;
+        await chat.reconcileAfterResume();
+        expect(receiptReads, 2);
+        expect(store.deletes.single.state, PreparedTurnState.terminal);
+        expect(chat.awaitingDurableTurnRecovery, isFalse);
+        expect(sends, isEmpty);
+        return;
+      }
+      if (durable) {
+        final connection = _connectionFor(server.port);
+        final store = _RecordingOutbox()
+          ..failAcceptance = failAcceptance
+          ..failPreflight = failPreflight;
+        if (heldAck) {
+          store.enteredAcceptance = Completer<void>();
+          store.releaseAcceptance = Completer<void>();
+        }
+        if (stopDuringSave) {
+          store.enteredPreflight = Completer<void>();
+          store.releasePreflight = Completer<void>();
+        }
+        final chat = ActiveChat(
+          compressionRestoreStore: testCompressionRestoreStore(),
+          connection: connection,
+          sessionId: 'mob-fixture',
+          sessionTitle: 'Fixture',
+          notifications: null,
+          onTerminal: () {},
+          desktopGateway: client,
+          storedMessageLoader: (_, _) async => const [],
+        );
+        addTearDown(chat.dispose);
+        final delivery = ActiveTurnDelivery(
+          prepared: PreparedTurn(
+            connectionId: connection.id,
+            sessionId: 'mob-fixture',
+            clientTurnId: 'outbox-id',
+            createdAtMs: 1,
+            updatedAtMs: 1,
+            text: 'hello',
+            attachments: const [],
+            model: '',
+            profile: '',
+          ),
+          store: store,
+        );
+        final submitting = chat.send(
+          fullText: 'hello',
+          model: '',
+          history: const [],
+          delivery: delivery,
+        );
+        if (stopDuringSave) {
+          await store.enteredPreflight!.future.timeout(
+            const Duration(seconds: 3),
+          );
+          await chat.cancel().timeout(const Duration(seconds: 3));
+          store.releasePreflight!.complete();
+          expect(await submitting, isFalse);
+          expect(sends, isEmpty);
+          expect(
+            store.writes.last.state,
+            PreparedTurnState.failedBeforeAcceptance,
+          );
+          expect(chat.deliveryBlocksDispatch, isFalse);
+          return;
+        }
+        if (stopAfterWire) {
+          final socket = await promptOnWire.future.timeout(
+            const Duration(seconds: 3),
+          );
+          final fencedAtWire = chat.deliveryBlocksDispatch;
+          await chat.cancel().timeout(const Duration(seconds: 3));
+          await socket.close();
+          expect(await submitting, isFalse);
+          expect(fencedAtWire, isTrue);
+          expect(chat.deliveryBlocksDispatch, isTrue);
+          expect(
+            await chat.send(fullText: 'later', model: '', history: const []),
+            isFalse,
+          );
+          expect(sends, hasLength(1));
+          expect(store.writes.last.isUnsettledSharedDelivery, isTrue);
+          return;
+        }
+        if (heldAck) {
+          await store.enteredAcceptance!.future.timeout(
+            const Duration(seconds: 3),
+          );
+          final remountSeesDurableAck =
+              chat.activeTurnDelivery!.hasDurableSharedAcceptance;
+          store.releaseAcceptance!.complete();
+          expect(await submitting, isTrue);
+          expect(remountSeesDurableAck, isFalse);
+          expect(chat.activeTurnDelivery!.hasDurableSharedAcceptance, isFalse);
+          expect(store.writes.last.state, PreparedTurnState.submitting);
+          return;
+        }
+        final accepted = await submitting;
+        if (failPreflight) {
+          expect(accepted, isFalse);
+          expect(sends, isEmpty);
+          expect(chat.awaitingDurableTurnRecovery, isFalse);
+          expect(
+            store.writes.last.state,
+            PreparedTurnState.failedBeforeAcceptance,
+          );
+          return;
+        }
+        expect(accepted, isTrue);
+        expect(sends, hasLength(1));
+        if (failAcceptance) {
+          await Future<void>.delayed(Duration.zero);
+          expect(store.deletes, isEmpty);
+          expect(store.writes.last.state, PreparedTurnState.submitting);
+          expect(chat.awaitingDurableTurnRecovery, isTrue);
+          expect(
+            await chat.send(fullText: 'next', model: '', history: const []),
+            isFalse,
+          );
+          expect(sends, hasLength(1));
+          store.failAcceptance = false;
+          matchingReceipt = true;
+          await chat.reconcileAfterResume();
+          expect(
+            store.writes.where(
+              (turn) => turn.state == PreparedTurnState.accepted,
+            ),
+            hasLength(1),
+          );
+          expect(store.deletes.single.state, PreparedTurnState.terminal);
+          expect(chat.awaitingDurableTurnRecovery, isFalse);
+          return;
+        }
+        final acceptedRecord = store.writes
+            .where((turn) => turn.state == PreparedTurnState.accepted)
+            .single;
+        expect(
+          PreparedTurn.fromJson(
+            acceptedRecord.toJson(),
+          ).toJson()['shared_prompt'],
+          {
+            'dashboard_base': 'http://127.0.0.1:${server.port}',
+            'session_id': 'fixture-session',
+            'profile_id': 'owner',
+            'profile_selector': 'default',
+            'submission_id': 'outbox-id',
+            'admission_id': 'current',
+          },
+        );
+        final preflight = store.writes
+            .where((turn) => turn.state == PreparedTurnState.submitting)
+            .last;
+        expect(
+          (preflight.toJson()['shared_prompt'] as Map)['submission_id'],
+          'outbox-id',
+        );
+        expect(
+          (preflight.toJson()['shared_prompt'] as Map).containsKey(
+            'admission_id',
+          ),
+          isFalse,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          store.deletes.single.toJson()['shared_prompt'],
+          acceptedRecord.toJson()['shared_prompt'],
+        );
+        return;
+      }
       final firstTerminal = Completer<void>();
       final events = client.events
           .where((e) => e.type == 'message.complete')

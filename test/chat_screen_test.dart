@@ -17987,6 +17987,207 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'reopen hides an unconfirmed linked draft without clearing storage',
+    (tester) async {
+      final connection = _remoteConn('linked-shared-draft');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final marker = PreparedTurn(
+        connectionId: connection.id,
+        sessionId: 'sess-test',
+        clientTurnId: 'hidden-draft',
+        createdAtMs: now,
+        updatedAtMs: now,
+        text: 'do not resend this',
+        attachments: const [],
+        model: '',
+        profile: 'default',
+        state: PreparedTurnState.ambiguous,
+        transport: PreparedTurnTransport.sharedDesktop,
+      );
+      secureStore['chat_turn_outbox_v1'] = jsonEncode({
+        marker.storageId: marker.toJson(),
+      });
+      final key = ChatDraftStore.keyForTesting(
+        connection.id,
+        'sess-test',
+        profile: 'default',
+      );
+      secureStore[key] = jsonEncode({
+        'savedAt': now,
+        'text': marker.text,
+        'attachments': [],
+        'preparedTurnClientTurnId': marker.clientTurnId,
+      });
+      await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: _SubmissionGateway(),
+      );
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller?.text,
+        isEmpty,
+      );
+      expect(secureStore[key], isNotNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(secureStore[key], isNotNull);
+    },
+  );
+
+  testWidgets(
+    'Shared no-ACK recovery rejects an unsupported attachment before enqueue',
+    (tester) async {
+      mockCompanionStorage();
+      final directory = Directory.systemTemp.createTempSync('shared-followup-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/fixture.txt')
+        ..writeAsStringSync('local fixture');
+      final attachment = AttachmentDraft(
+        localId: 'shared-follow-up-file',
+        type: AttachmentType.document,
+        name: 'fixture.txt',
+        mimeType: 'text/plain',
+        sizeBytes: file.lengthSync(),
+        localPath: file.path,
+      );
+      final connection = _remoteConn('conn-shared-no-ack');
+      final gateway = _SubmissionGateway();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final previous = PreparedTurn(
+        connectionId: connection.id,
+        sessionId: 'sess-test',
+        clientTurnId: 'lost-ack-predecessor',
+        createdAtMs: now,
+        updatedAtMs: now,
+        text: 'Previous message, not a draft',
+        attachments: const [],
+        model: '',
+        profile: 'default',
+        state: PreparedTurnState.ambiguous,
+        transport: PreparedTurnTransport.sharedDesktop,
+      );
+      secureStore['chat_turn_outbox_v1'] = jsonEncode({
+        previous.storageId: previous.toJson(),
+      });
+      secureStore[ChatDraftStore.keyForTesting(
+        connection.id,
+        'sess-test',
+        profile: 'default',
+      )] = jsonEncode({
+        'savedAt': now,
+        'text': 'A different draft',
+        'attachments': [attachment.toJson()],
+      });
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: gateway,
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      final field = find.byType(TextField);
+      expect(
+        tester.widget<TextField>(field).controller?.text,
+        'A different draft',
+      );
+      expect(find.text('Delivery unconfirmed'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('attachment-card-shared-follow-up-file')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(chat.queuedEntries, isEmpty);
+      expect(
+        tester.widget<TextField>(field).controller?.text,
+        'A different draft',
+      );
+      expect(
+        find.byKey(const ValueKey('attachment-card-shared-follow-up-file')),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Attachments are not supported for Shared Gateway'),
+        findsOneWidget,
+      );
+      expect(
+        await chat.resolveAmbiguousRetryFromTranscript(previous),
+        AmbiguousRetryEvidence.unknown,
+      );
+      expect(gateway.submissions, isEmpty);
+      final stored = jsonDecode(secureStore['chat_turn_outbox_v1']!) as Map;
+      expect(stored.keys, [previous.storageId]);
+    },
+  );
+
+  testWidgets(
+    'unconfirmed predecessor queues a follow-up only after durable save',
+    (tester) async {
+      final gateway = _SubmissionGateway();
+      final connection = _remoteConn('conn-unconfirmed-successor');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final predecessor = PreparedTurn(
+        connectionId: connection.id,
+        sessionId: 'sess-test',
+        clientTurnId: 'unknown-predecessor',
+        createdAtMs: now,
+        updatedAtMs: now,
+        text: 'Previous message',
+        attachments: const [],
+        model: 'hermes-agent',
+        profile: '',
+        transport: PreparedTurnTransport.rest,
+        state: PreparedTurnState.ambiguous,
+        restoresComposer: false,
+      );
+      secureStore['chat_turn_outbox_v1'] = jsonEncode({
+        predecessor.storageId: predecessor.toJson(),
+      });
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: gateway,
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(chat.awaitingDurableTurnRecovery, isTrue);
+
+      final field = find.byType(TextField);
+      final send = find.byKey(const ValueKey('send'));
+      const next = 'Follow-up stays on this device';
+      await tester.enterText(field, next);
+      await tester.pump(const Duration(milliseconds: 400));
+      failOutboxWrites = true;
+      await tester.tap(send);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.widget<TextField>(field).controller?.text, next);
+      expect(chat.queuedMessages, isEmpty);
+      expect(gateway.submissions, isEmpty);
+
+      failOutboxWrites = false;
+      await tester.tap(send);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(chat.queuedMessages, [next]);
+      expect(tester.widget<TextField>(field).controller?.text, isEmpty);
+      expect(gateway.submissions, isEmpty);
+      final stored = jsonDecode(secureStore['chat_turn_outbox_v1']!) as Map;
+      expect(stored, hasLength(2));
+      expect(
+        stored.values.singleWhere(
+          (value) => value['client_turn_id'] == predecessor.clientTurnId,
+        )['state'],
+        'ambiguous',
+      );
+      final queued = stored.values.singleWhere(
+        (value) => value['queued'] == true,
+      );
+      expect(queued['text'], next);
+      expect(queued['queue_order'], isA<int>());
+      expect(find.textContaining('Queued on this device'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('si Keystore no guarda la outbox no toca el transporte', (
     tester,
   ) async {

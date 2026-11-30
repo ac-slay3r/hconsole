@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/attachment_draft.dart';
 import '../models/prepared_turn.dart';
 import 'attachment_uploader.dart';
+import 'saved_gateway_binding.dart';
 import 'secure_storage_policy.dart';
 import 'session_deletion.dart';
 
@@ -87,7 +88,78 @@ final class _FailedPreparedTurnDiscard {
   }
 }
 
+/// Routing metadata and, for new settlements, an exact terminal witness.
+/// One encrypted commit preserves both across predecessor compaction.
+final class _SharedDraftBinding {
+  static const type = 'shared_draft_binding_v1';
+  final String connectionId, profile, draftId, canonicalId, dashboardBase;
+  final PreparedSharedPrompt? settledAdmission;
+
+  const _SharedDraftBinding(
+    this.connectionId,
+    this.profile,
+    this.draftId,
+    this.canonicalId,
+    this.dashboardBase, [
+    this.settledAdmission,
+  ]);
+
+  bool get valid =>
+      connectionId.isNotEmpty &&
+      profile.isNotEmpty &&
+      draftId.startsWith('mob-') &&
+      canonicalId.isNotEmpty &&
+      canonicalId != draftId &&
+      canonicalId == canonicalId.trim() &&
+      SavedGatewayBinding.canonicalBase(dashboardBase) == dashboardBase;
+
+  String get key =>
+      '$type:${jsonEncode([connectionId, profile, draftId, canonicalId, dashboardBase, if (settledAdmission case final admission?) admission.toJson()])}';
+
+  Map<String, Object> toJson() => {
+    'record_type': type,
+    'connection_id': connectionId,
+    'profile': profile,
+    'draft_id': draftId,
+    'canonical_id': canonicalId,
+    'dashboard_base': dashboardBase,
+    if (settledAdmission case final admission?)
+      'settled_admission': admission.toJson(),
+  };
+
+  factory _SharedDraftBinding.fromJson(Map<String, dynamic> value) {
+    String field(String key) =>
+        value[key] is String ? value[key] as String : '';
+    final admission = PreparedSharedPrompt.fromJson(value['settled_admission']);
+    if (value.containsKey('settled_admission') &&
+        (admission?.admissionId == null ||
+            admission!.sessionId != field('canonical_id') ||
+            admission.dashboardBase != field('dashboard_base'))) {
+      throw const FormatException('Invalid Shared terminal witness');
+    }
+    final result = _SharedDraftBinding(
+      field('connection_id'),
+      field('profile'),
+      field('draft_id'),
+      field('canonical_id'),
+      field('dashboard_base'),
+      admission,
+    );
+    if (!result.valid) {
+      throw const FormatException('Invalid Shared draft binding');
+    }
+    return result;
+  }
+}
+
 final class _TurnOutboxState {
+  final bindings = <String, _SharedDraftBinding>{};
+  void removeBindingsWhere(bool Function(_SharedDraftBinding) matches) {
+    final before = bindings.length;
+    bindings.removeWhere((_, binding) => matches(binding));
+    if (before != bindings.length) dirty = true;
+  }
+
   final Map<String, PreparedTurn> turns;
   final Map<String, _FailedPreparedTurnDiscard> discards;
   final Set<String> retiredDiscardIdentities;
@@ -494,6 +566,16 @@ class TurnOutboxStore
         }
         try {
           final value = Map<String, dynamic>.from(entry.value as Map);
+          if (value['record_type'] == _SharedDraftBinding.type) {
+            final binding = _SharedDraftBinding.fromJson(value);
+            if (entry.key != binding.key) {
+              throw const FormatException(
+                'Invalid Shared draft binding identity',
+              );
+            }
+            state.bindings[binding.key] = binding;
+            continue;
+          }
           if (entry.key.startsWith(_discardStoragePrefix) ||
               value.containsKey('record_type')) {
             final discard = _FailedPreparedTurnDiscard.fromJson(value);
@@ -552,7 +634,9 @@ class TurnOutboxStore
   }
 
   Future<void> _writeState(_TurnOutboxState state) async {
-    if (state.turns.isEmpty && state.discards.isEmpty) {
+    if (state.turns.isEmpty &&
+        state.discards.isEmpty &&
+        state.bindings.isEmpty) {
       await _secure.delete(key: _storageKey);
       return;
     }
@@ -563,14 +647,62 @@ class TurnOutboxStore
           entry.key: entry.value.toJson(),
         for (final discard in state.discards.values)
           _discardStorageKey(discard.identity): discard.toJson(),
+        for (final binding in state.bindings.values)
+          binding.key: binding.toJson(),
       }),
     );
     state.dirty = false;
   }
 
   @override
-  Future<void> save(PreparedTurn turn) {
+  Future<void> save(PreparedTurn turn) => _save(turn);
+
+  /// True only for the writer which first committed terminal settlement.
+  /// False requires a persisted witness for this exact turn and admission.
+  Future<bool> commitSharedTerminal(PreparedTurn turn) async {
+    if (turn.transport != PreparedTurnTransport.sharedDesktop ||
+        turn.state != PreparedTurnState.terminal) {
+      throw ArgumentError('Expected a Shared terminal turn');
+    }
+    var alreadyCommitted = false;
+    await _save(turn, onAlreadyCommitted: () => alreadyCommitted = true);
+    return !alreadyCommitted;
+  }
+
+  static _SharedDraftBinding? _bindingForTerminal(PreparedTurn turn) {
+    final receipt = turn.sharedPrompt;
+    if (turn.transport != PreparedTurnTransport.sharedDesktop ||
+        turn.state != PreparedTurnState.terminal ||
+        receipt == null ||
+        receipt.admissionId == null ||
+        receipt.submissionId != turn.clientTurnId ||
+        turn.retryBoundary?.createdSessionId != receipt.sessionId ||
+        _profileOwner(receipt.profileSelector ?? '') != turn.profile) {
+      return null;
+    }
+    final binding = _SharedDraftBinding(
+      turn.connectionId,
+      turn.profile,
+      turn.sessionId,
+      receipt.sessionId,
+      receipt.dashboardBase,
+      receipt,
+    );
+    return binding.valid ? binding : null;
+  }
+
+  Future<void> _save(PreparedTurn turn, {void Function()? onAlreadyCommitted}) {
     final normalized = _normalizedTurn(turn);
+    final binding = _bindingForTerminal(normalized);
+    // Shared dispatch and settlement treat successful completion as proof of a
+    // durable write, not permission to silently abandon a stale operation.
+    final mustCommit =
+        normalized.transport == PreparedTurnTransport.sharedDesktop ||
+        normalized.queueDashboardBase != null;
+    void rejectSkippedWrite() {
+      if (mustCommit) throw StateError('Shared outbox write did not commit');
+    }
+
     final scope = _mutationScope(
       normalized.connectionId,
       normalized.profile,
@@ -610,37 +742,69 @@ class TurnOutboxStore
       admittedOperation: journalOperation,
       operation: () => _serialized(() async {
         LocalConversationCleanupFence.ensureOperationAllowed(journalOperation);
-        if (_currentMutationGeneration(scope) != admittedGeneration) return;
-        final state = await _readState();
+        if (binding == null &&
+            _currentMutationGeneration(scope) != admittedGeneration) {
+          rejectSkippedWrite();
+          return;
+        }
+        final state = await _readState(failOnCorruption: mustCommit);
         LocalConversationCleanupFence.ensureOperationAllowed(journalOperation);
+        final previous = state.turns[normalized.storageId];
+        // Compaction may have advanced the generation. An exact witness can
+        // settle that stale reader, but never overwrite another live record.
+        if (binding != null &&
+            state.bindings.containsKey(binding.key) &&
+            (previous == null ||
+                (previous.state == PreparedTurnState.terminal &&
+                    _bindingForTerminal(previous)?.key == binding.key))) {
+          onAlreadyCommitted?.call();
+          return;
+        }
+        if (mustCommit &&
+            _currentMutationGeneration(scope) != admittedGeneration) {
+          rejectSkippedWrite();
+          return;
+        }
         // El tombstone es la autoridad del descarte, no una optimización de
         // delete. Un callback P0 que se admite después del descarte ve aquí
         // la identidad exacta y queda en no-op; un clientTurnId nuevo sí entra.
         if (state.discards.containsKey(normalized.storageId) ||
             state.retiredDiscardIdentities.contains(normalized.storageId)) {
+          rejectSkippedWrite();
           if (state.dirty) await _writeState(state);
           return;
         }
-        final previous = state.turns[normalized.storageId];
         final preparing =
             normalized.state == PreparedTurnState.prepared &&
-            (!normalized.queued || previous?.isUnsettledRestDelivery == true);
+            (!normalized.queued || previous?.requiresReceiptToSettle == true);
         final submitting = normalized.state == PreparedTurnState.submitting;
         if ((preparing || submitting) &&
             state.turns.values.any((pending) {
-              if (!pending.isUnsettledRestDelivery ||
+              if (!pending.requiresReceiptToSettle ||
                   pending.connectionId != normalized.connectionId ||
                   pending.profile != normalized.profile ||
-                  pending.sessionId != normalized.sessionId) {
+                  (pending.sessionId != normalized.sessionId &&
+                      pending.sharedPrompt?.sessionId !=
+                          normalized.sessionId)) {
                 return false;
               }
-              // Attachment progress may update the already-submitting REST turn.
+              // Attachment progress may update the same submitting record.
               return !(submitting &&
                   pending.storageId == normalized.storageId &&
                   pending.state == PreparedTurnState.submitting &&
-                  normalized.transport == PreparedTurnTransport.rest);
+                  normalized.transport == pending.transport);
             })) {
-          throw StateError('REST execution is unresolved');
+          throw StateError('Previous delivery is unresolved');
+        }
+        if (binding != null) {
+          if (previous?.isUnsettledSharedDelivery != true ||
+              jsonEncode(previous!.sharedPrompt?.toJson()) !=
+                  jsonEncode(binding.settledAdmission!.toJson())) {
+            throw StateError(
+              'Shared draft settlement requires its saved admission',
+            );
+          }
+          state.bindings[binding.key] = binding;
         }
         state.turns[normalized.storageId] = normalized;
         final committed = await LocalConversationCleanupFence.commitEffect(
@@ -648,7 +812,9 @@ class TurnOutboxStore
           resource: resource,
           mutation: () => _writeState(state),
         );
-        if (committed && previous != null) {
+        if (!committed) {
+          rejectSkippedWrite();
+        } else if (previous != null) {
           await _cleanupUnowned(previous.attachments);
         }
       }),
@@ -661,10 +827,29 @@ class TurnOutboxStore
     );
   }
 
+  Future<Set<String>> loadSharedDraftBindings({
+    required String connectionId,
+    required String profile,
+    required String draftId,
+    required String dashboardBase,
+  }) => _serialized(() async {
+    final state = await _readState(failOnCorruption: true);
+    return {
+      for (final binding in state.bindings.values)
+        if (binding.connectionId == connectionId &&
+            binding.profile == _profileOwner(profile) &&
+            binding.draftId == draftId &&
+            binding.dashboardBase == dashboardBase)
+          binding.canonicalId,
+    };
+  });
+
   Future<List<PreparedTurn>> loadAllForChat(
     String connectionId,
     String sessionId, {
     String? profile,
+    String? storedSessionId,
+    String? storedDashboardBase,
   }) => _serialized(() async {
     if (profile == null) {
       throw StateError('A canonical profile is required for outbox recovery');
@@ -682,8 +867,22 @@ class TurnOutboxStore
         changed = true;
         continue;
       }
+      final canonicalId = storedSessionId ?? sessionId;
+      final exactSharedAlias =
+          (turn.isUnsettledSharedDelivery ||
+              turn.isUnsettledLegacyDesktopDelivery) &&
+          (turn.sharedPrompt?.sessionId == canonicalId ||
+              turn.retryBoundary?.createdSessionId == canonicalId);
+      final exactQueuedAlias =
+          turn.queued &&
+          turn.queueDashboardBase != null &&
+          (storedDashboardBase == null ||
+              turn.queueDashboardBase == storedDashboardBase) &&
+          turn.sessionId == canonicalId;
       if (turn.connectionId != connectionId ||
-          turn.sessionId != sessionId ||
+          (turn.sessionId != sessionId &&
+              !exactSharedAlias &&
+              !exactQueuedAlias) ||
           _profileOwner(turn.profile) != _profileOwner(profile)) {
         continue;
       }
@@ -779,8 +978,8 @@ class TurnOutboxStore
       if (!left.queued && !right.queued) {
         // The composer restores the last non-queued record. A newer draft
         // must not hide an earlier run with unproven execution.
-        if (left.isUnsettledRestDelivery != right.isUnsettledRestDelivery) {
-          return left.isUnsettledRestDelivery ? 1 : -1;
+        if (left.requiresReceiptToSettle != right.requiresReceiptToSettle) {
+          return left.requiresReceiptToSettle ? 1 : -1;
         }
         final byCreated = left.createdAtMs.compareTo(right.createdAtMs);
         return byCreated != 0
@@ -905,25 +1104,25 @@ class TurnOutboxStore
 
   @override
   Future<void> delete(PreparedTurn turn) {
-    if (turn.isUnsettledRestDelivery) {
-      return Future<void>.error(StateError('REST execution is unresolved'));
+    if (turn.requiresReceiptToSettle) {
+      return Future<void>.error(StateError('Previous delivery is unresolved'));
     }
     final normalized = _normalizedTurn(turn);
-    _advanceMutationGeneration(
-      _mutationScope(
-        normalized.connectionId,
-        normalized.profile,
-        normalized.sessionId,
-        normalized.clientTurnId,
-      ),
-    );
     return _serialized(() async {
       final state = await _readState();
       // A stale draft may be passed by composer cleanup after an ACK storage
       // failure. Keep even the pre-ACK marker until a terminal is persisted.
-      if (state.turns[normalized.storageId]?.isUnsettledRestDelivery == true) {
-        throw StateError('REST execution is unresolved');
+      if (state.turns[normalized.storageId]?.requiresReceiptToSettle == true) {
+        throw StateError('Previous delivery is unresolved');
       }
+      _advanceMutationGeneration(
+        _mutationScope(
+          normalized.connectionId,
+          normalized.profile,
+          normalized.sessionId,
+          normalized.clientTurnId,
+        ),
+      );
       final removed = state.turns.remove(normalized.storageId);
       if (removed != null) {
         await _writeState(state);
@@ -1039,6 +1238,13 @@ class TurnOutboxStore
             discard.sessionId == sessionId &&
             (profile == null || discard.profile == _profileOwner(profile)),
       );
+      state.removeBindingsWhere(
+        (binding) =>
+            binding.connectionId == connectionId &&
+            (binding.draftId == sessionId ||
+                binding.canonicalId == sessionId) &&
+            (profile == null || binding.profile == _profileOwner(profile)),
+      );
       if (turns.length != before ||
           state.discards.length != discardsBefore ||
           state.dirty) {
@@ -1071,6 +1277,10 @@ class TurnOutboxStore
           (_, discard) =>
               discard.connectionId == connectionId && discard.profile == owner,
         );
+        state.removeBindingsWhere(
+          (binding) =>
+              binding.connectionId == connectionId && binding.profile == owner,
+        );
         if (turns.length != before ||
             state.discards.length != discardsBefore ||
             state.dirty) {
@@ -1098,6 +1308,9 @@ class TurnOutboxStore
           final discardsBefore = state.discards.length;
           state.discards.removeWhere(
             (_, discard) => discard.connectionId == connectionId,
+          );
+          state.removeBindingsWhere(
+            (binding) => binding.connectionId == connectionId,
           );
           if (turns.length != before ||
               state.discards.length != discardsBefore ||

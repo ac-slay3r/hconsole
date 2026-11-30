@@ -35,6 +35,7 @@ import '../models/desktop_session_config.dart';
 import '../models/desktop_session_snapshot.dart';
 import '../models/interactive_prompt.dart';
 import '../models/hosted_groups.dart';
+import '../models/prepared_turn.dart';
 import '../models/profile_pet.dart';
 import '../models/session_activity_history.dart';
 import 'capability_payload_sanitizer.dart';
@@ -45,6 +46,7 @@ import 'json_rpc_wire.dart';
 import 'recovery_proof.dart';
 import 'replay_batch_proof.dart';
 import 'replay_coordinator.dart';
+import 'saved_gateway_binding.dart';
 import '../utils/transport_privacy.dart';
 
 class TuiGatewayRpcError implements Exception {
@@ -1474,12 +1476,31 @@ class TuiGatewayClient
   final _sharedSessions = <String, ({String? selector, String profileId})>{};
   final _sharedPromptBySession = <String, _SharedPromptAttempt>{};
   static final _sharedSubmissionZoneKey = Object();
+  static final _sharedPersistenceZoneKey = Object();
+
+  String? get sharedDashboardBase =>
+      SavedGatewayBinding.canonicalBase(_connection.effectiveDashboardUrl);
 
   /// Use the outbox identity without treating it as a Desktop idempotency ACK.
   static Future<void> withSharedSubmissionIdentity(
     String submissionId,
-    Future<void> Function() send,
-  ) => runZoned(send, zoneValues: {_sharedSubmissionZoneKey: submissionId});
+    Future<void> Function() send, {
+    Future<bool> Function(PreparedSharedPrompt)? beforeSubmit,
+    bool Function()? canDispatch,
+    Future<void> Function()? onNotDispatched,
+    Future<void> Function(PreparedSharedPrompt)? onAdmission,
+  }) => runZoned(
+    send,
+    zoneValues: {
+      _sharedSubmissionZoneKey: submissionId,
+      _sharedPersistenceZoneKey: (
+        beforeSubmit: beforeSubmit,
+        canDispatch: canDispatch,
+        onNotDispatched: onNotDispatched,
+        onAdmission: onAdmission,
+      ),
+    },
+  );
 
   bool matchesSharedSubmissionTerminal(
     TuiGatewayEvent event,
@@ -1507,31 +1528,68 @@ class TuiGatewayClient
         attempt.submissionId != submissionId) {
       return null;
     }
+    final base = sharedDashboardBase;
+    if (base == null) return null;
+    final receipt = await readPersistedSharedPromptReceipt(
+      PreparedSharedPrompt(
+        dashboardBase: base,
+        sessionId: sessionId,
+        profileId: attempt.profileId,
+        submissionId: submissionId,
+        admissionId: admissionId,
+        profileSelector: attempt.selector,
+      ),
+    );
+    if (!identical(attempt, _sharedPromptBySession[sessionId])) return null;
+    if (receipt?.status == 'terminal') attempt.terminal = true;
+    return receipt;
+  }
+
+  /// Receipt lookup does not attach a session or write an admission.
+  Future<({String status, String? outcome, String? output})?>
+  readPersistedSharedPromptReceipt(PreparedSharedPrompt scope) async {
+    final admissionId = scope.admissionId;
+    if (admissionId == null || scope.dashboardBase != sharedDashboardBase) {
+      return null;
+    }
     await _connectForRequest('prompt.receipt');
     if (!usesSharedSessionAuthority) return null;
     final generation = _socketGeneration;
+    final proof = _sessionAuthorityProof ??= _describeSharedAuthority();
+    try {
+      await proof;
+    } catch (_) {
+      if (identical(_sessionAuthorityProof, proof)) {
+        _sessionAuthorityProof = null;
+      }
+      return null;
+    }
+    if (generation != _socketGeneration || !usesSharedSessionAuthority) {
+      return null;
+    }
     final result = await _requestConnected('prompt.receipt', {
-      'session_id': sessionId,
+      'session_id': scope.sessionId,
       'admission_id': admissionId,
       'include_result': true,
-      if (attempt.selector != null) 'profile': attempt.selector,
+      if (scope.profileSelector != null) 'profile': scope.profileSelector,
     }, timeout: const Duration(seconds: 10));
     final ref = result['ref'];
     final status = result['status'];
     final outcome = result['outcome'];
     if (generation != _socketGeneration ||
         !usesSharedSessionAuthority ||
-        !identical(attempt, _sharedPromptBySession[sessionId]) ||
         result['admission_id'] != admissionId ||
         ref is! Map ||
-        ref['session_id'] != sessionId ||
-        ref['profile_id'] != attempt.profileId ||
+        ref['session_id'] != scope.sessionId ||
+        ref['profile_id'] != scope.profileId ||
+        (result.containsKey('submission_id') &&
+            result['submission_id'] != scope.submissionId) ||
         status is! String ||
         !const {'queued', 'started', 'unknown', 'terminal'}.contains(status) ||
-        (status == 'terminal' && (outcome is! String || outcome.isEmpty))) {
+        (status == 'terminal' &&
+            (outcome is! String || outcome.isEmpty || outcome == 'unknown'))) {
       return null;
     }
-    if (status == 'terminal') attempt.terminal = true;
     final value = result['result'];
     final output = value is Map ? value['final_response'] : null;
     return (
@@ -1539,6 +1597,18 @@ class TuiGatewayClient
       outcome: outcome is String ? outcome : null,
       output: output is String ? output : null,
     );
+  }
+
+  /// Release this socket's local predecessor guard only for the settled scope.
+  void noteSettledSharedAdmission(PreparedSharedPrompt scope) {
+    final attempt = _sharedPromptBySession[scope.sessionId];
+    if (attempt != null &&
+        scope.dashboardBase == sharedDashboardBase &&
+        attempt.submissionId == scope.submissionId &&
+        attempt.profileId == scope.profileId &&
+        attempt.admissionId == scope.admissionId) {
+      attempt.terminal = true;
+    }
   }
 
   /// Shared Gateway admissions do not implement Desktop `turn.status`.
@@ -2994,6 +3064,34 @@ class TuiGatewayClient
       final submissionId =
           Zone.current[_sharedSubmissionZoneKey] as String? ??
           const Uuid().v4();
+      final persistence =
+          Zone.current[_sharedPersistenceZoneKey]
+              as ({
+                Future<bool> Function(PreparedSharedPrompt)? beforeSubmit,
+                bool Function()? canDispatch,
+                Future<void> Function()? onNotDispatched,
+                Future<void> Function(PreparedSharedPrompt)? onAdmission,
+              })?;
+      final base = sharedDashboardBase;
+      if (base == null) throw preflight('Invalid Shared Gateway backend');
+      final scope = PreparedSharedPrompt(
+        dashboardBase: base,
+        sessionId: sid,
+        profileId: session.profileId,
+        submissionId: submissionId,
+        profileSelector: session.selector,
+      );
+      final persist = persistence?.beforeSubmit;
+      if (persist != null && !await persist(scope)) {
+        throw preflight('Could not save the Shared Gateway submission');
+      }
+      if (generation != _socketGeneration ||
+          !usesSharedSessionAuthority ||
+          !identical(previous, _sharedPromptBySession[sid]) ||
+          !(persistence?.canDispatch?.call() ?? true)) {
+        await persistence?.onNotDispatched?.call();
+        throw preflight('Shared Gateway handoff was revoked before dispatch');
+      }
       final attempt = _SharedPromptAttempt(
         submissionId,
         session.profileId,
@@ -3025,6 +3123,7 @@ class TuiGatewayClient
           'Invalid shared Gateway admission receipt',
         );
       }
+      await persistence?.onAdmission?.call(scope.admitted(admissionId));
       attempt.admissionId = admissionId;
       if (generation == _socketGeneration) {
         for (final event in attempt.earlyTerminals) {

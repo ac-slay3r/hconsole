@@ -17,12 +17,14 @@ class ChatDraft {
   final List<AttachmentDraft> attachments;
   final String? preparedTurnClientTurnId;
   final String? replyThreadId;
+  final bool isDeliveryLinked;
 
   const ChatDraft({
     required this.text,
     required this.attachments,
     this.preparedTurnClientTurnId,
     this.replyThreadId,
+    this.isDeliveryLinked = false,
   });
 }
 
@@ -207,6 +209,7 @@ class ChatDraftStore {
         text: (data['text'] ?? '').toString(),
         attachments: attachments,
         replyThreadId: _safeOpaqueIdentity(data['replyThreadId']),
+        isDeliveryLinked: data['deliveryLinked'] == true,
         preparedTurnClientTurnId: _safeOpaqueIdentity(
           data['preparedTurnClientTurnId'],
         ),
@@ -312,6 +315,7 @@ class ChatDraftStore {
     String? replyThreadId,
     LocalConversationLifecycle? lifecycle,
     Future<bool>? afterSave,
+    bool isDeliveryLinked = false,
   }) {
     final owner = profile.trim().isEmpty ? 'default' : profile.trim();
     final scope = _mutationScope(_key(connectionId, sessionId, owner));
@@ -324,6 +328,7 @@ class ChatDraftStore {
       profile: owner,
       preparedTurnClientTurnId: preparedTurnClientTurnId,
       replyThreadId: replyThreadId,
+      isDeliveryLinked: isDeliveryLinked,
       lifecycle: lifecycle,
       afterSave: afterSave,
     );
@@ -350,6 +355,7 @@ class ChatDraftStore {
     String profile = 'default',
     String? preparedTurnClientTurnId,
     String? replyThreadId,
+    bool isDeliveryLinked = false,
     LocalConversationLifecycle? lifecycle,
     // Admit before waiting on a screen's two-key move. Cleanup must see this
     // request even while an earlier snapshot is still using storage.
@@ -444,6 +450,8 @@ class ChatDraftStore {
               'text': text,
               'replyThreadId': ?_safeOpaqueIdentity(replyThreadId),
               'preparedTurnClientTurnId': ?safePreparedTurnId,
+              if (isDeliveryLinked && safePreparedTurnId != null)
+                'deliveryLinked': true,
               'attachments': normalizedAttachments
                   .map((item) => item.toJson())
                   .toList(),

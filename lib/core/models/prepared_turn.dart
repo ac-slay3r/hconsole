@@ -15,7 +15,13 @@ enum PreparedTurnState {
   terminal,
 }
 
-enum PreparedTurnTransport { desktop, rest, bridgeLocal, unknown }
+enum PreparedTurnTransport {
+  desktop,
+  rest,
+  bridgeLocal,
+  unknown,
+  sharedDesktop,
+}
 
 /// Qué había en el transcript durable visible JUSTO antes de enviar el turno.
 /// Solo guarda identidades opacas (nunca texto) y decide un retry tras un
@@ -194,6 +200,77 @@ class PreparedRestRunReceipt {
       : null;
 }
 
+/// Exact Shared owner scope, recorded before submission and extended on ACK.
+class PreparedSharedPrompt {
+  const PreparedSharedPrompt({
+    required this.dashboardBase,
+    required this.sessionId,
+    required this.profileId,
+    required this.submissionId,
+    this.profileSelector,
+    this.admissionId,
+  });
+
+  final String dashboardBase;
+  final String sessionId;
+  final String profileId;
+  final String submissionId;
+  final String? profileSelector;
+  final String? admissionId;
+
+  PreparedSharedPrompt admitted(String id) => PreparedSharedPrompt(
+    dashboardBase: dashboardBase,
+    sessionId: sessionId,
+    profileId: profileId,
+    submissionId: submissionId,
+    profileSelector: profileSelector,
+    admissionId: id,
+  );
+
+  Map<String, String> toJson() => {
+    'dashboard_base': dashboardBase,
+    'session_id': sessionId,
+    'profile_id': profileId,
+    'submission_id': submissionId,
+    'profile_selector': ?profileSelector,
+    'admission_id': ?admissionId,
+  };
+
+  static PreparedSharedPrompt? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    String? field(String key) {
+      final value = raw[key];
+      return value is String &&
+              value.isNotEmpty &&
+              value.trim() == value &&
+              !value.contains(RegExp(r'[\x00-\x1f\x7f]'))
+          ? value
+          : null;
+    }
+
+    final base = field('dashboard_base');
+    final session = field('session_id');
+    final owner = field('profile_id');
+    final submission = field('submission_id');
+    final selector = field('profile_selector');
+    if (base == null ||
+        session == null ||
+        owner == null ||
+        submission == null ||
+        (raw.containsKey('profile_selector') && selector == null)) {
+      return null;
+    }
+    return PreparedSharedPrompt(
+      dashboardBase: base,
+      sessionId: session,
+      profileId: owner,
+      submissionId: submission,
+      profileSelector: selector,
+      admissionId: field('admission_id'),
+    );
+  }
+}
+
 /// Lote local recuperable de un único envío. Todo el JSON se guarda cifrado;
 /// IDs, texto, nombres y rutas nunca deben copiarse a logs/diagnósticos.
 class PreparedTurn {
@@ -208,6 +285,7 @@ class PreparedTurn {
   /// Orden de admisión monotónico de la cola durable. `null` solo existe para
   /// migraciones legacy y bloquea el drain hasta cancelación/reconciliación.
   final int? queueOrder;
+  final String? queueDashboardBase;
   final String text;
   final String fullText;
   final String? desktopText;
@@ -228,6 +306,7 @@ class PreparedTurn {
   /// (sin frontera persistida).
   final PreparedTurnRetryBoundary? retryBoundary;
   final PreparedRestRunReceipt? restRunReceipt;
+  final PreparedSharedPrompt? sharedPrompt;
 
   const PreparedTurn({
     required this.connectionId,
@@ -236,6 +315,7 @@ class PreparedTurn {
     required this.createdAtMs,
     required this.updatedAtMs,
     this.queueOrder,
+    this.queueDashboardBase,
     required this.text,
     String? fullText,
     this.desktopText,
@@ -251,6 +331,7 @@ class PreparedTurn {
     this.replyLanguage,
     this.retryBoundary,
     this.restRunReceipt,
+    this.sharedPrompt,
   }) : fullText = fullText ?? text;
 
   bool get isUnsettledRestDelivery =>
@@ -261,6 +342,22 @@ class PreparedTurn {
         PreparedTurnState.accepted,
         PreparedTurnState.running,
       }.contains(state);
+
+  bool get isUnsettledSharedDelivery =>
+      transport == PreparedTurnTransport.sharedDesktop && _isUnsettled;
+
+  bool get isUnsettledLegacyDesktopDelivery =>
+      transport == PreparedTurnTransport.desktop && _isUnsettled;
+
+  bool get _isUnsettled => const {
+    PreparedTurnState.submitting,
+    PreparedTurnState.ambiguous,
+    PreparedTurnState.accepted,
+    PreparedTurnState.running,
+  }.contains(state);
+
+  bool get requiresReceiptToSettle =>
+      isUnsettledRestDelivery || isUnsettledSharedDelivery;
 
   String get storageId =>
       jsonEncode([connectionId, profile, sessionId, clientTurnId]);
@@ -304,6 +401,7 @@ class PreparedTurn {
     List<BotMention>? mentions,
     int? updatedAtMs,
     int? queueOrder,
+    String? queueDashboardBase,
     String? text,
     String? profile,
     List<AttachmentDraft>? attachments,
@@ -316,6 +414,7 @@ class PreparedTurn {
     String? replyLanguage,
     PreparedTurnRetryBoundary? retryBoundary,
     PreparedRestRunReceipt? restRunReceipt,
+    PreparedSharedPrompt? sharedPrompt,
   }) => PreparedTurn(
     connectionId: connectionId,
     sessionId: sessionId,
@@ -323,6 +422,7 @@ class PreparedTurn {
     createdAtMs: createdAtMs,
     updatedAtMs: updatedAtMs ?? this.updatedAtMs,
     queueOrder: queueOrder ?? this.queueOrder,
+    queueDashboardBase: queueDashboardBase ?? this.queueDashboardBase,
     text: text ?? this.text,
     fullText: fullText ?? this.fullText,
     desktopText: desktopText ?? this.desktopText,
@@ -338,6 +438,7 @@ class PreparedTurn {
     replyLanguage: replyLanguage ?? this.replyLanguage,
     retryBoundary: retryBoundary ?? this.retryBoundary,
     restRunReceipt: restRunReceipt ?? this.restRunReceipt,
+    sharedPrompt: sharedPrompt ?? this.sharedPrompt,
   );
 
   Map<String, dynamic> toJson() => {
@@ -348,6 +449,7 @@ class PreparedTurn {
     'created_at_ms': createdAtMs,
     'updated_at_ms': updatedAtMs,
     if (queueOrder != null) 'queue_order': queueOrder,
+    if (queueDashboardBase != null) 'queue_dashboard_base': queueDashboardBase,
     'text': text,
     'full_text': fullText,
     if (mentionAnnotation.isNotEmpty) 'mention_annotation': mentionAnnotation,
@@ -365,6 +467,7 @@ class PreparedTurn {
       'reply_language': replyLanguage,
     if (retryBoundary != null) 'retry_boundary': retryBoundary!.toJson(),
     if (restRunReceipt != null) 'rest_run_receipt': restRunReceipt!.toJson(),
+    if (sharedPrompt != null) 'shared_prompt': sharedPrompt!.toJson(),
   };
 
   factory PreparedTurn.fromJson(Map<String, dynamic> json) {
@@ -442,6 +545,11 @@ class PreparedTurn {
       createdAtMs: createdAtMs,
       updatedAtMs: updatedAtMs,
       queueOrder: queueOrder,
+      queueDashboardBase: json.containsKey('queue_dashboard_base')
+          ? (json['queue_dashboard_base'] is String
+                ? json['queue_dashboard_base'] as String
+                : '')
+          : null,
       text: text,
       fullText: persistedSchema != 1 && persistedSchema != 2
           ? (json['full_text'] ?? text).toString()
@@ -478,6 +586,7 @@ class PreparedTurn {
           ? 'en'
           : null,
       retryBoundary: PreparedTurnRetryBoundary.fromJson(json['retry_boundary']),
+      sharedPrompt: PreparedSharedPrompt.fromJson(json['shared_prompt']),
       restRunReceipt: persistedSchema == schemaVersion
           ? PreparedRestRunReceipt.fromJson(json['rest_run_receipt'])
           : null,

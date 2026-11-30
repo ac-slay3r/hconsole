@@ -3,6 +3,11 @@
 All notable public changes are documented here. Internal QA/profile artifacts
 are not releases.
 
+## hconsole 0.1.24 (4028) — private test candidate
+
+- Save follow-ups on this device while a previous message's delivery is unconfirmed.
+- Recover saved Hermes Gateway receipts after reconnecting or reopening, without resending uncertain messages.
+
 ## hconsole 0.1.23 (4027) — private test candidate
 
 - Fix the first send in a new chat connected to the Hermes Gateway Webapp.

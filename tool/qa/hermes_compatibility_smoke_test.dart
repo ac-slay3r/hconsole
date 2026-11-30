@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/models/desktop_session_config.dart';
+import 'package:hermes_android/core/models/prepared_turn.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:http/http.dart' as http;
@@ -160,18 +161,16 @@ void main() {
         basicUser: fixtureUser,
         basicPass: fixtureCredential('HCONSOLE_QA_DASHBOARD_PASSWORD'),
       );
-      final client = TuiGatewayClient(
-        SavedConnection(
-          id: 'fixture',
-          label: 'Fixture',
-          host: host,
-          port: port,
-          apiKey: '',
-          dashboardUrl: url,
-          onDeviceLoopback: true,
-        ),
-        dashboard: dashboard,
+      final connection = SavedConnection(
+        id: 'fixture',
+        label: 'Fixture',
+        host: host,
+        port: port,
+        apiKey: 'fixture-not-used-for-dashboard',
+        dashboardUrl: url,
+        onDeviceLoopback: true,
       );
+      final client = TuiGatewayClient(connection, dashboard: dashboard);
       addTearDown(dashboard.close);
       addTearDown(client.close);
       final shared =
@@ -181,6 +180,7 @@ void main() {
       expect(client.usesSharedSessionAuthority, shared);
       final session = shared
           ? await client.createForFirstSubmitConfigured(
+              profile: 'default',
               config: const DesktopSessionCreateConfig(
                 reasoningEffort: DesktopReasoningEffort.high,
                 fastMode: DesktopFastMode.normal,
@@ -199,6 +199,7 @@ void main() {
       addTearDown(subscription.cancel);
       const prompt = 'Reply to the Dashboard fixture prompt.';
       const submissionId = 'hconsole-mount-fixture-turn';
+      Map<String, String>? savedAdmission;
       if (Platform.environment['HCONSOLE_QA_REQUIRE_IDEMPOTENCY'] == '1') {
         const turn = 'hconsole-compatibility-fixture-turn';
         final ack = await client.submitPromptIdempotent(
@@ -212,6 +213,7 @@ void main() {
         await TuiGatewayClient.withSharedSubmissionIdentity(
           submissionId,
           () => client.submitPrompt(session.runtimeSessionId, prompt),
+          onAdmission: (scope) async => savedAdmission = scope.toJson(),
         );
       } else {
         await client.submitPrompt(session.runtimeSessionId, prompt);
@@ -231,6 +233,14 @@ void main() {
       expect(await client.probeNow(), isTrue);
       final resumed = await client.resumeExisting(session.storedSessionId);
       if (shared) {
+        final fresh = TuiGatewayClient(connection, dashboard: dashboard);
+        addTearDown(fresh.close);
+        final restored = PreparedSharedPrompt.fromJson(savedAdmission)!;
+        final coldReceipt = await fresh.readPersistedSharedPromptReceipt(
+          restored,
+        );
+        expect(coldReceipt?.status, 'terminal');
+        expect(coldReceipt?.output, fixtureReply);
         final receipt = await client.readSharedPromptReceipt(
           session.storedSessionId,
           submissionId,

@@ -218,7 +218,8 @@ bool _isRecoverablePromptSessionRejection(Object error) =>
 bool _isKnownPromptAdmissionRejection(Object error) =>
     error is TuiGatewayRpcError &&
     error.method == 'prompt.submit' &&
-    (error.code == 4001 ||
+    (error.origin == CompressionFailureOrigin.localPreflight ||
+        error.code == 4001 ||
         (error.code == 4090 &&
             (error.reason == _sessionNotOwnedReason ||
                 error.reason == _maxConcurrentSessionsReason ||
@@ -2563,11 +2564,17 @@ class ActiveTurnDelivery {
   bool _acknowledged = false;
   bool _discarded = false;
   bool _persistenceFailed = false;
+  bool _sharedAcceptanceNeedsSave = false;
+  bool _sharedTerminalAlreadyCommitted = false;
   Future<void> _mutationTail = Future<void>.value();
 
   PreparedTurn get current => _current;
   bool get transportStarted => _transportStarted;
   bool get acknowledged => _acknowledged;
+  bool get hasDurableSharedAcceptance =>
+      _acknowledged &&
+      !_sharedAcceptanceNeedsSave &&
+      _current.sharedPrompt?.admissionId != null;
   bool get discarded => _discarded;
 
   /// Exact-session deletion also revokes held transport acknowledgements.
@@ -2589,6 +2596,15 @@ class ActiveTurnDelivery {
     }
     _current = _current.copyWith(queueOrder: queueOrder);
     return true;
+  }
+
+  void freezeQueueDashboard(String base) {
+    if (_discarded ||
+        _transportStarted ||
+        _current.queueDashboardBase != null) {
+      return;
+    }
+    _current = _current.copyWith(queueDashboardBase: base);
   }
 
   void freezeReplyLanguage(String language) {
@@ -2649,16 +2665,31 @@ class ActiveTurnDelivery {
   Future<bool> forgetDeliveredFromTranscript() => _retireAfterProof();
 
   Future<bool> _retireAfterProof() => _serializeMutation(() async {
-    if (_discarded) return true;
+    if (_current.state == PreparedTurnState.terminal) return true;
+    if (_discarded) {
+      return _current.transport != PreparedTurnTransport.sharedDesktop;
+    }
     if (!_transportStarted) return false;
     final terminal = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.terminal,
     );
     try {
+      if (_sharedAcceptanceNeedsSave) {
+        await _store.save(_current);
+        _sharedAcceptanceNeedsSave = false;
+      }
       // Tombstone primero: un cierre entre ambas escrituras no resucita el
       // turno como pendiente.
-      await _store.save(terminal);
+      final store = _store;
+      if (terminal.transport == PreparedTurnTransport.sharedDesktop &&
+          store is TurnOutboxStore) {
+        _sharedTerminalAlreadyCommitted = !await store.commitSharedTerminal(
+          terminal,
+        );
+      } else {
+        await _store.save(terminal);
+      }
     } catch (_) {
       _persistenceFailed = true;
       return false;
@@ -2667,10 +2698,12 @@ class ActiveTurnDelivery {
     _acknowledged = true;
     // Ningún callback de transporte tardío puede volver a escribir el lote.
     _discarded = true;
-    try {
-      await _store.delete(terminal);
-    } catch (_) {
-      _persistenceFailed = true;
+    if (!_sharedTerminalAlreadyCommitted) {
+      try {
+        await _store.delete(terminal);
+      } catch (_) {
+        _persistenceFailed = true;
+      }
     }
     return true;
   });
@@ -3010,19 +3043,69 @@ class ActiveTurnDelivery {
 
   Future<void> waitForAttachmentMutations() => _mutationTail;
 
+  Future<bool> prepareSharedSubmission(PreparedSharedPrompt scope) =>
+      _serializeMutation(() async {
+        if (_discarded ||
+            !_transportStarted ||
+            _acknowledged ||
+            scope.submissionId != _current.clientTurnId) {
+          return false;
+        }
+        final next = _current.copyWith(
+          updatedAtMs: _nowMs(),
+          transport: PreparedTurnTransport.sharedDesktop,
+          sharedPrompt: scope,
+        );
+        try {
+          await _store.save(next);
+          if (_discarded) return false;
+          _current = next;
+          return true;
+        } catch (_) {
+          _persistenceFailed = true;
+          return false;
+        }
+      });
+
+  Future<bool> rejectUndispatchedSharedSubmission() => _serializeMutation(
+    () async {
+      if (_discarded || _acknowledged || !_current.isUnsettledSharedDelivery) {
+        return false;
+      }
+      final rejected = _current.copyWith(
+        updatedAtMs: _nowMs(),
+        state: PreparedTurnState.failedBeforeAcceptance,
+      );
+      try {
+        await _store.save(rejected);
+        _current = rejected;
+        _transportStarted = false;
+        return true;
+      } catch (_) {
+        _persistenceFailed = true;
+        return false;
+      }
+    },
+  );
+
   Future<void> markAccepted({
     PreparedRestRunReceipt? restRunReceipt,
+    PreparedSharedPrompt? sharedPrompt,
   }) => _serializeMutation(() async {
     if (_discarded || _acknowledged) return;
+    // A remount may inspect the receipt while secure storage is still pending.
+    _sharedAcceptanceNeedsSave = sharedPrompt != null;
     _acknowledged = true;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.accepted,
       restRunReceipt: restRunReceipt,
+      sharedPrompt: sharedPrompt,
     );
     _current = next;
     try {
       await _store.save(next);
+      _sharedAcceptanceNeedsSave = false;
     } catch (_) {
       // El ACK es verdad aunque Keystore falle. La UI no debe ofrecer este lote
       // como no enviado ni volver a tocar el transporte.
@@ -3032,7 +3115,11 @@ class ActiveTurnDelivery {
 
   Future<void> markRunning() => _serializeMutation(() async {
     if (_discarded) return;
-    if (!_acknowledged || _current.state == PreparedTurnState.running) return;
+    if (!_acknowledged ||
+        _sharedAcceptanceNeedsSave ||
+        _current.state == PreparedTurnState.running) {
+      return;
+    }
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.running,
@@ -4897,6 +4984,7 @@ class ActiveChat {
   /// Inicio del turno visible (equivalente a turnStartedAt en Desktop).
   DateTime? get desktopTurnStartedAt => _desktopTurnStartedAt;
   bool get hasDesktopTransport => _desktopGateway != null;
+  bool get mayUseSharedDashboard => _desktopGateway is TuiGatewayClient;
   bool get hasDesktopRuntime => _desktopRuntimeSessionId != null;
   bool get resumeReconciliationInFlight =>
       _resumeReconcileReservations > 0 || _resumeReconcileFlight != null;
@@ -7568,6 +7656,11 @@ class ActiveChat {
       disconnectedSince: disconnectedSince,
     );
     _transportStatusListenable.value = _transportStatus;
+    if (state == ChatTransportState.connected &&
+        !isStreaming &&
+        hasUnconfirmedSharedDelivery) {
+      unawaited(_recoverSavedSharedAdmissions());
+    }
   }
 
   /// El transcript puede seguir siendo legible por REST aunque el Dashboard no
@@ -8249,7 +8342,7 @@ class ActiveChat {
       state != ChatPipelineState.cancelled;
 
   bool get awaitingDurableTurnRecovery =>
-      _restSubmissionBlocked ||
+      deliveryBlocksDispatch ||
       (state == ChatPipelineState.failed &&
           _messages.isNotEmpty &&
           _messages.first['role'] == 'assistant_error' &&
@@ -8265,6 +8358,65 @@ class ActiveChat {
   final Map<String, Future<PreparedTurn>> _restReceiptRecoveries = {};
   bool get _restSubmissionBlocked =>
       _deliveryUnresolved || _unresolvedRestReceipts.isNotEmpty;
+
+  /// Composer admission remains local while transport admission is fenced.
+  bool get deliveryBlocksDispatch =>
+      _restSubmissionBlocked || _unresolvedSharedAdmissions.isNotEmpty;
+
+  final _unresolvedSharedAdmissions = <String, ActiveTurnDelivery>{};
+  final _sharedReceiptRecoveries = <String, Future<PreparedTurn>>{};
+  final _sharedReceiptPolls = <String, Timer>{};
+  final _sharedReceiptPollAttempts = <String, int>{};
+
+  bool get hasUnconfirmedSharedDelivery =>
+      _unresolvedSharedAdmissions.isNotEmpty;
+
+  bool get showSharedDeliveryUnconfirmed =>
+      _unresolvedSharedAdmissions.values.any(
+        (delivery) =>
+            !identical(_activeTurnDelivery, delivery) ||
+            !isStreaming ||
+            !delivery.hasDurableSharedAcceptance,
+      );
+
+  bool get hasSharedQueueBacklog => _preparedTurnOwners.values.any(
+    (owner) => owner.delivery.current.queueDashboardBase != null,
+  );
+
+  bool _bypassesSharedQueue(ActiveTurnDelivery? delivery) =>
+      hasSharedQueueBacklog &&
+      (delivery == null ||
+          !identical(_preparedTurnQueue.firstOrNull?.delivery, delivery));
+
+  bool get sharedAttachmentsUnsupported {
+    final gateway = _desktopGateway;
+    return hasUnconfirmedSharedDelivery ||
+        hasSharedQueueBacklog ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
+  }
+
+  Future<bool> canPrepareAttachmentBatch() async {
+    if (sharedAttachmentsUnsupported) return false;
+    final gateway = _desktopGateway;
+    if (gateway is! TuiGatewayClient) return true;
+    try {
+      await gateway.connect().timeout(_desktopRecoveryAttemptTimeout);
+    } catch (_) {
+      return false;
+    }
+    return !_disposed &&
+        identical(gateway, _desktopGateway) &&
+        gateway.isConnected &&
+        !sharedAttachmentsUnsupported;
+  }
+
+  bool get cannotSendUnsavedVoice {
+    final gateway = _desktopGateway;
+    return deliveryBlocksDispatch ||
+        hasSharedQueueBacklog ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
+  }
+
   int? _rejectedSubmissionEpoch;
 
   /// Texto del último mensaje del asistente (index 0 si es assistant).
@@ -12849,11 +13001,17 @@ class ActiveChat {
     bool? allowTransportFallbackOverride,
     Future<void> Function(String storedSessionId)? beforeDesktopPromptSubmit,
   }) {
-    if (_restSubmissionBlocked || _restRunPending) {
+    if (deliveryBlocksDispatch ||
+        _restRunPending ||
+        _bypassesSharedQueue(delivery)) {
+      return Future<bool>.value(false);
+    }
+    if (delivery != null && delivery.current.isUnsettledSharedDelivery) {
+      registerSharedRecovery(delivery.current, delivery._store);
       return Future<bool>.value(false);
     }
     if (delivery != null && delivery.current.isUnsettledRestDelivery) {
-      if (_ownsRestOutboxTurn(delivery.current)) {
+      if (_ownsOutboxTurn(delivery.current)) {
         _fenceColdRestTurn(delivery.current);
       }
       return Future<bool>.value(false);
@@ -13141,7 +13299,11 @@ class ActiveChat {
           'sending anyway (a later Stop stays fail-closed)',
         );
       }
-      if (_restSubmissionBlocked || _restRunPending) return false;
+      if (deliveryBlocksDispatch ||
+          _restRunPending ||
+          _bypassesSharedQueue(delivery)) {
+        return false;
+      }
       if (desktopCompressionInFlight) {
         throw const TuiGatewayRpcError(
           'prompt.submit',
@@ -13352,12 +13514,47 @@ class ActiveChat {
     return _finishTurnDelivery(delivery, accepted, turnEpoch);
   }
 
+  int? _sharedTerminalProofEpoch;
+
+  void _retainSharedDelivery(ActiveTurnDelivery delivery) {
+    final id = delivery.current.storageId;
+    if (_unresolvedSharedAdmissions.containsKey(id)) return;
+    _unresolvedSharedAdmissions[id] = delivery;
+    _emit(ActiveChatEvent.queueChanged);
+  }
+
+  Future<void> _settleLiveSharedTerminal(ActiveTurnDelivery delivery) async {
+    _retainSharedDelivery(delivery);
+    if (delivery._sharedAcceptanceNeedsSave) return;
+    final key = delivery.current.storageId;
+    if (!await delivery._retireAfterProof()) return;
+    _releaseSharedDeliveryFence(key, delivery);
+  }
+
   Future<bool> _finishTurnDelivery(
     ActiveTurnDelivery? delivery,
     bool accepted,
     int turnEpoch,
   ) async {
     if (delivery == null || _turnEpoch != turnEpoch) return accepted;
+    if (delivery.current.transport == PreparedTurnTransport.sharedDesktop &&
+        (delivery.current.isUnsettledSharedDelivery || delivery.acknowledged)) {
+      if (accepted) {
+        if (_sharedTerminalProofEpoch == turnEpoch) {
+          if (delivery.current.state != PreparedTurnState.terminal) {
+            await _settleLiveSharedTerminal(delivery);
+          }
+        } else if (delivery._sharedAcceptanceNeedsSave || _runTerminal) {
+          _retainSharedDelivery(delivery);
+        } else {
+          await delivery.markRunning();
+        }
+      } else {
+        await delivery.markUnaccepted();
+        _retainSharedDelivery(delivery);
+      }
+      return accepted;
+    }
     if (accepted) {
       await delivery.markAccepted();
       if (!_deliveryUnresolved &&
@@ -13382,6 +13579,14 @@ class ActiveChat {
     if (_deliveryUnresolved) return;
     final delivery = _activeTurnDelivery;
     if (delivery == null || !delivery.acknowledged) return;
+    if (delivery.current.isUnsettledSharedDelivery) {
+      if (_sharedTerminalProofEpoch == _turnEpoch) {
+        unawaited(_settleLiveSharedTerminal(delivery));
+      } else {
+        _retainSharedDelivery(delivery);
+      }
+      return;
+    }
     _activeTurnDelivery = null;
     unawaited(delivery.markTerminalAndDelete());
   }
@@ -16004,7 +16209,9 @@ class ActiveChat {
   Future<AmbiguousRetryEvidence> resolveAmbiguousRetryFromTranscript(
     PreparedTurn turn,
   ) async {
-    if (_disposed ||
+    if (turn.isUnsettledSharedDelivery ||
+        deliveryBlocksDispatch ||
+        _disposed ||
         isStreaming ||
         turn.state != PreparedTurnState.ambiguous ||
         _activeTurnDelivery?.acknowledged == true) {
@@ -16058,7 +16265,11 @@ class ActiveChat {
   /// transcript vacío), fila posterior a la creación y mismo perfil. Ante
   /// cualquier duda devuelve false; nunca reenvía nada.
   Future<bool> composerTurnDeliveredPerTranscript(PreparedTurn turn) async {
-    if (turn.isUnsettledRestDelivery) return false;
+    if (turn.isUnsettledRestDelivery ||
+        turn.isUnsettledSharedDelivery ||
+        hasUnconfirmedSharedDelivery) {
+      return false;
+    }
     _composerDeliverySettleThrottledUntilMs = null;
     bool eligible() =>
         !_disposed &&
@@ -16169,10 +16380,19 @@ class ActiveChat {
     TurnOutboxPersistence store, {
     bool Function()? stillCurrent,
   }) async {
+    if (!(stillCurrent?.call() ?? true)) return turn;
+    final sharedDelivery = registerSharedRecovery(turn, store);
+    if (sharedDelivery != null) {
+      final resolved = await _recoverSavedSharedAdmission(sharedDelivery);
+      if (turn.isUnsettledSharedDelivery ||
+          _unresolvedSharedAdmissions.containsKey(turn.storageId)) {
+        return resolved;
+      }
+    }
     if (turn.isUnsettledRestDelivery) {
       if (_disposed ||
           !(stillCurrent?.call() ?? true) ||
-          !_ownsRestOutboxTurn(turn)) {
+          !_ownsOutboxTurn(turn)) {
         return turn;
       }
       final key = turn.storageId;
@@ -16482,6 +16702,27 @@ class ActiveChat {
       _listenToDesktopGateway(gateway);
       await gateway.connect();
       if (_turnEpoch != turnEpoch || _runTerminal) return false;
+      final queuedBase = _activeTurnDelivery?.current.queueDashboardBase;
+      if (queuedBase != null &&
+          (gateway is! TuiGatewayClient ||
+              !gateway.usesSharedSessionAuthority ||
+              gateway.sharedDashboardBase != queuedBase)) {
+        _failRun(
+          'This message is queued for a different Dashboard connection.',
+        );
+        return false;
+      }
+      if (gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          (_activeTurnDelivery == null ||
+              truncateBeforeUserOrdinal != null ||
+              truncateBeforeRowId != null ||
+              voicePlaybackInterrupted)) {
+        _failRun(
+          'This action cannot be saved for Shared Gateway delivery. Use the chat composer.',
+        );
+        return false;
+      }
       var runtimeId = _desktopRuntimeSessionId;
       if (runtimeId == null) {
         final draftSource = serverSessionId;
@@ -16600,7 +16841,13 @@ class ActiveChat {
       if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
         // Queue admission can commit before a user row exists. A missing row
         // cannot authorize a retry or release a successor after process death.
-        delivery?.stageRetryBoundary(const PreparedTurnRetryBoundary.unknown());
+        // Keep the verified session.create binding for provisional-route
+        // recovery. Shared settlement never uses this as transcript evidence.
+        if (delivery?.current.retryBoundary?.createdSessionId == null) {
+          delivery?.stageRetryBoundary(
+            const PreparedTurnRetryBoundary.unknown(),
+          );
+        }
         if (attachmentsForRuntime.isNotEmpty) {
           throw const TuiGatewayRpcError(
             'file.attach',
@@ -17024,24 +17271,54 @@ class ActiveChat {
             if (ack.state == DesktopTurnState.terminal) {
               await _completeRun();
             }
-          } else if (queued && gateway is HermesDesktopQueuedPromptGateway) {
-            Future<void> send() => (gateway as HermesDesktopQueuedPromptGateway)
-                .submitQueuedPrompt(targetRuntimeId, promptText);
-            if (gateway is TuiGatewayClient && delivery != null) {
-              await TuiGatewayClient.withSharedSubmissionIdentity(
-                delivery.current.clientTurnId,
-                send,
-              );
-            } else {
-              await send();
-            }
           } else {
             Future<void> send() =>
-                gateway.submitPrompt(targetRuntimeId, promptText);
+                queued && gateway is HermesDesktopQueuedPromptGateway
+                ? (gateway as HermesDesktopQueuedPromptGateway)
+                      .submitQueuedPrompt(targetRuntimeId, promptText)
+                : gateway.submitPrompt(targetRuntimeId, promptText);
             if (gateway is TuiGatewayClient && delivery != null) {
+              final bindEpoch = _desktopBindEpoch;
+              final sessionEpoch = _desktopSessionEpoch;
+              final queueGeneration = _queueGeneration;
               await TuiGatewayClient.withSharedSubmissionIdentity(
                 delivery.current.clientTurnId,
                 send,
+                beforeSubmit: (scope) async {
+                  if (!await delivery.prepareSharedSubmission(scope)) {
+                    return false;
+                  }
+                  _retainSharedDelivery(delivery);
+                  return true;
+                },
+                // The socket checks this synchronously after the secure await,
+                // with no yield before its write. Stop does not prove anything
+                // once the frame might have crossed the socket.
+                canDispatch: () =>
+                    _canRecoverTurn(turnEpoch) &&
+                    !_conversationDeleted &&
+                    !_queueAdmissionFrozen &&
+                    !delivery.discarded &&
+                    identical(_activeTurnDelivery, delivery) &&
+                    identical(_desktopGateway, gateway) &&
+                    _desktopRuntimeSessionId == targetRuntimeId &&
+                    _desktopBindEpoch == bindEpoch &&
+                    _desktopSessionEpoch == sessionEpoch &&
+                    _queueGeneration == queueGeneration,
+                onNotDispatched: () async {
+                  if (!await delivery.rejectUndispatchedSharedSubmission()) {
+                    return;
+                  }
+                  final key = delivery.current.storageId;
+                  if (identical(_unresolvedSharedAdmissions[key], delivery)) {
+                    _unresolvedSharedAdmissions.remove(key);
+                    if (!_disposed) _emit(ActiveChatEvent.queueChanged);
+                  }
+                },
+                onAdmission: (scope) async {
+                  await delivery.markAccepted(sharedPrompt: scope);
+                  if (!_disposed) _emit(ActiveChatEvent.queueChanged);
+                },
               );
             } else {
               await send();
@@ -18034,10 +18311,10 @@ class ActiveChat {
         if (!_canRecoverTurn(turnEpoch)) return;
         if (receipt == null || receipt.status == 'unknown') break;
         if (receipt.status != 'terminal') continue;
+        _sharedTerminalProofEpoch = turnEpoch;
         if (receipt.outcome == 'completed') {
           // Receipt settlement is not proof of which transcript rows we saw.
           // Use only the structured result stored on this admission.
-          if (receipt.output == null) break;
           await _completeRun(finalOutput: receipt.output);
         } else {
           _failRun('Hermes settled this turn without completing it.');
@@ -18673,6 +18950,221 @@ class ActiveChat {
     });
   }
 
+  Future<List<PreparedTurn>> loadPreparedTurnsForRecovery(
+    TurnOutboxStore store, {
+    required String profile,
+    required bool provisional,
+  }) async {
+    final capturedBackend = _desktopGateway;
+    final routeRecords = await store.loadAllForChat(
+      connection.id,
+      sessionId,
+      profile: profile,
+      storedSessionId: serverSessionId,
+      storedDashboardBase: capturedBackend is TuiGatewayClient
+          ? capturedBackend.sharedDashboardBase
+          : null,
+    );
+    if (_disposed ||
+        !provisional ||
+        Session.profileOwner(profile) != Session.profileOwner(sessionProfile) ||
+        sessionId != logicalSessionId ||
+        !sessionId.startsWith('mob-') ||
+        serverSessionId != sessionId ||
+        _desktopRuntimeSessionId != null ||
+        _serverSessionOverride != null ||
+        capturedBackend is! TuiGatewayClient ||
+        !identical(capturedBackend, _desktopGateway)) {
+      return routeRecords;
+    }
+    final dashboardBase = capturedBackend.sharedDashboardBase;
+    if (dashboardBase == null) return routeRecords;
+    final bindings = await store.loadSharedDraftBindings(
+      connectionId: connection.id,
+      profile: profile,
+      draftId: sessionId,
+      dashboardBase: dashboardBase,
+    );
+    if (_disposed ||
+        _conversationDeleted ||
+        !identical(capturedBackend, _desktopGateway) ||
+        serverSessionId != sessionId ||
+        _desktopRuntimeSessionId != null) {
+      return routeRecords;
+    }
+    for (final turn in routeRecords) {
+      final scope = turn.sharedPrompt;
+      if (turn.isUnsettledSharedDelivery &&
+          turn.sessionId == sessionId &&
+          _ownsOutboxTurn(turn) &&
+          scope != null &&
+          scope.sessionId != sessionId &&
+          scope.submissionId == turn.clientTurnId &&
+          scope.dashboardBase == capturedBackend.sharedDashboardBase &&
+          Session.profileOwner(scope.profileSelector) ==
+              Session.profileOwner(profile) &&
+          turn.retryBoundary?.createdSessionId == scope.sessionId) {
+        bindings.add(scope.sessionId);
+      }
+    }
+    if (bindings.length != 1) return routeRecords;
+    final binding = bindings.single;
+    if (!bindKnownStoredSession(binding, authoritative: true)) {
+      return routeRecords;
+    }
+    _createdDraftSessionId ??= binding;
+    final owner = _deliveryLifecycle;
+    if (owner != null) {
+      LocalConversationCleanupFence.authorizeCreatedSession(owner, binding);
+    }
+    return store.loadAllForChat(
+      connection.id,
+      sessionId,
+      profile: profile,
+      storedSessionId: binding,
+      storedDashboardBase: dashboardBase,
+    );
+  }
+
+  ActiveTurnDelivery? registerSharedRecovery(
+    PreparedTurn turn,
+    TurnOutboxPersistence store,
+  ) {
+    if (_disposed ||
+        !_ownsOutboxTurn(turn) ||
+        !(turn.isUnsettledSharedDelivery ||
+            (turn.isUnsettledLegacyDesktopDelivery &&
+                _desktopGateway is TuiGatewayClient))) {
+      return null;
+    }
+    return _unresolvedSharedAdmissions.putIfAbsent(turn.storageId, () {
+      return ActiveTurnDelivery(prepared: turn, store: store);
+    });
+  }
+
+  /// Today's endpoint is not proof of the authority that received a legacy
+  /// send. Without original scope, leave it fenced and do not probe or retry.
+  bool fenceLegacyDashboardPredecessor(
+    PreparedTurn turn,
+    TurnOutboxPersistence store,
+  ) =>
+      turn.isUnsettledLegacyDesktopDelivery &&
+      registerSharedRecovery(turn, store) != null;
+
+  Future<PreparedTurn> _recoverSavedSharedAdmission(
+    ActiveTurnDelivery delivery,
+  ) {
+    final turn = delivery.current;
+    final key = turn.storageId;
+    return _sharedReceiptRecoveries.putIfAbsent(key, () async {
+      // Always yield: also remove completed no-RPC flights from the map.
+      await Future<void>.value();
+      final scope = turn.sharedPrompt;
+      final gateway = _desktopGateway;
+      final epoch = _turnEpoch;
+      final generation = _queueGeneration;
+      bool stillCurrent() =>
+          !_disposed &&
+          !_conversationDeleted &&
+          _turnEpoch == epoch &&
+          _queueGeneration == generation &&
+          identical(_desktopGateway, gateway) &&
+          identical(_unresolvedSharedAdmissions[key], delivery) &&
+          _ownsOutboxTurn(turn);
+      try {
+        if (gateway is! TuiGatewayClient || !stillCurrent()) return turn;
+        if (turn.isUnsettledLegacyDesktopDelivery) return turn;
+        bool exactScope() =>
+            stillCurrent() &&
+            scope != null &&
+            scope.submissionId == turn.clientTurnId &&
+            scope.sessionId == serverSessionId;
+        if (scope == null || scope.admissionId == null || !exactScope()) {
+          return turn;
+        }
+        final receipt = await gateway.readPersistedSharedPromptReceipt(scope);
+        if (!exactScope()) return turn;
+        if (receipt?.status == 'started' || receipt?.status == 'queued') {
+          _scheduleSharedReceiptPoll(key, delivery);
+          return turn;
+        }
+        if (receipt?.status != 'terminal') return turn;
+        if (!await delivery._retireAfterProof()) return turn;
+        if (exactScope()) _releaseSharedDeliveryFence(key, delivery);
+        return delivery.current;
+      } catch (error) {
+        if (stillCurrent() && _isDashboardAuthRequired(error)) {
+          _publishDashboardAuthRequired(true);
+        }
+        return turn;
+      } finally {
+        _sharedReceiptRecoveries.remove(key);
+      }
+    });
+  }
+
+  void _scheduleSharedReceiptPoll(String key, ActiveTurnDelivery delivery) {
+    final attempt = _sharedReceiptPollAttempts[key] ?? 0;
+    if (_disposed || attempt >= 7 || _sharedReceiptPolls.containsKey(key)) {
+      return;
+    }
+    _sharedReceiptPollAttempts[key] = attempt + 1;
+    _sharedReceiptPolls[key] = Timer(
+      Duration(milliseconds: 500 * (1 << math.min(attempt, 4))),
+      () {
+        _sharedReceiptPolls.remove(key);
+        if (!_disposed &&
+            identical(_unresolvedSharedAdmissions[key], delivery)) {
+          unawaited(_recoverSavedSharedAdmission(delivery));
+        }
+      },
+    );
+  }
+
+  void _releaseSharedDeliveryFence(String key, ActiveTurnDelivery delivery) {
+    if (_disposed || !identical(_unresolvedSharedAdmissions[key], delivery)) {
+      return;
+    }
+    _unresolvedSharedAdmissions.remove(key);
+    _sharedReceiptPolls.remove(key)?.cancel();
+    _sharedReceiptPollAttempts.remove(key);
+    final scope = delivery.current.sharedPrompt;
+    final gateway = _desktopGateway;
+    if (scope != null && gateway is TuiGatewayClient) {
+      gateway.noteSettledSharedAdmission(scope);
+    }
+    releaseTurnDelivery(delivery);
+    final id = delivery.current.clientTurnId;
+    final owner = _preparedTurnOwners[id];
+    if (owner == null || owner.delivery.current.storageId == key) {
+      if (owner != null) {
+        owner.state = _PreparedTurnOwnershipState.terminal;
+        _preparedTurnOwners.remove(id);
+        _preparedTurnQueue.removeWhere(
+          (item) => item.delivery == owner.delivery,
+        );
+      }
+      if (_blockedPreparedTurnId == id) _blockedPreparedTurnId = null;
+      _clearQueuedRetryState(id);
+    }
+    _emit(ActiveChatEvent.queueChanged);
+    // The observer releases only its own fence. The durable winner owns the
+    // automatic FIFO wakeup for this settlement.
+    if (!delivery._sharedTerminalAlreadyCommitted &&
+        !isStreaming &&
+        queuedEntries.isNotEmpty) {
+      unawaited(_drainQueue());
+    }
+  }
+
+  Future<bool> _recoverSavedSharedAdmissions() async {
+    final pending = _unresolvedSharedAdmissions.values.toList(growable: false);
+    final recovered = await Future.wait(
+      pending.map(_recoverSavedSharedAdmission),
+    );
+    return recovered.any((turn) => turn.state == PreparedTurnState.terminal);
+  }
+
   Future<PreparedTurn> _recoverRestReceipt(
     PreparedTurn turn,
     TurnOutboxPersistence store,
@@ -18688,7 +19180,7 @@ class ActiveChat {
         !_queueAdmissionFrozen &&
         !isStreaming &&
         (restoreStillCurrent?.call() ?? true) &&
-        _ownsRestOutboxTurn(turn) &&
+        _ownsOutboxTurn(turn) &&
         receipt != null &&
         receipt.serverSessionId == serverSessionId &&
         receipt.gatewayBase ==
@@ -18763,9 +19255,15 @@ class ActiveChat {
   }
 
   void _reportUnresolvedDelivery() {
+    final active = _activeTurnDelivery;
+    if (active != null && active.current.isUnsettledSharedDelivery) {
+      _retainSharedDelivery(active);
+      _failRun('Delivery unconfirmed. Follow-ups stay on this device.');
+      return;
+    }
     _deliveryUnresolved = true;
     _failRun(
-      'The previous message may still be running. Sending is paused in this chat.',
+      'The previous message may still be running. Follow-ups stay on this device.',
     );
   }
 
@@ -19396,6 +19894,7 @@ class ActiveChat {
           activeClientTurnId != null &&
           gateway.matchesSharedSubmissionTerminal(event, activeClientTurnId);
       if (shared && activeClientTurnId != null && !sharedCorrelated) return;
+      if (sharedCorrelated) _sharedTerminalProofEpoch = _turnEpoch;
       final correlated =
           sharedCorrelated ||
           activeClientTurnId != null && eventClientTurnId == activeClientTurnId;
@@ -20947,7 +21446,7 @@ class ActiveChat {
         return false;
       }
       final delivery = _activeTurnDelivery;
-      if (delivery != null && _ownsRestOutboxTurn(delivery.current)) {
+      if (delivery != null && _ownsOutboxTurn(delivery.current)) {
         final receipt = PreparedRestRunReceipt.tryCreate(
           runId: runId,
           gatewayBase: SavedGatewayBinding.canonicalBase(attemptApi.baseUrl),
@@ -21644,7 +22143,11 @@ class ActiveChat {
   }
 
   Future<bool> enqueuePreparedTurn(ActiveTurnDelivery delivery) async {
-    if (_queueAdmissionFrozen || mutationsBlockedByOwnershipConflict) {
+    if (_queueAdmissionFrozen ||
+        mutationsBlockedByOwnershipConflict ||
+        (delivery.current.activeAttachments.isNotEmpty &&
+            (sharedAttachmentsUnsupported ||
+                delivery.current.queueDashboardBase != null))) {
       return false;
     }
     final id = delivery.current.clientTurnId;
@@ -21657,6 +22160,29 @@ class ActiveChat {
       return true;
     }
     if (_pendingPreparedTurnIds.contains(id)) return false;
+    final gateway = _desktopGateway;
+    if (hasUnconfirmedSharedDelivery ||
+        hasSharedQueueBacklog ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority)) {
+      final bases = <String>{
+        for (final pending in _unresolvedSharedAdmissions.values)
+          if (pending.current.sharedPrompt?.dashboardBase
+              case final String base)
+            base,
+        for (final pending in _preparedTurnQueue)
+          if (pending.turn.queueDashboardBase case final String base) base,
+      };
+      if (bases.length > 1) return false;
+      final base =
+          bases.firstOrNull ??
+          (gateway is TuiGatewayClient
+              ? gateway.sharedDashboardBase
+              : SavedGatewayBinding.canonicalBase(
+                  connection.effectiveDashboardUrl,
+                ));
+      if (base == null) return false;
+      delivery.freezeQueueDashboard(base);
+    }
     delivery.freezeReplyLanguage(
       _appLanguageCode?.call() == 'es' ? 'es' : 'en',
     );
@@ -21704,7 +22230,10 @@ class ActiveChat {
     } finally {
       _pendingPreparedTurnIds.remove(id);
       _pendingPreparedQueueOrders.remove(queueOrder);
-      if (!_disposed && !_queueDrainSuspended && !isStreaming) {
+      if (!_disposed &&
+          !deliveryBlocksDispatch &&
+          !_queueDrainSuspended &&
+          !isStreaming) {
         Timer.run(_drainQueue);
       }
     }
@@ -21718,9 +22247,14 @@ class ActiveChat {
   final Map<String, int> _queuedDeliveryUnknownAt = {};
   static const Duration _queuedDeliverySettleMinInterval = Duration(seconds: 5);
 
-  bool _ownsRestOutboxTurn(PreparedTurn turn) =>
+  bool _ownsOutboxTurn(PreparedTurn turn) =>
       turn.connectionId == connection.id &&
-      (turn.sessionId == sessionId || turn.sessionId == serverSessionId) &&
+      (turn.sessionId == sessionId ||
+          turn.sessionId == serverSessionId ||
+          ((turn.isUnsettledSharedDelivery ||
+                  turn.isUnsettledLegacyDesktopDelivery) &&
+              (turn.sharedPrompt?.sessionId == serverSessionId ||
+                  turn.retryBoundary?.createdSessionId == serverSessionId))) &&
       Session.profileOwner(turn.profile) ==
           Session.profileOwner(sessionProfile);
 
@@ -21751,7 +22285,11 @@ class ActiveChat {
       return;
     }
     final uncertain = _uncertainQueuedTurns
-        .where((item) => !item.turn.isUnsettledRestDelivery)
+        .where(
+          (item) =>
+              !item.turn.isUnsettledRestDelivery &&
+              !item.turn.isUnsettledSharedDelivery,
+        )
         .toList(growable: false);
     if (uncertain.isEmpty) return;
     final nowMs = _wallClockMs();
@@ -21874,9 +22412,13 @@ class ActiveChat {
       // The screen can admit a manual send before the serialized restore runs.
       // Fence every unresolved predecessor as soon as we have the snapshot.
       for (final turn in snapshot) {
-        if (turn.queued &&
-            turn.isUnsettledRestDelivery &&
-            _ownsRestOutboxTurn(turn)) {
+        if (!turn.queued) continue;
+        final order = turn.queueOrder;
+        if (order != null && order >= _nextQueueOrder) {
+          _nextQueueOrder = order + 1;
+        }
+        registerSharedRecovery(turn, store);
+        if (turn.isUnsettledRestDelivery && _ownsOutboxTurn(turn)) {
           _fenceColdRestTurn(turn);
         }
       }
@@ -21922,7 +22464,7 @@ class ActiveChat {
         if (!persistedTurn.queued ||
             persistedTurn.state == PreparedTurnState.terminal ||
             (persistedTurn.isUnsettledRestDelivery &&
-                !_ownsRestOutboxTurn(persistedTurn))) {
+                !_ownsOutboxTurn(persistedTurn))) {
           continue;
         }
         var turn = persistedTurn;
@@ -22110,7 +22652,11 @@ class ActiveChat {
   }
 
   Future<bool> sendQueuedNow(String id) async {
-    if (mutationsBlockedByOwnershipConflict || _disposed) return false;
+    if (deliveryBlocksDispatch ||
+        mutationsBlockedByOwnershipConflict ||
+        _disposed) {
+      return false;
+    }
     if (!queuedEntries.any((entry) => entry.id == id) ||
         id == 'desktop-accepted') {
       return false;
@@ -22147,7 +22693,10 @@ class ActiveChat {
   }
 
   Future<QueuedSteerOutcome> steerQueuedTurnWithOutcome(String id) async {
-    if (mutationsBlockedByOwnershipConflict || _disposed || !isStreaming) {
+    if (deliveryBlocksDispatch ||
+        mutationsBlockedByOwnershipConflict ||
+        _disposed ||
+        !isStreaming) {
       return QueuedSteerOutcome.rejected;
     }
     final matches = queuedEntries.where((entry) => entry.id == id);
@@ -22462,7 +23011,7 @@ class ActiveChat {
 
   Future<void> _drainQueue() async {
     if (_disposed ||
-        _restSubmissionBlocked ||
+        deliveryBlocksDispatch ||
         _restRunPending ||
         _queueTranscriptHydrationInFlight ||
         mutationsBlockedByOwnershipConflict ||
@@ -22494,7 +23043,7 @@ class ActiveChat {
     }
     if (!await _desktopQueueDrainIsAuthorized()) return;
     if (_disposed ||
-        _restSubmissionBlocked ||
+        deliveryBlocksDispatch ||
         _restRunPending ||
         mutationsBlockedByOwnershipConflict ||
         _queueLease == QueueLease.parked ||
@@ -22585,6 +23134,14 @@ class ActiveChat {
         }
       } finally {
         _preparedTurnDrainInFlight = false;
+        if (!_disposed &&
+            !isStreaming &&
+            !deliveryBlocksDispatch &&
+            next.turn.transport == PreparedTurnTransport.sharedDesktop &&
+            next.turn.state == PreparedTurnState.terminal &&
+            queuedEntries.isNotEmpty) {
+          unawaited(_drainQueue());
+        }
       }
       return;
     }
@@ -26160,6 +26717,7 @@ class ActiveChat {
         ((stop.affectsLiveTurn && _usingDesktopGateway) ||
             _activeTurnDelivery?.current.transport ==
                 PreparedTurnTransport.desktop ||
+            _activeTurnDelivery?.current.isUnsettledSharedDelivery == true ||
             _recoveringDesktopTurnEpoch == cancelEpoch);
     final retriesFailedStop =
         _stopConfirmationState == StopConfirmationState.failed;
@@ -26649,6 +27207,7 @@ class ActiveChat {
 
   Future<bool> _reconcileAfterResumeOnce() async {
     if (_disposed || isStreaming) return false;
+    if (hasUnconfirmedSharedDelivery) return _recoverSavedSharedAdmissions();
     final expectedUsers = _messages.where(isRealUserTurn).length;
     Map<String, dynamic>? latestVisibleUser;
     for (final message in _messages) {
@@ -27038,6 +27597,10 @@ class ActiveChat {
     _disposed = true;
     _messageLoadEpoch++;
     _storedMessagesRestFlights.clear();
+    for (final timer in _sharedReceiptPolls.values) {
+      timer.cancel();
+    }
+    _sharedReceiptPolls.clear();
     final stop = _stopTransition;
     if (stop != null && !stop.isFinal) {
       stop.state = _StopTransitionState.superseded;
@@ -28332,7 +28895,7 @@ class ActiveChatService {
   void _releaseDetachedChat(String key) {
     // Retain the admission fence across navigation, including for legacy
     // sends that have no durable outbox entry to reconstruct it from.
-    if (_chats[key]?._restSubmissionBlocked == true) return;
+    if (_chats[key]?.deliveryBlocksDispatch == true) return;
     if (!_navigationReleaseRequested.contains(key) || _appSuspended) {
       _dispose(key);
     }
@@ -28347,7 +28910,7 @@ class ActiveChatService {
         continue;
       }
       if (!chat.releaseRequested ||
-          chat._restSubmissionBlocked ||
+          chat.deliveryBlocksDispatch ||
           chat.sessionActivity.active ||
           chat.hasPendingBackgroundProcessRefresh ||
           chat.hasPendingDurableCancellation ||

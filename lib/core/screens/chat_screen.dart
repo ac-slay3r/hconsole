@@ -1693,6 +1693,7 @@ class _ChatScreenState extends State<ChatScreen>
   TurnOutboxStore? _turnOutbox;
   PreparedTurn? _preparedTurn;
   String? _composerPreparedTurnClientTurnId;
+  String? _hiddenLinkedDraftId;
   String? _failedTurnDiscardInFlightId;
   final Completer<bool> _initialOutboxRead = Completer<bool>();
   ActiveTurnDelivery? _attachmentDelivery;
@@ -2406,6 +2407,7 @@ class _ChatScreenState extends State<ChatScreen>
         legacy.attachments,
         profile: profile,
         preparedTurnClientTurnId: legacy.preparedTurnClientTurnId,
+        isDeliveryLinked: legacy.isDeliveryLinked,
         lifecycle: _localConversationLifecycle,
       );
       await store.clear(
@@ -2462,15 +2464,22 @@ class _ChatScreenState extends State<ChatScreen>
           draft.attachments,
           liveDeliveryAtRestore.current.attachments,
         );
+    final taggedDraft =
+        draft.isDeliveryLinked && draft.preparedTurnClientTurnId != null;
+    if (taggedDraft) _hiddenLinkedDraftId = draft.preparedTurnClientTurnId;
     _restoringDraft = true;
     setState(() {
-      _composerPreparedTurnClientTurnId = draft.preparedTurnClientTurnId;
-      if (!liveOwnsRestoredDraft &&
+      _composerPreparedTurnClientTurnId = taggedDraft
+          ? null
+          : draft.preparedTurnClientTurnId;
+      if (!taggedDraft &&
+          !liveOwnsRestoredDraft &&
           !_composerEmptiedByUser &&
           _textController.text.isEmpty) {
         _textController.text = draft.text;
       }
-      if (!liveOwnsRestoredDraft &&
+      if (!taggedDraft &&
+          !liveOwnsRestoredDraft &&
           !_composerEmptiedByUser &&
           _pendingAttachments.isEmpty) {
         _pendingAttachments.addAll(draft.attachments);
@@ -2489,21 +2498,79 @@ class _ChatScreenState extends State<ChatScreen>
     PreparedTurn? loaded = liveDelivery?.current;
     List<PreparedTurn> recoveredQueued = const [];
     if (liveDelivery == null) {
-      final recovered = await outbox.loadAllForChat(
-        widget.connection.id,
-        widget.session.id,
+      final recovered = await _chat.loadPreparedTurnsForRecovery(
+        outbox,
         profile: _recoveryProfile,
+        provisional: widget.session.isUnpersistedMobileDraft,
       );
+      if (!mounted) return;
+      for (final turn in recovered.where(
+        (turn) => !turn.queued && turn.isUnsettledSharedDelivery,
+      )) {
+        _chat.registerSharedRecovery(turn, outbox);
+      }
       recoveredQueued = recovered.where((turn) => turn.queued).toList();
       final nonQueued = recovered.where((turn) => !turn.queued).toList();
       loaded = nonQueued.isEmpty ? null : nonQueued.last;
     }
     if (!mounted) return;
+    final legacyPredecessor =
+        liveDelivery == null &&
+        loaded != null &&
+        _chat.fenceLegacyDashboardPredecessor(loaded, outbox);
+    if (!mounted) return;
+    final sharedPredecessor =
+        loaded?.isUnsettledSharedDelivery == true || legacyPredecessor
+        ? loaded
+        : null;
+    if (sharedPredecessor != null) {
+      if (liveDelivery == null || !_chat.isStreaming) {
+        _chat.registerSharedRecovery(sharedPredecessor, outbox);
+      }
+      final queueRestore = _chat.restoreQueuedTurns(recoveredQueued, outbox);
+      if (!_initialOutboxRead.isCompleted) _initialOutboxRead.complete(true);
+      setState(() {});
+      // Never install an uncertain Shared send as a retryable composer draft.
+      // Only an explicitly linked draft belongs to that send.
+      if (draft.preparedTurnClientTurnId == sharedPredecessor.clientTurnId) {
+        _hiddenLinkedDraftId = sharedPredecessor.clientTurnId;
+        if (!taggedDraft &&
+            _textController.text == draft.text &&
+            _sameAttachmentDrafts(_pendingAttachments, draft.attachments)) {
+          _draftTimer?.cancel();
+          _restoringDraft = true;
+          setState(() {
+            _textController.clear();
+            _pendingAttachments.clear();
+            _composerPreparedTurnClientTurnId = null;
+          });
+          _restoringDraft = false;
+        }
+        final durableAck =
+            liveDelivery?.hasDurableSharedAcceptance ??
+            (sharedPredecessor.sharedPrompt?.admissionId != null &&
+                (sharedPredecessor.state == PreparedTurnState.accepted ||
+                    sharedPredecessor.state == PreparedTurnState.running));
+        if (durableAck) {
+          await _clearConfirmedLinkedDraft(sharedPredecessor.clientTurnId);
+        }
+      }
+      await queueRestore;
+      if (liveDelivery == null || !_chat.isStreaming) {
+        await _chat.reconcileAfterResume();
+      }
+      return;
+    }
     if (!_initialOutboxRead.isCompleted) _initialOutboxRead.complete(true);
     if (loaded == null) {
       _composerPreparedTurnClientTurnId = null;
       await _chat.restoreQueuedTurns(recoveredQueued, outbox);
       return;
+    }
+    if (_hiddenLinkedDraftId == loaded.clientTurnId &&
+        (loaded.state == PreparedTurnState.prepared ||
+            loaded.state == PreparedTurnState.failedBeforeAcceptance)) {
+      _hiddenLinkedDraftId = null;
     }
     _preparedTurn = loaded;
     _chat.setComposerTurnAwaitingTranscriptSettlement(loaded);
@@ -2715,7 +2782,11 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   void _showHiddenRecoveredTurn(PreparedTurn prepared) {
-    if (!mounted || prepared.state == PreparedTurnState.terminal) return;
+    if (!mounted ||
+        prepared.isUnsettledSharedDelivery ||
+        prepared.state == PreparedTurnState.terminal) {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !identical(_preparedTurn, prepared)) return;
       final ambiguous = prepared.state == PreparedTurnState.ambiguous;
@@ -2742,6 +2813,7 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   Future<void> _discardRecoveredTurn(PreparedTurn prepared) async {
+    if (prepared.isUnsettledSharedDelivery) return;
     final composerStillMatches = prepared.matchesBatch(
       text: _textController.text,
       attachments: List<AttachmentDraft>.of(_pendingAttachments),
@@ -2923,8 +2995,13 @@ class _ChatScreenState extends State<ChatScreen>
     String? preparedTurnClientTurnId,
     bool preparedTurnAuthorityCaptured = false,
     bool finalDisposeSnapshot = false,
+    bool isDeliveryLinked = false,
   }) async {
     if (widget.connection.readOnly) return false;
+    // An empty composer can be hiding a submitted turn, not an empty draft.
+    if (_hiddenLinkedDraftId != null && text.isEmpty && attachments.isEmpty) {
+      return true;
+    }
     if (_disposed && !finalDisposeSnapshot) return false;
     // Leaving during secure restore must not replace unread content with empty UI.
     if (!_draftLoaded &&
@@ -2957,6 +3034,7 @@ class _ChatScreenState extends State<ChatScreen>
         preparedTurnClientTurnId: preparedTurnAuthorityCaptured
             ? preparedTurnClientTurnId
             : preparedTurnClientTurnId ?? _composerPreparedTurnClientTurnId,
+        isDeliveryLinked: isDeliveryLinked,
         lifecycle: _localConversationLifecycle,
         afterSave: previous.then((_) => true),
       );
@@ -2976,7 +3054,13 @@ class _ChatScreenState extends State<ChatScreen>
           ),
         );
       }
-      return (await Future.wait(saves)).every((committed) => committed);
+      final committed = (await Future.wait(saves)).every((value) => value);
+      if (committed &&
+          !isDeliveryLinked &&
+          (text.isNotEmpty || attachments.isNotEmpty)) {
+        _hiddenLinkedDraftId = null;
+      }
+      return committed;
     } catch (error) {
       // El borrador puede contener secretos: no se degrada a almacenamiento en
       // claro ni se incluye el error del plugin en logs.
@@ -2990,8 +3074,27 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
+  Future<void> _clearConfirmedLinkedDraft(String clientTurnId) async {
+    try {
+      final store =
+          _draftStore ?? ChatDraftStore(await SharedPreferences.getInstance());
+      for (final route in {widget.session.id, _draftRecoverySessionId}) {
+        await store.clear(
+          widget.connection.id,
+          route,
+          profile: _recoveryProfile,
+          onlyPreparedTurnClientTurnId: clientTurnId,
+        );
+      }
+      if (_hiddenLinkedDraftId == clientTurnId) _hiddenLinkedDraftId = null;
+    } catch (_) {
+      // Leave the linked copy hidden rather than attempting a broad clear.
+    }
+  }
+
   Future<bool> _clearDraft() async {
     _draftTimer?.cancel();
+    if (_hiddenLinkedDraftId != null) return true;
     if (widget.connection.readOnly) return true;
     if (!_isBotChatSurface) {
       return _saveDraftSnapshot('', const []);
@@ -7022,7 +7125,9 @@ class _ChatScreenState extends State<ChatScreen>
     // tap) must never both pass the guard above and submit twice.
     _composerSubmissionInFlight = true;
     try {
-      await _recentInterrupt.interruptBeforeSend(_chat.cancel);
+      if (!_chat.deliveryBlocksDispatch) {
+        await _recentInterrupt.interruptBeforeSend(_chat.cancel);
+      }
     } catch (_) {
       if (mounted) {
         setState(() => _composerSubmissionInFlight = false);
@@ -7091,6 +7196,7 @@ class _ChatScreenState extends State<ChatScreen>
     if (!skipSlashRouting &&
         rawComposerText.startsWith('/') &&
         shouldRouteSlashBeforeBusyAttachmentQueue(rawComposerText)) {
+      if (_chat.deliveryBlocksDispatch) return false;
       final invocation = parseSlashInvocation(rawComposerText);
       final local = parseSlashCommand(rawComposerText);
       if (local?.command.action == SlashAction.unavailable) {
@@ -7163,7 +7269,8 @@ class _ChatScreenState extends State<ChatScreen>
     // debe convertirlo en `prepared`, especialmente en transportes sin
     // idempotencia. Un texto editado sí continúa por la ruta normal con otro ID.
     final recoveredAmbiguous = _preparedTurn;
-    if (usesComposerState &&
+    if (!_chat.deliveryBlocksDispatch &&
+        usesComposerState &&
         recoveredAmbiguous != null &&
         recoveredAmbiguous.restoresComposer &&
         recoveredAmbiguous.state == PreparedTurnState.ambiguous &&
@@ -7204,6 +7311,10 @@ class _ChatScreenState extends State<ChatScreen>
         );
       }
       return true;
+    }
+    if (attachments.isNotEmpty && !await _chat.canPrepareAttachmentBatch()) {
+      if (mounted) _showAttachmentDeliveryUnavailable();
+      return false;
     }
     if (attachments.isNotEmpty &&
         !await AttachmentUploader.validateBatch(attachments)) {
@@ -7343,7 +7454,12 @@ class _ChatScreenState extends State<ChatScreen>
     // Every queued composer turn is written to the encrypted outbox before the
     // composer is cleared. This preserves FIFO across process death and keeps a
     // rejected head visible for explicit retry instead of dropping it.
-    if (_sending || waitsForExternalOwner) {
+    final waitsForDelivery = _chat.deliveryBlocksDispatch;
+    if (queueOnly ||
+        _sending ||
+        waitsForExternalOwner ||
+        waitsForDelivery ||
+        _chat.hasSharedQueueBacklog) {
       // Normal sends are next turns, never implicit steering: redirecting can
       // interrupt the live parent and its children. Steer stays a queue action.
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -7373,7 +7489,13 @@ class _ChatScreenState extends State<ChatScreen>
       );
       if (!await _chat.enqueuePreparedTurn(delivery)) {
         if (usesComposerState) await _saveDraftSnapshot(text, attachments);
-        _showOutboxUnavailable();
+        if (mounted &&
+            attachments.isNotEmpty &&
+            _chat.sharedAttachmentsUnsupported) {
+          _showAttachmentDeliveryUnavailable();
+        } else {
+          _showOutboxUnavailable();
+        }
         return false;
       }
       if (usesComposerState &&
@@ -7401,6 +7523,7 @@ class _ChatScreenState extends State<ChatScreen>
 
     final unresolvedHiddenTurn = _preparedTurn;
     if (unresolvedHiddenTurn != null &&
+        !unresolvedHiddenTurn.isUnsettledSharedDelivery &&
         !unresolvedHiddenTurn.restoresComposer &&
         unresolvedHiddenTurn.state != PreparedTurnState.terminal) {
       _showHiddenRecoveredTurn(unresolvedHiddenTurn);
@@ -7420,7 +7543,12 @@ class _ChatScreenState extends State<ChatScreen>
     // todo, antes de tocar el transporte. Un retry manual del mismo composer
     // reutiliza el ID; servidores heredados no reciben este campo todavía.
     final now = DateTime.now().millisecondsSinceEpoch;
-    final existing = _preparedTurn;
+    final previous = _preparedTurn;
+    final existing =
+        previous?.transport == PreparedTurnTransport.sharedDesktop &&
+            previous?.state != PreparedTurnState.failedBeforeAcceptance
+        ? null
+        : previous;
     final profile = _effectiveSessionProfile;
     final sameRecoveredBatch =
         existing?.matchesBatch(
@@ -7501,6 +7629,25 @@ class _ChatScreenState extends State<ChatScreen>
     // al terminar y notifica si la app está en 2º plano. La UI reacciona vía
     // _onChatEvent. Registramos la sesión como activa para el indicador de lista.
     final delivery = ActiveTurnDelivery(prepared: prepared, store: outbox);
+    final linksDraft = textOverride == null && _chat.mayUseSharedDashboard;
+    if (linksDraft) {
+      _draftTimer?.cancel();
+      if (!await _saveDraftSnapshot(
+        text,
+        attachments,
+        preparedTurnClientTurnId: prepared.clientTurnId,
+        isDeliveryLinked: true,
+      )) {
+        _showOutboxUnavailable();
+        return false;
+      }
+      if (!mounted ||
+          _textController.text != composerTextAtSubmit ||
+          !_sameAttachmentDrafts(_pendingAttachments, attachments)) {
+        if (mounted) _scheduleDraftSave();
+        return false;
+      }
+    }
     _observeAttachmentDelivery(delivery);
     final acceptedFuture = _chat.send(
       fullText: prepared.fullText,
@@ -7545,6 +7692,11 @@ class _ChatScreenState extends State<ChatScreen>
       FocusManager.instance.primaryFocus?.unfocus();
     }
     final accepted = await acceptedFuture;
+    if (!accepted && delivery.current.isUnsettledSharedDelivery) {
+      _preparedTurn = null;
+      if (linksDraft) _hiddenLinkedDraftId = prepared.clientTurnId;
+      return false;
+    }
     if (!accepted) {
       // El transporte no confirmó el turno. Texto y lote permanecen tanto en
       // pantalla como en el borrador persistente; reintentar no pierde imágenes.
@@ -7588,7 +7740,8 @@ class _ChatScreenState extends State<ChatScreen>
     final acceptedTurn = delivery.current;
     _preparedTurn = acceptedTurn;
     _composerPreparedTurnClientTurnId = null;
-    if (delivery.persistenceFailed) {
+    if (delivery.persistenceFailed &&
+        acceptedTurn.transport != PreparedTurnTransport.sharedDesktop) {
       // El servidor ya confirmó el prompt; no se vuelve a habilitar como si no
       // se hubiera enviado. Intentamos retirar cualquier marca obsoleta.
       try {
@@ -7622,7 +7775,14 @@ class _ChatScreenState extends State<ChatScreen>
       // pantalla y el usuario ya no necesita editar el lote aceptado.
       FocusManager.instance.primaryFocus?.unfocus();
     }
-    if (canReleaseSubmittedDraft) {
+    if (linksDraft &&
+        acceptedTurn.transport == PreparedTurnTransport.sharedDesktop) {
+      if (delivery.hasDurableSharedAcceptance) {
+        await _clearConfirmedLinkedDraft(prepared.clientTurnId);
+      } else {
+        _hiddenLinkedDraftId = prepared.clientTurnId;
+      }
+    } else if (canReleaseSubmittedDraft) {
       await _clearDraft();
     } else {
       // El usuario empezó un turno nuevo mientras esperaba el ACK. Ese draft
@@ -7635,6 +7795,19 @@ class _ChatScreenState extends State<ChatScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
     }
     return true;
+  }
+
+  void _showAttachmentDeliveryUnavailable() {
+    HermesNotice.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _chat.sharedAttachmentsUnsupported
+              ? 'Attachments are not supported for Shared Gateway. Your draft is unchanged.'
+              : 'Attachment support could not be verified. Your draft is unchanged.',
+        ),
+      ),
+      kind: HermesNoticeKind.warning,
+    );
   }
 
   Future<void> _persistAutoTitleIfNeeded(String prompt) async {
@@ -7697,6 +7870,10 @@ class _ChatScreenState extends State<ChatScreen>
     // The error bubble remembers its own prompt; after a relaunch the screen's
     // last prompt can be empty while the bubble is still on screen.
     final prompt = _lastPrompt.isNotEmpty ? _lastPrompt : (bubblePrompt ?? '');
+    if (_chat.deliveryBlocksDispatch) {
+      await _chat.reconcileAfterResume();
+      return;
+    }
     if (_chat.awaitingDurableTurnRecovery) {
       final reconciled = await _chat.reconcileAfterResume();
       if (reconciled || !mounted || _chat.state != ChatPipelineState.failed) {
@@ -12461,6 +12638,7 @@ class _ChatScreenState extends State<ChatScreen>
       _showOutboxUnavailable();
       return;
     }
+    if (_chat.cannotSendUnsavedVoice) return;
     final perf = Stopwatch()..start();
     debugPrint('[VOICE-PERF] voice.button.tap');
     if (widget.connection.readOnly) {
@@ -13088,68 +13266,83 @@ class _ChatScreenState extends State<ChatScreen>
   Widget _buildQueueStrip(HermesThemeColors colors) {
     final queuedEntries = _chat.queuedEntries;
     final queuedCount = queuedEntries.length;
-    if (queuedCount == 0) return const SizedBox.shrink();
+    final deliveryUnconfirmed = _chat.showSharedDeliveryUnconfirmed;
+    if (queuedCount == 0 && !deliveryUnconfirmed) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(18, 2, 18, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Semantics(
-            button: true,
-            expanded: _queueExpanded,
-            child: InkWell(
-              key: const ValueKey('chat-queue-toggle'),
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => setState(() => _queueExpanded = !_queueExpanded),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.schedule_rounded,
-                      size: 14,
-                      color: colors.textSecondary,
-                    ),
-                    const SizedBox(width: 7),
-                    Text(
-                      _chat.queueParked
-                          ? Strings.of(
-                              context,
-                            ).chaQueuedPausedCount(queuedCount)
-                          : Strings.of(context).chaQueuedCount(queuedCount),
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.8,
+          if (deliveryUnconfirmed)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Delivery unconfirmed',
+                style: TextStyle(color: colors.textSecondary),
+              ),
+            ),
+          if (queuedCount != 0)
+            Semantics(
+              button: true,
+              expanded: _queueExpanded,
+              child: InkWell(
+                key: const ValueKey('chat-queue-toggle'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => setState(() => _queueExpanded = !_queueExpanded),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.schedule_rounded,
+                        size: 14,
                         color: colors.textSecondary,
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
+                      const SizedBox(width: 7),
+                      Text(
                         _chat.queueParked
-                            ? Strings.of(context).chaQueueParkedNote
-                            : Strings.of(context).chaQueuedNote,
-                        overflow: TextOverflow.ellipsis,
+                            ? Strings.of(
+                                context,
+                              ).chaQueuedPausedCount(queuedCount)
+                            : Strings.of(context).chaQueuedCount(queuedCount),
                         style: TextStyle(
-                          fontSize: 10,
-                          color: colors.textDisabled,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.8,
+                          color: colors.textSecondary,
                         ),
                       ),
-                    ),
-                    Icon(
-                      _queueExpanded
-                          ? Icons.expand_less_rounded
-                          : Icons.expand_more_rounded,
-                      size: 20,
-                      color: colors.textSecondary,
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          (_chat.deliveryBlocksDispatch ||
+                                  _chat.hasSharedQueueBacklog)
+                              ? 'Queued on this device'
+                              : _chat.queueParked
+                              ? Strings.of(context).chaQueueParkedNote
+                              : Strings.of(context).chaQueuedNote,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: colors.textDisabled,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        _queueExpanded
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 20,
+                        color: colors.textSecondary,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
           if (_chat.queueParked)
             Align(
               alignment: Alignment.centerRight,
@@ -13219,6 +13412,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   Widget? _composerVoiceModeAction(HermesThemeColors colors, bool showStop) {
     if (!(kVoiceRuntimeEnabled &&
+        !_chat.cannotSendUnsavedVoice &&
         _allowsDedicatedVoiceLaunch &&
         _nothingToSend &&
         !showStop &&

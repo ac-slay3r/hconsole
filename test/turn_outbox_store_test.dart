@@ -19,6 +19,8 @@ void main() {
   Completer<void>? blockedWriteEntered;
   Completer<void>? releaseBlockedWrite;
   var blockNextOutboxWrite = false;
+  String? rejectedOutboxWrite;
+  var rejectNextOutboxWrite = false;
 
   setUp(() {
     secure.clear();
@@ -28,6 +30,8 @@ void main() {
     blockedWriteEntered = null;
     releaseBlockedWrite = null;
     blockNextOutboxWrite = false;
+    rejectedOutboxWrite = null;
+    rejectNextOutboxWrite = false;
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
@@ -36,6 +40,12 @@ void main() {
                 (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
             switch (call.method) {
               case 'write':
+                if (args['key'] == 'chat_turn_outbox_v1' &&
+                    rejectNextOutboxWrite) {
+                  rejectNextOutboxWrite = false;
+                  rejectedOutboxWrite = args['value'] as String;
+                  throw PlatformException(code: 'fixture_write_failed');
+                }
                 if (args['key'] == 'chat_turn_outbox_v1' &&
                     blockNextOutboxWrite) {
                   blockNextOutboxWrite = false;
@@ -83,6 +93,247 @@ void main() {
       queued: queued,
     );
   }
+
+  const bindingBase = 'https://dashboard.example/CaseSensitive';
+  PreparedTurn acceptedDraft() =>
+      turn(session: 'mob-draft', profile: 'default').copyWith(
+        transport: PreparedTurnTransport.sharedDesktop,
+        state: PreparedTurnState.accepted,
+        retryBoundary: const PreparedTurnRetryBoundary.knownMissing()
+            .withCreatedSessionId('canonical'),
+        sharedPrompt: const PreparedSharedPrompt(
+          dashboardBase: bindingBase,
+          sessionId: 'canonical',
+          profileId: 'owner',
+          submissionId: 't1',
+          admissionId: 'receipt',
+        ),
+      );
+
+  test(
+    'Shared terminal cannot commit a provisional alias without its saved receipt',
+    () async {
+      final stale = acceptedDraft().copyWith(state: PreparedTurnState.terminal);
+      await expectLater(TurnOutboxStore().save(stale), throwsStateError);
+      expect(secure, isEmpty);
+    },
+  );
+
+  test(
+    'a route-only legacy binding cannot witness a terminal admission',
+    () async {
+      final store = TurnOutboxStore();
+      const kind = 'shared_draft_binding_v1';
+      final key =
+          '$kind:${jsonEncode(['c1', 'default', 'mob-draft', 'canonical', bindingBase])}';
+      final raw = jsonEncode({
+        key: {
+          'record_type': kind,
+          'connection_id': 'c1',
+          'profile': 'default',
+          'draft_id': 'mob-draft',
+          'canonical_id': 'canonical',
+          'dashboard_base': bindingBase,
+        },
+      });
+      secure['chat_turn_outbox_v1'] = raw;
+      expect(
+        await store.loadSharedDraftBindings(
+          connectionId: 'c1',
+          profile: 'default',
+          draftId: 'mob-draft',
+          dashboardBase: bindingBase,
+        ),
+        {'canonical'},
+      );
+      await expectLater(
+        store.commitSharedTerminal(
+          acceptedDraft().copyWith(state: PreparedTurnState.terminal),
+        ),
+        throwsStateError,
+      );
+      expect(secure['chat_turn_outbox_v1'], raw);
+    },
+  );
+
+  test('Shared terminal and draft binding are one encrypted write', () async {
+    final store = TurnOutboxStore();
+    final accepted = acceptedDraft();
+    final terminal = accepted.copyWith(state: PreparedTurnState.terminal);
+    await store.save(accepted);
+    const key = 'chat_turn_outbox_v1';
+    final before = secure[key];
+    rejectNextOutboxWrite = true;
+    await expectLater(store.save(terminal), throwsA(isA<PlatformException>()));
+    expect(secure[key], before);
+    final attempted = jsonDecode(rejectedOutboxWrite!) as Map;
+    expect(attempted[accepted.storageId]['state'], 'terminal');
+    expect(
+      attempted.values.where(
+        (record) => record['record_type'] == 'shared_draft_binding_v1',
+      ),
+      hasLength(1),
+    );
+    await store.save(terminal);
+    await store
+        .prune(); // A cold compactor can win before explicit terminal deletion.
+    final reader = TurnOutboxStore();
+    final compacted = secure[key];
+    expect(await reader.commitSharedTerminal(terminal), isFalse);
+    expect(
+      secure[key],
+      compacted,
+      reason: 'an observer must not rewrite the outbox',
+    );
+    Future<Set<String>> lookup({
+      String profile = 'default',
+      String base = bindingBase,
+    }) => reader.loadSharedDraftBindings(
+      connectionId: 'c1',
+      profile: profile,
+      draftId: 'mob-draft',
+      dashboardBase: base,
+    );
+    expect(await lookup(), {'canonical'});
+    expect(await lookup(profile: 'other'), isEmpty);
+    expect(
+      await lookup(base: 'https://dashboard.example/casesensitive'),
+      isEmpty,
+    );
+    await store.deleteForChat('c1', 'canonical', profile: 'default');
+    expect(await lookup(), isEmpty);
+  });
+
+  test('Shared scope save rejects a discarded identity', () async {
+    final store = TurnOutboxStore();
+    final rejected = turn(
+      profile: 'default',
+      state: PreparedTurnState.failedBeforeAcceptance,
+    );
+    await store.save(rejected);
+    expect(await store.discardFailedBeforeAcceptance(rejected), isTrue);
+    final shared = rejected.copyWith(
+      transport: PreparedTurnTransport.sharedDesktop,
+      state: PreparedTurnState.submitting,
+    );
+    await expectLater(store.save(shared), throwsStateError);
+    expect(await store.loadAllForChat('c1', 's1', profile: 'default'), isEmpty);
+  });
+
+  test(
+    'denied stale delete cannot invalidate the pending Shared ACK write',
+    () async {
+      final store = TurnOutboxStore();
+      final stale = turn(profile: 'default');
+      final preAck = stale.copyWith(
+        transport: PreparedTurnTransport.sharedDesktop,
+        state: PreparedTurnState.submitting,
+      );
+      await store.save(preAck);
+      blockedWriteEntered = Completer<void>();
+      releaseBlockedWrite = Completer<void>();
+      blockNextOutboxWrite = true;
+      final hold = store.save(turn(id: 'other', session: 'elsewhere'));
+      await blockedWriteEntered!.future;
+      final ack = store.save(
+        preAck.copyWith(state: PreparedTurnState.accepted),
+      );
+      final staleDelete = expectLater(store.delete(stale), throwsStateError);
+      releaseBlockedWrite!.complete();
+      await Future.wait([hold, ack, staleDelete]);
+      final stored = await TurnOutboxStore().loadAllForChat(
+        'c1',
+        's1',
+        profile: 'default',
+      );
+      expect(stored.single.state, PreparedTurnState.accepted);
+    },
+  );
+
+  test(
+    'Shared admission marker rejects stale cleanup and allows a queued successor',
+    () async {
+      final store = TurnOutboxStore();
+      final stale = turn(profile: 'default');
+      final scoped = stale.copyWith(
+        transport: PreparedTurnTransport.sharedDesktop,
+        state: PreparedTurnState.submitting,
+        sharedPrompt: PreparedSharedPrompt(
+          dashboardBase: 'https://dashboard.example/CaseSensitive',
+          sessionId: 'stored',
+          profileId: 'owner',
+          submissionId: stale.clientTurnId,
+        ),
+      );
+      await store.save(scoped);
+      await expectLater(store.delete(stale), throwsStateError);
+      await expectLater(store.save(stale), throwsStateError);
+      final next = turn(
+        id: 'successor',
+        profile: 'default',
+        queued: true,
+        queueOrder: 2,
+      );
+      await store.save(next);
+      await expectLater(
+        store.save(next.copyWith(state: PreparedTurnState.submitting)),
+        throwsStateError,
+      );
+      final restored = await TurnOutboxStore().loadAllForChat(
+        'c1',
+        's1',
+        profile: 'default',
+      );
+      expect(
+        restored.map((item) => item.clientTurnId),
+        containsAll([stale.clientTurnId, next.clientTurnId]),
+      );
+      final predecessor = restored.singleWhere(
+        (item) => item.clientTurnId == stale.clientTurnId,
+      );
+      expect(predecessor.state, PreparedTurnState.ambiguous);
+      expect(
+        predecessor.sharedPrompt?.dashboardBase,
+        'https://dashboard.example/CaseSensitive',
+      );
+    },
+  );
+
+  test(
+    'canonical chat restore finds a Shared marker saved under its draft route',
+    () async {
+      final store = TurnOutboxStore();
+      final marker = turn(profile: 'default').copyWith(
+        transport: PreparedTurnTransport.sharedDesktop,
+        state: PreparedTurnState.accepted,
+        sharedPrompt: const PreparedSharedPrompt(
+          dashboardBase: 'https://dashboard.example/CaseSensitive',
+          sessionId: 'canonical-s1',
+          profileId: 'owner',
+          submissionId: 't1',
+          admissionId: 'server-id',
+        ),
+      );
+      await store.save(marker);
+      final cold = TurnOutboxStore();
+      expect(
+        (await cold.loadAllForChat(
+          'c1',
+          'canonical-s1',
+          profile: 'default',
+        )).single.storageId,
+        marker.storageId,
+      );
+      expect(
+        await cold.loadAllForChat('c1', 'canonical-s1', profile: 'other'),
+        isEmpty,
+      );
+      expect(
+        await cold.loadAllForChat('other', 'canonical-s1', profile: 'default'),
+        isEmpty,
+      );
+    },
+  );
 
   for (final cold in [false, true]) {
     test(
