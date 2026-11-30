@@ -8,10 +8,13 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import base64
+import hashlib
 from pathlib import Path
 import re
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -306,6 +309,11 @@ def run_smoke(args):
 
 def run_cases(args, root, hermes_home, source, inference_port, env):
     gateway_key, password = fixture_secret(), fixture_secret()
+    if args.with_legacy_image_cache:
+        # An empty directory does not activate Hermes's legacy-path resolver.
+        legacy = hermes_home / 'image_cache'
+        legacy.mkdir(mode=0o700)
+        (legacy / 'legacy-cache-fixture').write_bytes(b'fixture')
     (hermes_home / "config.yaml").write_text(json.dumps({
         "model": {"default": MODEL, "provider": "custom", "base_url": f"http://{LOOPBACK}:{inference_port}/v1", "context_length": 65536},
         "memory": {"memory_enabled": False, "user_profile_enabled": False},
@@ -339,6 +347,11 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
                         credential["HCONSOLE_QA_REQUIRE_IDEMPOTENCY"] = "1"
                     if mode == 'shared':
                         credential['HCONSOLE_QA_SHARED_DASHBOARD'] = '1'
+                        if args.require_shared_image_admission:
+                            credential['HCONSOLE_QA_REQUIRE_SHARED_IMAGE_ADMISSION'] = '1'
+                            credential['HCONSOLE_QA_LOST_IMAGE_ACK_EVIDENCE'] = str(root / 'lost-image-ack.json')
+                        if args.with_legacy_image_cache:
+                            credential['HCONSOLE_QA_WITH_LEGACY_IMAGE_CACHE'] = '1'
                         if args.require_activity_history:
                             credential['HCONSOLE_QA_REQUIRE_ACTIVITY_HISTORY'] = '1'
                 client_mode = 'dashboard' if mode == 'shared' else mode
@@ -348,10 +361,63 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
                 ) as flutter:
                     if (status := flutter.wait(timeout=150)) != 0:
                         raise RuntimeError(f"Flutter tests exited {status}")
+                if mode == 'shared' and args.require_shared_image_admission:
+                    verify_image_admissions(hermes_home, args.with_legacy_image_cache)
+                    verify_lost_image_ack(hermes_home, root / 'lost-image-ack.json')
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             failures.append(f"{mode}: {exc}")
     if failures:
         raise RuntimeError("\n".join(failures))
+
+
+def verify_image_admissions(home, legacy_cache):
+    # Read only the disposable authority's ledger; fixture inference does not
+    # imply that an image actually made it into durable turn identity.
+    ids = ('hconsole-real-app-screenshot', 'hconsole-image-contract-fixture',
+           'hconsole-image-contract-follower')
+    with sqlite3.connect(f'{(home / "state.db").as_uri()}?mode=ro', uri=True) as db:
+        rows = db.execute('SELECT request_id, payload_json, status FROM session_admissions '
+                          'WHERE request_id IN (?, ?, ?)', ids).fetchall()
+    by_id = {identifier: (json.loads(payload), status) for identifier, payload, status in rows}
+    if len(rows) != (1 if legacy_cache else 3) or len(by_id) != len(rows):
+        raise RuntimeError('Unexpected number of committed image/follower fixture admissions')
+    app, status = by_id[ids[0]]
+    png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42'
+                           'mP8/x8AAusB9Wl2nL8AAAAASUVORK5CYII=')
+    expected = [hashlib.sha256(value).hexdigest() for value in (png, png + b'\x00')]
+    images = app.get('attachments_v1', {})
+    if (status != 'terminal' or images.get('media_types') != ['image/png', 'image/png']
+            or [image['sha256'] for image in images.get('media', [])] != expected):
+        raise RuntimeError('App terminal admission did not retain the ordered image bytes')
+    if not legacy_cache and 'attachments_v1' in by_id[ids[2]][0]:
+        raise RuntimeError('Unconsumed stage contaminated the text-only follower')
+    print('Shared image ledger: ordered app bytes, exactly one terminal app admission'
+          + ('' if legacy_cache else ', no images in text-only follower'), flush=True)
+
+
+def verify_lost_image_ack(home, evidence_path):
+    evidence = json.loads(evidence_path.read_text())
+    with sqlite3.connect(f'{(home / "state.db").as_uri()}?mode=ro', uri=True) as db:
+        # Count all admissions for this new session, not just matching request
+        # IDs. This also catches a replay that minted a fresh submission ID.
+        rows = db.execute('SELECT request_id, admission_id, payload_json, status '
+                          'FROM session_admissions WHERE target_session_id = ?',
+                          (evidence['session_id'],)).fetchall()
+    if len(rows) != 1:
+        raise RuntimeError(f'Lost image ACK: expected one admission, found {len(rows)}')
+    request_id, admission_id, payload, status = rows[0]
+    if (request_id != 'hconsole-app-screenshot-lost-ack'
+            or admission_id != evidence['admission_id'] or status != 'terminal'):
+        raise RuntimeError('Lost image ACK: ledger does not match the withheld terminal admission')
+    png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42'
+                           'mP8/x8AAusB9Wl2nL8AAAAASUVORK5CYII=')
+    images = json.loads(payload).get('attachments_v1', {})
+    if (images.get('media_types') != ['image/png']
+            or [item['sha256'] for item in images.get('media', [])]
+            != [hashlib.sha256(png).hexdigest()]):
+        raise RuntimeError('Lost image ACK: admission did not preserve the original PNG bytes')
+    print('Lost image ACK ledger: 1 matching terminal admission, original PNG digest, 0 followers',
+          flush=True)
 
 
 def main():
@@ -372,11 +438,19 @@ def main():
                         help="Require client_turn_id submission instead of the compatibility turn")
     parser.add_argument('--require-activity-history', action='store_true',
                         help='Read the shared Dashboard turn from its durable activity journal')
+    parser.add_argument('--require-shared-image-admission', action='store_true',
+                        help='Exercise staged images and explicit attachment admission on the shared owner')
+    parser.add_argument('--with-legacy-image-cache', action='store_true',
+                        help='Exercise an upgraded profile with a populated legacy image cache')
     args = parser.parse_args()
     if args.android_serial and (args.surface != ['shared'] or not re.fullmatch(r'emulator-[0-9]+', args.android_serial)):
         parser.error('--android-serial requires an emulator serial and --surface shared')
     if args.require_dashboard_idempotency and args.surface and 'dashboard' not in args.surface:
         parser.error('--require-dashboard-idempotency requires the standalone Dashboard surface')
+    if args.require_shared_image_admission and args.surface and 'shared' not in args.surface:
+        parser.error('--require-shared-image-admission requires the shared surface')
+    if args.with_legacy_image_cache and (not args.require_shared_image_admission or args.surface != ['shared']):
+        parser.error('--with-legacy-image-cache requires --surface shared --require-shared-image-admission')
     # Do not resolve symlinks on a venv interpreter: bin/python may point out of its venv.
     for name in ("source", "python", "flutter", "pub_cache"):
         setattr(args, name, getattr(args, name).expanduser().absolute())

@@ -29,6 +29,9 @@ class AttachmentDraft {
   final String mimeType;
   final int sizeBytes;
   final String localPath;
+
+  /// A shared FIFO entry can only submit these exact bytes.
+  final String? contentSha256;
   final AttachmentUploadState uploadState;
   final int attempt;
   final AttachmentErrorKind? errorKind;
@@ -48,6 +51,7 @@ class AttachmentDraft {
     required this.mimeType,
     required this.sizeBytes,
     required this.localPath,
+    this.contentSha256,
     this.uploadState = AttachmentUploadState.pending,
     this.attempt = 0,
     this.errorKind,
@@ -63,6 +67,7 @@ class AttachmentDraft {
     'mime_type': mimeType,
     'size_bytes': sizeBytes,
     'local_path': localPath,
+    if (contentSha256 != null) 'content_sha256': contentSha256,
     'upload_state': uploadState.name,
     'attempt': attempt,
     if (errorKind != null) 'error_kind': errorKind!.name,
@@ -100,6 +105,7 @@ class AttachmentDraft {
       mimeType: mimeType,
       sizeBytes: sizeBytes,
       localPath: localPath,
+      contentSha256: _nullableString(json['content_sha256']),
       uploadState: AttachmentUploadState.values.firstWhere(
         (value) => value.name == rawState,
         orElse: () => AttachmentUploadState.pending,
@@ -129,6 +135,7 @@ class AttachmentDraft {
     String? mimeType,
     int? sizeBytes,
     String? localPath,
+    String? contentSha256,
     AttachmentUploadState? uploadState,
     int? attempt,
     Object? errorKind = _unsetAttachmentValue,
@@ -142,6 +149,7 @@ class AttachmentDraft {
     mimeType: mimeType ?? this.mimeType,
     sizeBytes: sizeBytes ?? this.sizeBytes,
     localPath: localPath ?? this.localPath,
+    contentSha256: contentSha256 ?? this.contentSha256,
     uploadState: uploadState ?? this.uploadState,
     attempt: attempt ?? this.attempt,
     errorKind: identical(errorKind, _unsetAttachmentValue)

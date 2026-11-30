@@ -21,6 +21,7 @@ enum PreparedTurnTransport {
   bridgeLocal,
   unknown,
   sharedDesktop,
+  sharedImageStaging,
 }
 
 /// Qué había en el transcript durable visible JUSTO antes de enviar el turno.
@@ -315,6 +316,9 @@ class PreparedTurn {
   final PreparedRestRunReceipt? restRunReceipt;
   final PreparedSharedPrompt? sharedPrompt;
 
+  /// A revocable claim that can stage bytes but cannot submit a prompt.
+  final String? imageStagingClaim;
+
   const PreparedTurn({
     required this.connectionId,
     required this.sessionId,
@@ -341,6 +345,7 @@ class PreparedTurn {
     this.retryBoundary,
     this.restRunReceipt,
     this.sharedPrompt,
+    this.imageStagingClaim,
   }) : fullText = fullText ?? text;
 
   bool get isUnsettledRestDelivery =>
@@ -356,7 +361,16 @@ class PreparedTurn {
       transport == PreparedTurnTransport.sharedDesktop && _isUnsettled;
 
   bool get isUnsettledLegacyDesktopDelivery =>
-      transport == PreparedTurnTransport.desktop && _isUnsettled;
+      _isUnsettled &&
+      (transport == PreparedTurnTransport.desktop ||
+          (queueDashboardBase != null &&
+              (transport == PreparedTurnTransport.unknown ||
+                  transport == PreparedTurnTransport.sharedImageStaging)));
+
+  bool get isSharedImageStaging =>
+      transport == PreparedTurnTransport.sharedImageStaging &&
+      state == PreparedTurnState.prepared &&
+      (imageStagingClaim?.isNotEmpty ?? false);
 
   bool get _isUnsettled => const {
     PreparedTurnState.submitting,
@@ -428,6 +442,7 @@ class PreparedTurn {
     PreparedTurnRetryBoundary? retryBoundary,
     PreparedRestRunReceipt? restRunReceipt,
     PreparedSharedPrompt? sharedPrompt,
+    String? imageStagingClaim,
   }) => PreparedTurn(
     connectionId: connectionId,
     sessionId: sessionId,
@@ -454,6 +469,11 @@ class PreparedTurn {
     retryBoundary: retryBoundary ?? this.retryBoundary,
     restRunReceipt: restRunReceipt ?? this.restRunReceipt,
     sharedPrompt: sharedPrompt ?? this.sharedPrompt,
+    imageStagingClaim:
+        (transport ?? this.transport) ==
+            PreparedTurnTransport.sharedImageStaging
+        ? imageStagingClaim ?? this.imageStagingClaim
+        : null,
   );
 
   Map<String, dynamic> toJson() => {
@@ -485,6 +505,7 @@ class PreparedTurn {
     if (retryBoundary != null) 'retry_boundary': retryBoundary!.toJson(),
     if (restRunReceipt != null) 'rest_run_receipt': restRunReceipt!.toJson(),
     if (sharedPrompt != null) 'shared_prompt': sharedPrompt!.toJson(),
+    if (imageStagingClaim != null) 'image_staging_claim': imageStagingClaim,
   };
 
   factory PreparedTurn.fromJson(Map<String, dynamic> json) {
@@ -606,6 +627,7 @@ class PreparedTurn {
           : null,
       retryBoundary: PreparedTurnRetryBoundary.fromJson(json['retry_boundary']),
       sharedPrompt: PreparedSharedPrompt.fromJson(json['shared_prompt']),
+      imageStagingClaim: json['image_staging_claim'] as String?,
       restRunReceipt: persistedSchema == schemaVersion
           ? PreparedRestRunReceipt.fromJson(json['rest_run_receipt'])
           : null,

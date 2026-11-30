@@ -7312,7 +7312,8 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return true;
     }
-    if (attachments.isNotEmpty && !await _chat.canPrepareAttachmentBatch()) {
+    if (attachments.isNotEmpty &&
+        !await _chat.canPrepareAttachmentBatch(attachments)) {
       if (mounted) _showAttachmentDeliveryUnavailable();
       return false;
     }
@@ -7463,6 +7464,11 @@ class _ChatScreenState extends State<ChatScreen>
         _chat.usesSharedQueueForComposer) {
       // Normal sends are next turns, never implicit steering: redirecting can
       // interrupt the live parent and its children. Steer stays a queue action.
+      if (usesComposerState &&
+          !_sameAttachmentDrafts(_pendingAttachments, attachments)) {
+        _scheduleDraftSave();
+        return false;
+      }
       final now = DateTime.now().millisecondsSinceEpoch;
       final prepared = PreparedTurn(
         connectionId: widget.connection.id,
@@ -7492,7 +7498,8 @@ class _ChatScreenState extends State<ChatScreen>
         if (usesComposerState) await _saveDraftSnapshot(text, attachments);
         if (mounted &&
             attachments.isNotEmpty &&
-            _chat.sharedAttachmentsUnsupported) {
+            (_chat.sharedAttachmentsUnsupported ||
+                _chat.usesSharedQueueForComposer)) {
           _showAttachmentDeliveryUnavailable();
         } else {
           _showOutboxUnavailable();

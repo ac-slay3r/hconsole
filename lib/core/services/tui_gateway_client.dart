@@ -1618,6 +1618,136 @@ class TuiGatewayClient
   bool get usesSharedSessionAuthority =>
       _connected && _connectionSessionAuthority;
 
+  Future<bool> canSubmitSharedImages({bool Function()? canProbe}) async {
+    final generation = _socketGeneration;
+    final channel = _channel;
+    final base = sharedDashboardBase;
+    bool current() =>
+        usesSharedSessionAuthority &&
+        _dashboard.hasCurrentAuthority &&
+        generation == _socketGeneration &&
+        identical(channel, _channel) &&
+        base != null &&
+        base == sharedDashboardBase &&
+        base == SavedGatewayBinding.canonicalBase(_dashboard.baseUrl) &&
+        (canProbe?.call() ?? true);
+    if (!current()) return false;
+    try {
+      final exclusive = await _requireExclusiveSubmitCapabilityProof();
+      if (!current() ||
+          exclusive.generation != generation ||
+          !identical(exclusive.channel, channel)) {
+        return false;
+      }
+      final proof = _sessionAuthorityProof ??= _describeSharedAuthority();
+      try {
+        final described = await proof;
+        return described.gui &&
+            current() &&
+            await _dashboard.hasChatImageUpload(canDispatch: current) &&
+            current();
+      } catch (_) {
+        if (identical(_sessionAuthorityProof, proof)) {
+          _sessionAuthorityProof = null;
+        }
+        return false;
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The mounted browser uploader resolves the same profile cache as durable
+  /// admission, including upgraded profiles that still use `image_cache`.
+  Future<void> submitSharedImagePrompt(
+    String sessionId,
+    String text,
+    List<({String filename, String mime, List<int> bytes})> images, {
+    required bool Function() canStage,
+  }) async {
+    const refused = TuiGatewayRpcError(
+      'prompt.submit',
+      'Could not stage Shared Gateway images. No prompt was sent.',
+      origin: CompressionFailureOrigin.localPreflight,
+    );
+    final generation = _socketGeneration;
+    final channel = _channel;
+    final base = sharedDashboardBase;
+    final session = _sharedSessions[sessionId];
+    bool current() =>
+        usesSharedSessionAuthority &&
+        _dashboard.hasCurrentAuthority &&
+        generation == _socketGeneration &&
+        identical(channel, _channel) &&
+        base != null &&
+        base == sharedDashboardBase &&
+        base == SavedGatewayBinding.canonicalBase(_dashboard.baseUrl) &&
+        _sharedSessions[sessionId] == session &&
+        canStage();
+    bool canDispatch() =>
+        current() &&
+        _exclusiveSubmitCapabilityGeneration == generation &&
+        _exclusiveSubmitCapabilityAllowed == true;
+    if (session == null ||
+        images.isEmpty ||
+        images.length > 10 ||
+        Zone.current[_sharedSubmissionZoneKey] == null ||
+        !current() ||
+        !await canSubmitSharedImages(canProbe: current) ||
+        !canDispatch()) {
+      throw refused;
+    }
+    final profile = session.selector;
+    final endpoint = profile == null
+        ? 'chat/image-upload'
+        : 'chat/image-upload?profile=${Uri.encodeQueryComponent(profile)}';
+    final attachments = <Map<String, String>>[];
+    final home = session.profileId
+        .replaceAll('\\', '/')
+        .replaceFirst(RegExp(r'/+$'), '');
+    for (final image in images) {
+      if (!canDispatch()) throw refused;
+      try {
+        final stage = await _dashboard.apiPost(
+          endpoint,
+          body: {
+            'filename': image.filename,
+            'data_url':
+                'data:${image.mime};base64,${base64Encode(image.bytes)}',
+          },
+          timeout: const Duration(seconds: 45),
+          canDispatch: canDispatch,
+        );
+        final path = stage['path'];
+        final name = stage['name'];
+        if (!canDispatch() ||
+            stage['ok'] != true ||
+            path is! String ||
+            name is! String ||
+            !RegExp(r'^dashboard_[A-Za-z0-9_.-]+$').hasMatch(name) ||
+            stage['bytes'] != image.bytes.length ||
+            stage['mime_type'] != image.mime ||
+            !{
+              '$home/cache/images/$name',
+              '$home/image_cache/$name',
+            }.contains(path.replaceAll('\\', '/'))) {
+          throw refused;
+        }
+        attachments.add({'path': path, 'mime': image.mime});
+      } catch (_) {
+        throw refused;
+      }
+    }
+    if (!canDispatch()) throw refused;
+    await _requestSharedSessionMutation(
+      'prompt.submit',
+      {'session_id': sessionId, 'text': text, 'attachments': attachments},
+      generation: generation,
+      timeout: const Duration(seconds: 120),
+      canDispatch: canDispatch,
+    );
+  }
+
   /// `gateway.ready.change_events` of the current connection: the backend
   /// broadcasts sessions/cron/process changes, so polls can be demoted to slow
   /// safety backstops (Hermes Desktop does the same).
@@ -3003,6 +3133,7 @@ class TuiGatewayClient
     Map<String, dynamic> params, {
     required int generation,
     required Duration timeout,
+    bool Function()? canDispatch,
   }) async {
     TuiGatewayRpcError preflight(String message) => TuiGatewayRpcError(
       method,
@@ -3023,6 +3154,7 @@ class TuiGatewayClient
     }
     if (generation != _socketGeneration ||
         !usesSharedSessionAuthority ||
+        canDispatch?.call() == false ||
         (Zone.current[_compressionAuthorization] as bool Function()?)?.call() ==
             false) {
       throw preflight('Shared Gateway connection changed before dispatch');
@@ -3049,7 +3181,12 @@ class TuiGatewayClient
     } else {
       // Never turn a legacy rewind, interrupted or strict send into a plain queue send.
       if (wire.keys.any(
-        (key) => !const {'session_id', 'text', 'queued'}.contains(key),
+        (key) => !const {
+          'session_id',
+          'text',
+          'queued',
+          'attachments',
+        }.contains(key),
       )) {
         throw preflight(
           'Shared Gateway does not support this prompt submission mode',
@@ -3090,6 +3227,7 @@ class TuiGatewayClient
       }
       if (generation != _socketGeneration ||
           !usesSharedSessionAuthority ||
+          canDispatch?.call() == false ||
           !identical(previous, _sharedPromptBySession[sid]) ||
           !(persistence?.canDispatch?.call() ?? true)) {
         await persistence?.onNotDispatched?.call();

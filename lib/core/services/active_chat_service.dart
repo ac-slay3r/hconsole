@@ -16,6 +16,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
+import 'package:uuid/uuid.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -2859,7 +2860,16 @@ class ActiveTurnDelivery {
   /// escritura de transporte ([beginTransport]) y sobrevive a process death;
   /// nunca se reescribe una vez iniciado el transporte.
   void stageRetryBoundary(PreparedTurnRetryBoundary boundary) {
-    if (_discarded || _transportStarted || _acknowledged) return;
+    if (_discarded ||
+        _transportStarted ||
+        _acknowledged ||
+        _current.isSharedImageStaging) {
+      return;
+    }
+    final created = _current.retryBoundary?.createdSessionId;
+    if (_current.queueDashboardBase != null && created != null) {
+      boundary = boundary.withCreatedSessionId(created);
+    }
     _current = _current.copyWith(retryBoundary: boundary);
   }
 
@@ -2867,53 +2877,75 @@ class ActiveTurnDelivery {
   /// Antes de [beginTransport] viaja con su primera escritura; si el
   /// transporte ya empezó se persiste aparte. Un fallo de guardado solo deja
   /// la frontera sin clave, que el retry trata como `unknown` (fail-closed).
-  Future<void> recordCreatedSession(String storedSessionId) =>
+  Future<bool> recordCreatedSession(String storedSessionId) =>
       _serializeMutation(() async {
+        final staging = _current.isSharedImageStaging;
         final boundary = _current.retryBoundary;
-        if (_discarded || _acknowledged || boundary == null) return;
-        final next = boundary.withCreatedSessionId(storedSessionId);
-        if (identical(next, boundary)) return;
+        if (_discarded || _acknowledged || (boundary == null && !staging)) {
+          return false;
+        }
+        final next =
+            (staging && boundary?.createdSessionId == null
+                    ? const PreparedTurnRetryBoundary.knownMissing()
+                    : boundary!)
+                .withCreatedSessionId(storedSessionId);
+        if (staging && next.createdSessionId != storedSessionId) return false;
+        if (identical(next, boundary)) return true;
         final updated = _current.copyWith(retryBoundary: next);
-        if (!_transportStarted) {
+        if (!_transportStarted && !_current.isSharedImageStaging) {
           _current = updated;
-          return;
+          return true;
         }
         try {
           final store = _store;
           if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
-            if (!_ownsNewTransport) return;
+            if (!_ownsNewTransport) return false;
             await store.mutateExisting(_current, updated);
           } else {
             await store.save(updated);
           }
           _current = updated;
+          return true;
         } catch (_) {
           // Sin clave persistida el 404 nunca prueba «no entregado».
+          return false;
         }
       });
 
   Future<bool> beginTransport(PreparedTurnTransport transport) =>
       _serializeMutation(() async {
         if (_discarded || _current.legacyQueueUnbound) return false;
+        final staging = transport == PreparedTurnTransport.sharedImageStaging;
         if (_transportStarted) {
-          return _current.queueDashboardBase == null || _ownsNewTransport;
+          return !staging &&
+              (_current.queueDashboardBase == null || _ownsNewTransport);
+        }
+        final store = _store;
+        if (staging &&
+            (_current.queueDashboardBase == null ||
+                store is! TurnOutboxStore)) {
+          return false;
         }
         final next = _current.copyWith(
           updatedAtMs: _nowMs(),
           transport: transport,
-          state: PreparedTurnState.submitting,
+          state: staging
+              ? PreparedTurnState.prepared
+              : PreparedTurnState.submitting,
+          imageStagingClaim: staging ? const Uuid().v4() : null,
         );
         try {
-          final store = _store;
           if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
-            if (transport != PreparedTurnTransport.desktop) return false;
+            if (!staging && transport != PreparedTurnTransport.desktop) {
+              return false;
+            }
             await store.claimSharedHead(_current, next);
           } else {
             await store.save(next);
           }
           if (_discarded) return false;
           _current = next;
-          _transportStarted = true;
+          _transportStarted = !staging;
           _ownsNewTransport = true;
           return true;
         } catch (_) {
@@ -3091,7 +3123,7 @@ class ActiveTurnDelivery {
   Future<bool> prepareSharedSubmission(PreparedSharedPrompt scope) =>
       _serializeMutation(() async {
         if (_discarded ||
-            !_transportStarted ||
+            (!_transportStarted && !_current.isSharedImageStaging) ||
             !_ownsNewTransport ||
             _acknowledged ||
             scope.submissionId != _current.clientTurnId) {
@@ -3100,6 +3132,7 @@ class ActiveTurnDelivery {
         final next = _current.copyWith(
           updatedAtMs: _nowMs(),
           transport: PreparedTurnTransport.sharedDesktop,
+          state: PreparedTurnState.submitting,
           sharedPrompt: scope,
         );
         try {
@@ -3111,6 +3144,7 @@ class ActiveTurnDelivery {
           }
           if (_discarded) return false;
           _current = next;
+          _transportStarted = true;
           return true;
         } catch (_) {
           _persistenceFailed = true;
@@ -3219,6 +3253,9 @@ class ActiveTurnDelivery {
     if (_discarded || _acknowledged) return;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
+      transport: _current.isSharedImageStaging
+          ? PreparedTurnTransport.unknown
+          : null,
       state: _current.state == PreparedTurnState.failedBeforeAcceptance
           ? PreparedTurnState.failedBeforeAcceptance
           : _transportStarted
@@ -3250,6 +3287,7 @@ class ActiveTurnDelivery {
   }) => _serializeMutation(() async {
     if (_discarded ||
         _acknowledged ||
+        _current.isSharedImageStaging ||
         _current.isUnsettledSharedDelivery ||
         (_current.queueDashboardBase != null && !_ownsNewTransport)) {
       return;
@@ -8478,17 +8516,24 @@ class ActiveChat {
 
   bool get sharedAttachmentsUnsupported {
     final gateway = _desktopGateway;
-    return hasUnconfirmedSharedDelivery ||
-        hasSharedQueueBacklog ||
-        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
+    return (hasUnconfirmedSharedDelivery || hasSharedQueueBacklog) &&
+        !(gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
   }
 
-  Future<bool> canPrepareAttachmentBatch() async {
+  Future<bool> canPrepareAttachmentBatch([
+    List<AttachmentDraft> attachments = const [],
+  ]) async {
     if (sharedAttachmentsUnsupported) return false;
     final gateway = _desktopGateway;
     if (gateway is! TuiGatewayClient) return true;
     try {
       await gateway.connect().timeout(_desktopRecoveryAttemptTimeout);
+      if (gateway.usesSharedSessionAuthority &&
+          (attachments.length > 10 ||
+              attachments.any((item) => !item.isImage) ||
+              !await gateway.canSubmitSharedImages())) {
+        return false;
+      }
     } catch (_) {
       return false;
     }
@@ -8496,6 +8541,48 @@ class ActiveChat {
         identical(gateway, _desktopGateway) &&
         gateway.isConnected &&
         !sharedAttachmentsUnsupported;
+  }
+
+  static String? _sharedImageMime(List<int> bytes) {
+    bool starts(List<int> prefix) =>
+        bytes.length >= prefix.length &&
+        Iterable<int>.generate(
+          prefix.length,
+        ).every((i) => bytes[i] == prefix[i]);
+    if (starts(const [137, 80, 78, 71, 13, 10, 26, 10])) return 'image/png';
+    if (starts(const [255, 216, 255])) return 'image/jpeg';
+    if (starts(const [71, 73, 70, 56, 55, 97]) ||
+        starts(const [71, 73, 70, 56, 57, 97])) {
+      return 'image/gif';
+    }
+    if (starts(const [82, 73, 70, 70]) &&
+        bytes.length >= 12 &&
+        bytes[8] == 87 &&
+        bytes[9] == 69 &&
+        bytes[10] == 66 &&
+        bytes[11] == 80) {
+      return 'image/webp';
+    }
+    return null;
+  }
+
+  static Future<List<int>> _readSharedImage(AttachmentDraft attachment) async {
+    if (!attachment.isImage ||
+        attachment.sizeBytes <= 0 ||
+        attachment.sizeBytes > AttachmentUploader.maxBytes) {
+      throw const FormatException('Unsupported Shared Gateway image');
+    }
+    final handle = await File(attachment.localPath).open();
+    try {
+      final bytes = await handle.read(attachment.sizeBytes + 1);
+      if (bytes.length != attachment.sizeBytes ||
+          _sharedImageMime(bytes) == null) {
+        throw const FormatException('Shared Gateway image changed');
+      }
+      return bytes;
+    } finally {
+      await handle.close();
+    }
   }
 
   bool get cannotSendUnsavedVoice {
@@ -16797,6 +16884,9 @@ class ActiveChat {
       await gateway.connect();
       if (_turnEpoch != turnEpoch || _runTerminal) return false;
       final queuedBase = _activeTurnDelivery?.current.queueDashboardBase;
+      final stagingImageBatch =
+          queuedBase != null &&
+          (_activeTurnDelivery?.current.activeAttachments.isNotEmpty ?? false);
       if (queuedBase != null &&
           (gateway is! TuiGatewayClient ||
               !gateway.usesSharedSessionAuthority ||
@@ -16817,12 +16907,14 @@ class ActiveChat {
         );
         return false;
       }
-      // A losing reader must not even create a second remote session for a
-      // provisional draft. The later handoff checks canonical scope again.
+      // Claim the exact FIFO head before binding a provisional draft. Image
+      // staging can be reclaimed; only its owner can commit the socket handoff.
       if (queuedBase != null &&
           !await _beginTurnTransport(
             turnEpoch,
-            PreparedTurnTransport.desktop,
+            stagingImageBatch
+                ? PreparedTurnTransport.sharedImageStaging
+                : PreparedTurnTransport.desktop,
           )) {
         return false;
       }
@@ -16832,13 +16924,19 @@ class ActiveChat {
         final draftSessionEpoch = _desktopSessionEpoch;
         final draftBindEpoch = _desktopBindEpoch;
         final draftWasUnbound = _desktopStoredSessionId == null;
-        final binding = await _bindDesktopSessionForFirstSubmit(
-          gateway,
-          profile: profile,
-          history: history,
-          legacyModel: model,
-          config: sessionConfig,
-        );
+        final stagedSession = stagingImageBatch
+            ? _activeTurnDelivery?.current.retryBoundary?.createdSessionId
+            : null;
+        final binding = stagedSession != null && gateway is TuiGatewayClient
+            ? await gateway.resumeExisting(stagedSession, profile: profile)
+            : await _bindDesktopSessionForFirstSubmit(
+                gateway,
+                profile: profile,
+                history: history,
+                legacyModel: model,
+                config: sessionConfig,
+              );
+        if (stagingImageBatch && !_canRecoverTurn(turnEpoch)) return false;
         runtimeId = binding.runtimeSessionId;
         if (binding.created &&
             _canRecoverTurn(turnEpoch) &&
@@ -16865,7 +16963,16 @@ class ActiveChat {
           final createdKey = binding.storedSessionId;
           final creatingDelivery = _activeTurnDelivery;
           if (createdKey.isNotEmpty && creatingDelivery != null) {
-            await creatingDelivery.recordCreatedSession(createdKey);
+            final saved = await creatingDelivery.recordCreatedSession(
+              createdKey,
+            );
+            if (stagingImageBatch && !saved) {
+              throw const TuiGatewayRpcError(
+                'prompt.submit',
+                'Could not save the Shared Gateway image session. No prompt was sent.',
+                origin: CompressionFailureOrigin.localPreflight,
+              );
+            }
           }
           _stagedFirstSubmitConfig = const DesktopSessionCreateConfig();
           if (_activeTurnTranscriptBoundaryEpoch == turnEpoch &&
@@ -16941,6 +17048,28 @@ class ActiveChat {
                 (item) => item.uploadState != AttachmentUploadState.removed,
               )
               .toList(growable: false);
+      final sharedImages =
+          attachmentsForRuntime.isNotEmpty &&
+          (delivery?.current.queueDashboardBase != null ||
+              gateway is TuiGatewayClient &&
+                  gateway.usesSharedSessionAuthority);
+      if (sharedImages &&
+          (delivery?.current.queueDashboardBase == null ||
+              gateway is! TuiGatewayClient ||
+              !gateway.usesSharedSessionAuthority ||
+              gateway.sharedDashboardBase !=
+                  delivery?.current.queueDashboardBase ||
+              (delivery?.current.queueProfileId != null &&
+                  gateway.sharedProfileForSession(runtimeId) !=
+                      delivery?.current.queueProfileId) ||
+              voicePlaybackInterrupted ||
+              truncateBeforeUserOrdinal != null)) {
+        throw const TuiGatewayRpcError(
+          'prompt.submit',
+          'Shared Gateway image delivery is unavailable.',
+          origin: CompressionFailureOrigin.localPreflight,
+        );
+      }
       if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
         // Queue admission can commit before a user row exists. A missing row
         // cannot authorize a retry or release a successor after process death.
@@ -16951,14 +17080,8 @@ class ActiveChat {
             const PreparedTurnRetryBoundary.unknown(),
           );
         }
-        if (attachmentsForRuntime.isNotEmpty) {
-          throw const TuiGatewayRpcError(
-            'file.attach',
-            'Shared Gateway attachments are not supported by this client',
-          );
-        }
       }
-      if (attachmentsForRuntime.isNotEmpty) {
+      if (attachmentsForRuntime.isNotEmpty && !sharedImages) {
         final String attachmentRuntimeId = runtimeId;
         final HermesDesktopAttachmentGateway? attachmentGateway =
             gateway is HermesDesktopAttachmentGateway
@@ -17321,16 +17444,18 @@ class ActiveChat {
         _rewindRollbackState = null;
         _rewind4018FallbackOrdinal = null;
       } else {
-        if (!await _beginTurnTransport(
-          turnEpoch,
-          PreparedTurnTransport.desktop,
-        )) {
+        if (!sharedImages &&
+            !await _beginTurnTransport(
+              turnEpoch,
+              PreparedTurnTransport.desktop,
+            )) {
           return false;
         }
         submissionAttempted = true;
         final delivery = _activeTurnDelivery;
         final idempotentGateway =
-            !voicePlaybackInterrupted &&
+            !sharedImages &&
+                !voicePlaybackInterrupted &&
                 delivery != null &&
                 await _canUseTurnIdempotency(gateway)
             ? gateway as HermesDesktopIdempotentGateway
@@ -17375,7 +17500,7 @@ class ActiveChat {
               await _completeRun();
             }
           } else {
-            Future<void> send() =>
+            Future<void> sendText() =>
                 queued && gateway is HermesDesktopQueuedPromptGateway
                 ? (gateway as HermesDesktopQueuedPromptGateway)
                       .submitQueuedPrompt(targetRuntimeId, promptText)
@@ -17384,10 +17509,59 @@ class ActiveChat {
               final bindEpoch = _desktopBindEpoch;
               final sessionEpoch = _desktopSessionEpoch;
               final queueGeneration = _queueGeneration;
+              bool current() =>
+                  _canRecoverTurn(turnEpoch) &&
+                  !_conversationDeleted &&
+                  !_queueAdmissionFrozen &&
+                  !delivery.discarded &&
+                  identical(_activeTurnDelivery, delivery) &&
+                  identical(_desktopGateway, gateway) &&
+                  _desktopRuntimeSessionId == targetRuntimeId &&
+                  _desktopBindEpoch == bindEpoch &&
+                  _desktopSessionEpoch == sessionEpoch &&
+                  _queueGeneration == queueGeneration;
+              Future<void> sendImages() async {
+                final images =
+                    <({String filename, String mime, List<int> bytes})>[];
+                try {
+                  var total = 0;
+                  for (final image in attachmentsForRuntime) {
+                    final bytes = await _readSharedImage(image);
+                    total += bytes.length;
+                    if (!current() ||
+                        total > AttachmentUploader.maxBatchBytes ||
+                        image.contentSha256 !=
+                            sha256.convert(bytes).toString()) {
+                      throw const FormatException(
+                        'Shared Gateway image changed',
+                      );
+                    }
+                    images.add((
+                      filename: image.name,
+                      mime: _sharedImageMime(bytes)!,
+                      bytes: bytes,
+                    ));
+                  }
+                } catch (_) {
+                  throw const TuiGatewayRpcError(
+                    'prompt.submit',
+                    'The queued image batch is no longer available. No prompt was sent.',
+                    origin: CompressionFailureOrigin.localPreflight,
+                  );
+                }
+                await gateway.submitSharedImagePrompt(
+                  targetRuntimeId,
+                  promptText,
+                  images,
+                  canStage: current,
+                );
+              }
+
               await TuiGatewayClient.withSharedSubmissionIdentity(
                 delivery.current.clientTurnId,
-                send,
+                sharedImages ? sendImages : sendText,
                 beforeSubmit: (scope) async {
+                  if (!current()) return false;
                   if (!await delivery.prepareSharedSubmission(scope)) {
                     return false;
                   }
@@ -17397,17 +17571,7 @@ class ActiveChat {
                 // The socket checks this synchronously after the secure await,
                 // with no yield before its write. Stop does not prove anything
                 // once the frame might have crossed the socket.
-                canDispatch: () =>
-                    _canRecoverTurn(turnEpoch) &&
-                    !_conversationDeleted &&
-                    !_queueAdmissionFrozen &&
-                    !delivery.discarded &&
-                    identical(_activeTurnDelivery, delivery) &&
-                    identical(_desktopGateway, gateway) &&
-                    _desktopRuntimeSessionId == targetRuntimeId &&
-                    _desktopBindEpoch == bindEpoch &&
-                    _desktopSessionEpoch == sessionEpoch &&
-                    _queueGeneration == queueGeneration,
+                canDispatch: current,
                 onNotDispatched: () async {
                   if (!await delivery.rejectUndispatchedSharedSubmission()) {
                     return;
@@ -17424,7 +17588,8 @@ class ActiveChat {
                 },
               );
             } else {
-              await send();
+              if (sharedImages) throw const LocalConversationWriteRejected();
+              await sendText();
             }
           }
         }
@@ -17652,7 +17817,9 @@ class ActiveChat {
       _retireDesktopRuntime();
       // Solo degradamos antes de entregar el prompt. Después podría estar
       // ejecutándose pese a un timeout de respuesta y repetirlo sería peor.
-      if (!submissionAttempted && sessionConfig.allowTransportFallback) {
+      if (!submissionAttempted &&
+          _activeTurnDelivery?.current.queueDashboardBase == null &&
+          sessionConfig.allowTransportFallback) {
         return fallback();
       } else {
         if (submissionAttempted &&
@@ -22249,8 +22416,7 @@ class ActiveChat {
     if (_queueAdmissionFrozen ||
         mutationsBlockedByOwnershipConflict ||
         (delivery.current.activeAttachments.isNotEmpty &&
-            (sharedAttachmentsUnsupported ||
-                delivery.current.queueDashboardBase != null))) {
+            sharedAttachmentsUnsupported)) {
       return false;
     }
     final id = delivery.current.clientTurnId;
@@ -22264,6 +22430,44 @@ class ActiveChat {
     }
     if (_pendingPreparedTurnIds.contains(id)) return false;
     final gateway = _desktopGateway;
+    final batch = delivery.current.activeAttachments;
+    if (batch.isNotEmpty &&
+        (delivery.current.queueDashboardBase != null ||
+            usesSharedQueueForComposer)) {
+      final generation = _queueGeneration;
+      if (gateway is! TuiGatewayClient ||
+          !await canPrepareAttachmentBatch(batch) ||
+          batch.fold<int>(0, (sum, image) => sum + image.sizeBytes) >
+              AttachmentUploader.maxBatchBytes) {
+        return false;
+      }
+      final frozen = <AttachmentDraft>[];
+      try {
+        for (final image in batch) {
+          final bytes = await _readSharedImage(image);
+          final digest = sha256.convert(bytes).toString();
+          if (image.contentSha256 != null && image.contentSha256 != digest) {
+            return false;
+          }
+          frozen.add(image.copyWith(contentSha256: digest));
+        }
+      } catch (_) {
+        return false;
+      }
+      if (_disposed ||
+          _queueAdmissionFrozen ||
+          mutationsBlockedByOwnershipConflict ||
+          !identical(_desktopGateway, gateway) ||
+          !gateway.usesSharedSessionAuthority ||
+          generation != _queueGeneration ||
+          _pendingPreparedTurnIds.contains(id) ||
+          _preparedTurnOwners.containsKey(id)) {
+        return false;
+      }
+      delivery._current = delivery.current.copyWith(
+        attachments: List.unmodifiable(frozen),
+      );
+    }
     if (hasUnconfirmedSharedDelivery ||
         hasSharedQueueBacklog ||
         (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority)) {
@@ -23290,8 +23494,13 @@ class ActiveChat {
             _emit(ActiveChatEvent.queueChanged);
             return;
           }
-          if (jsonEncode(row.toJson()..remove('retry_boundary')) !=
-              jsonEncode(turn.toJson()..remove('retry_boundary'))) {
+          final stagingBindingChanged =
+              (row.isSharedImageStaging || turn.isSharedImageStaging) &&
+              row.retryBoundary?.createdSessionId !=
+                  turn.retryBoundary?.createdSessionId;
+          if (stagingBindingChanged ||
+              jsonEncode(row.toJson()..remove('retry_boundary')) !=
+                  jsonEncode(turn.toJson()..remove('retry_boundary'))) {
             final replacement = _PreparedTurnOwner(
               delivery: ActiveTurnDelivery(prepared: row, store: store),
               queueOrder: row.queueOrder ?? next.queueOrder,
@@ -26928,6 +27137,13 @@ class ActiveChat {
     final cancelEpoch = stop.turnEpoch;
     final cancelRuntimeId = stop.runtimeId;
     final cancelGateway = stop.gateway;
+    final delivery = _activeTurnDelivery;
+    final locallyStagingImages =
+        stop.affectsLiveTurn &&
+        delivery != null &&
+        !delivery.transportStarted &&
+        delivery.current.queueDashboardBase != null &&
+        delivery.current.activeAttachments.isNotEmpty;
     final usesExactDesktopRuntime =
         cancelRuntimeId != null && cancelGateway != null;
     final hasDesktopStopTarget =
@@ -26951,6 +27167,21 @@ class ActiveChat {
         confirmation: StopConfirmationState.idle,
         emitQueueChanged: false,
       );
+      return;
+    }
+
+    if (locallyStagingImages) {
+      // No prompt from this attempt was sent. Do not interrupt a different
+      // reader's admission, and only release our own exact staging claim.
+      await delivery.markUnaccepted();
+      if (scopeIsCurrent()) {
+        _finalizeStopLocally(
+          stop,
+          _StopTransitionState.confirmed,
+          StopConfirmationState.confirmed,
+          requestServerStop: false,
+        );
+      }
       return;
     }
 

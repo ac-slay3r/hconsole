@@ -983,10 +983,38 @@ class TurnOutboxStore
           );
         }
         final scopedQueue = normalized.queueDashboardBase != null;
+        final staging =
+            normalized.transport == PreparedTurnTransport.sharedImageStaging;
+        if (staging &&
+            (!scopedQueue ||
+                !normalized.queued ||
+                !normalized.isSharedImageStaging ||
+                normalized.activeAttachments.isEmpty ||
+                normalized.sharedPrompt != null ||
+                (claim == null && expected == null))) {
+          throw StateError('Invalid Shared image staging claim');
+        }
+        // A fresh reader may replace a pre-wire claim of the same exact head.
+        // An earlier claimant can leave staged files, but its token can no
+        // longer satisfy prepareSharedHandoff's snapshot check.
+        if (previous?.transport == PreparedTurnTransport.sharedImageStaging &&
+            ((claim != null &&
+                    (!staging ||
+                        previous?.imageStagingClaim ==
+                            normalized.imageStagingClaim)) ||
+                (claim == null && expected == null))) {
+          throw StateError('Shared image staging snapshot required');
+        }
         if (handoff) {
           final ref = normalized.sharedPrompt;
-          if (previous?.transport != PreparedTurnTransport.desktop ||
-              previous?.state != PreparedTurnState.submitting ||
+          final claimed =
+              previous?.transport == PreparedTurnTransport.desktop &&
+              previous?.state == PreparedTurnState.submitting;
+          final imageStaged =
+              scopedQueue && previous?.isSharedImageStaging == true;
+          if ((!claimed && !imageStaged) ||
+              normalized.transport != PreparedTurnTransport.sharedDesktop ||
+              normalized.state != PreparedTurnState.submitting ||
               ref == null ||
               ref.admissionId != null ||
               ref.submissionId != normalized.clientTurnId ||
@@ -1074,12 +1102,23 @@ class TurnOutboxStore
             queueProfileId: knownProfiles.firstOrNull,
           );
         } else if (claim != null) {
+          // Staging may have persisted a canonical session binding since this
+          // reader last saw the row. Reject that stale claim rather than
+          // erasing the binding and letting the canonical follower overtake it.
+          final protectsBinding =
+              previous?.transport == PreparedTurnTransport.sharedImageStaging ||
+              normalized.transport == PreparedTurnTransport.sharedImageStaging;
           if (!scopedQueue ||
               previous == null ||
               !previous.queued ||
               previous.queueOrder == null ||
               (previous.state != PreparedTurnState.prepared &&
                   previous.state != PreparedTurnState.failedBeforeAcceptance) ||
+              (protectsBinding &&
+                  (previous.retryBoundary?.createdSessionId !=
+                          claim.retryBoundary?.createdSessionId ||
+                      previous.retryBoundary?.createdSessionId !=
+                          normalized.retryBoundary?.createdSessionId)) ||
               jsonEncode(previous.toJson()..remove('retry_boundary')) !=
                   jsonEncode(
                     _normalizedTurn(claim).toJson()..remove('retry_boundary'),

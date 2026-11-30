@@ -33,4 +33,34 @@ Exact source: `a428f5344f777ccafe389c79d5b09384abef1437` (`v0.23.5`) and upstrea
 
 **Proposed upstream follow-up (not submitted):** Add a separately advertised, read-only receipt lookup keyed by `(authenticated submitter, profile, session, submission_id)`, with a stable typed result for found, pending/indeterminate, or definitively not admitted. A point-in-time miss cannot mean “safe to resend” if the original write can still commit. Specify scope, retention, payload conflicts, and restart/owner fencing. Test lost-ACK and owner-crash interleavings, including a queued admission with no transcript row and a started admission returning `unknown`. If standalone Dashboard should offer strict delivery too, either route its chat to that owner or implement and advertise the equivalent durable contract there.
 
-This is not an installed-APK result. Android process death/Keystore recovery, owner restart, lost-ACK recovery, account/profile changes, TLS/reverse proxy behavior, and the oldest-supported server boundary are not covered by this real smoke. No device was attached.
+This is not an installed-APK result. Android process death/Keystore recovery, owner restart, account/profile changes, TLS/reverse proxy behavior, and the oldest-supported server boundary are not covered by this real smoke. No device was attached.
+
+### Shared Gateway screenshots
+
+Pass `--surface shared --require-shared-image-admission`. Repeat with
+`--with-legacy-image-cache` to exercise an upgraded profile. The app uses the
+mounted Dashboard's authenticated `POST /api/chat/image-upload`, the same
+staging route used by the upstream app, then admits the ordered references on
+the shared socket as explicit `prompt.submit.attachments`. The fixture checks
+the copied byte digests in the disposable owner's admission ledger, a terminal
+for that admission, and that staging never becomes a text-only fallback.
+
+For both cache layouts, a loopback WebSocket relay withholds the exact successful
+`prompt.submit` response and disconnects the app. The app must keep the image
+turn unconfirmed and a text-only follower in the local outbox after reconnect,
+including when asked to send the follower now. The fixture distinguishes the
+initial empty capability probes from the one byte-bearing POST, and requires no
+new image endpoint POSTs or `prompt.submit` messages after the cut. It changes
+the local file after acceptance, then counts every owner ledger row for the
+session and checks that the sole terminal admission matches the withheld ACK
+and retains the original PNG digest. The stock owner cannot resolve a lost ACK
+without an admission ID available to the app.
+
+The stock `v0.23.5` WebSocket `image.attach_bytes` handler is staging-only,
+but hardcodes `cache/images` even when admission resolves a populated legacy
+`image_cache`. The fixture reproduces its `invalid_params` refusal and uses the
+existing HTTP uploader to cover both layouts without a server change. The
+mounted Dashboard authenticates its operator before upload; staging storage
+is profile-wide, not a per-session ACL. The app uses only exact paths returned
+for its own batch in the attached profile's cache and never supplies a local
+or arbitrary server path. No new feature flag is required.

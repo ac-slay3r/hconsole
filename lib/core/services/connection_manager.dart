@@ -172,7 +172,8 @@ class ConnectionManager {
         }
         await _dashboardAccessTail;
         if (expectedRevision != null &&
-            connectionRevisionFor(save.connection.id).value != expectedRevision) {
+            connectionRevisionFor(save.connection.id).value !=
+                expectedRevision) {
           throw StateError('Connection changed before pairing was saved');
         }
         try {
@@ -1031,7 +1032,8 @@ class ConnectionManager {
       if (password != null && password.isNotEmpty) 'pass': password,
     };
     if (edits.isEmpty) return Future<void>.value();
-    if (connId == pendingPairingId || (_pairingBusy && _pendingPairing == null)) {
+    if (connId == pendingPairingId ||
+        (_pairingBusy && _pendingPairing == null)) {
       return Future<void>.error(StateError('Pairing save pending'));
     }
     // Fence pending authenticated writes synchronously, before queueing any
@@ -3556,6 +3558,31 @@ class DashboardClient {
   /// Usado por ConnectionDiagnostics para clasificar fallos de auth.
   Future<Map<String, String>> authHeadersForDiagnostics() => _authHeaders();
 
+  /// An empty JSON object is rejected by the uploader's required `data_url`
+  /// validation before the handler can write a file.
+  Future<bool> hasChatImageUpload({bool Function()? canDispatch}) async {
+    try {
+      await apiPost(
+        'chat/image-upload',
+        body: const {},
+        canDispatch: canDispatch,
+      );
+    } on DashboardHttpException catch (error) {
+      if (error.statusCode != 422) return false;
+      final decoded = jsonDecode(error.body);
+      final details = decoded is Map ? decoded['detail'] : null;
+      return details is List &&
+          details.any((detail) {
+            final location = detail is Map ? detail['loc'] : null;
+            return location is List &&
+                location.length == 2 &&
+                location[0] == 'body' &&
+                location[1] == 'data_url';
+          });
+    }
+    return false;
+  }
+
   /// Mintea un ticket de un solo uso (30s) para autenticar un WebSocket.
   /// Los sockets no pueden mandar la cookie/Authorization en el upgrade, así
   /// que en dashboards con login por cookie hay que pasar `?ticket=`. Devuelve
@@ -3748,17 +3775,30 @@ class DashboardClient {
     Map<String, dynamic>? body,
     bool retried = false,
     Duration timeout = _kTimeout,
+    bool Function()? canDispatch,
   }) async {
+    void requireDispatch() {
+      _requireOpen();
+      if (canDispatch?.call() == false) {
+        throw StateError('Dashboard POST was revoked before dispatch');
+      }
+    }
+
+    requireDispatch();
     final headers = await _authHeaders();
+    final encoded = body != null ? jsonEncode(body) : null;
+    // Auth and a 401 retry can both yield after the caller's preflight.
+    requireDispatch();
     final res = await _http
         .post(
           Uri.parse('$_baseUrl/api/$endpoint'),
           headers: headers,
-          body: body != null ? jsonEncode(body) : null,
+          body: encoded,
         )
         .timeout(timeout);
     _ingestSetCookie(res, sentCookie: headers['Cookie']);
     if (res.statusCode == 401) {
+      requireDispatch();
       final nextRetried = _unauthorizedRetry(
         sentCookie: headers['Cookie'],
         retried: retried,
@@ -3769,6 +3809,7 @@ class DashboardClient {
           body: body,
           retried: nextRetried,
           timeout: timeout,
+          canDispatch: canDispatch,
         );
       }
     }
@@ -4918,8 +4959,11 @@ class DashboardClient {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
+  bool get hasCurrentAuthority =>
+      !_closed && (_poolRevision?.isCurrent ?? true);
+
   void _requireOpen() {
-    if (_closed || _poolRevision?.isCurrent == false) {
+    if (!hasCurrentAuthority) {
       throw http.ClientException('Dashboard client is closed');
     }
   }
