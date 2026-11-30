@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:hermes_android/core/models/attachment_draft.dart';
 import 'package:hermes_android/core/models/prepared_turn.dart';
+import 'package:hermes_android/core/services/active_chat_service.dart';
 import 'package:hermes_android/core/services/local_transcript_store.dart';
 import 'package:hermes_android/core/services/session_deletion.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
@@ -95,6 +96,196 @@ void main() {
   }
 
   const bindingBase = 'https://dashboard.example/CaseSensitive';
+  PreparedTurn queuedHead() => turn(
+    session: 'canonical',
+    profile: 'default',
+    queued: true,
+    queueOrder: 0,
+  ).copyWith(queueDashboardBase: bindingBase);
+
+  ActiveTurnDelivery queueReader(
+    PreparedTurn snapshot, [
+    TurnOutboxStore? store,
+  ]) =>
+      ActiveTurnDelivery(prepared: snapshot, store: store ?? TurnOutboxStore());
+
+  test(
+    'Shared FIFO simultaneous readers cannot both acquire the transport head',
+    () async {
+      final head = queuedHead();
+      await TurnOutboxStore().save(head);
+      final first = queueReader(head), second = queueReader(head);
+      blockedWriteEntered = Completer<void>();
+      releaseBlockedWrite = Completer<void>();
+      blockNextOutboxWrite = true;
+      final a = first.beginTransport(PreparedTurnTransport.desktop);
+      await blockedWriteEntered!.future.timeout(const Duration(seconds: 2));
+      final b = second.beginTransport(PreparedTurnTransport.desktop);
+      releaseBlockedWrite!.complete();
+      expect(await Future.wait([a, b]), [true, false]);
+    },
+  );
+
+  test(
+    'Shared FIFO pre-handoff orphan remains fenced after a fresh read',
+    () async {
+      final head = queuedHead();
+      await TurnOutboxStore().save(head);
+      expect(
+        await queueReader(head).beginTransport(PreparedTurnTransport.desktop),
+        isTrue,
+      );
+      final reopened = TurnOutboxStore();
+      final orphan = (await reopened.loadAllForChat(
+        head.connectionId,
+        head.sessionId,
+        profile: head.profile,
+      )).single;
+      expect(orphan.state, PreparedTurnState.ambiguous);
+      expect(orphan.requiresReceiptToSettle, isTrue);
+      await expectLater(reopened.delete(head), throwsStateError);
+      expect(
+        await reopened.loadAllForChat(
+          head.connectionId,
+          head.sessionId,
+          profile: head.profile,
+        ),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'Shared FIFO post-handoff orphan retains exact identity and blocks stale delete',
+    () async {
+      final head = queuedHead();
+      await TurnOutboxStore().save(head);
+      final writer = queueReader(head);
+      expect(
+        await writer.beginTransport(PreparedTurnTransport.desktop),
+        isTrue,
+      );
+      final scope = PreparedSharedPrompt(
+        dashboardBase: bindingBase,
+        sessionId: head.sessionId,
+        profileId: 'owner',
+        submissionId: head.clientTurnId,
+        profileSelector: head.profile,
+      );
+      expect(await writer.prepareSharedSubmission(scope), isTrue);
+      final reopened = TurnOutboxStore();
+      final orphan = (await reopened.loadAllForChat(
+        head.connectionId,
+        head.sessionId,
+        profile: head.profile,
+      )).single;
+      expect(orphan.state, PreparedTurnState.ambiguous);
+      expect(orphan.requiresReceiptToSettle, isTrue);
+      expect(orphan.sharedPrompt?.toJson(), scope.toJson());
+      await expectLater(reopened.delete(head), throwsStateError);
+    },
+  );
+
+  test('Shared FIFO stale editor cannot recreate a removed row', () async {
+    final head = queuedHead();
+    final writer = TurnOutboxStore();
+    await writer.save(head);
+    final stale = queueReader(head);
+    await writer.delete(head);
+    expect(await stale.updatePreparedText('stale edit'), isFalse);
+    expect(
+      await writer.loadAllForChat(
+        head.connectionId,
+        head.sessionId,
+        profile: head.profile,
+      ),
+      isEmpty,
+    );
+  });
+
+  test(
+    'Shared FIFO preflight rejects a different Dashboard before handoff',
+    () async {
+      final head = queuedHead();
+      await TurnOutboxStore().save(head);
+      final writer = queueReader(head);
+      expect(
+        await writer.beginTransport(PreparedTurnTransport.desktop),
+        isTrue,
+      );
+      expect(
+        await writer.prepareSharedSubmission(
+          PreparedSharedPrompt(
+            dashboardBase: 'https://different.example/CaseSensitive',
+            sessionId: head.sessionId,
+            profileId: 'owner',
+            submissionId: head.clientTurnId,
+            profileSelector: head.profile,
+          ),
+        ),
+        isFalse,
+      );
+      expect(writer.current.sharedPrompt, isNull);
+    },
+  );
+
+  test(
+    'Shared FIFO canonical terminal observer requires exact saved admission',
+    () async {
+      final head = queuedHead().copyWith(
+        transport: PreparedTurnTransport.sharedDesktop,
+        state: PreparedTurnState.accepted,
+      );
+      final scoped = head.copyWith(
+        sharedPrompt: PreparedSharedPrompt(
+          dashboardBase: bindingBase,
+          sessionId: head.sessionId,
+          profileId: 'owner',
+          submissionId: head.clientTurnId,
+          profileSelector: head.profile,
+          admissionId: 'ack',
+        ),
+      );
+      final store = TurnOutboxStore();
+      final initial = queuedHead();
+      await store.save(initial);
+      final delivery = queueReader(initial, store);
+      expect(
+        await delivery.beginTransport(PreparedTurnTransport.desktop),
+        isTrue,
+      );
+      final ack = scoped.sharedPrompt!;
+      expect(
+        await delivery.prepareSharedSubmission(
+          PreparedSharedPrompt(
+            dashboardBase: ack.dashboardBase,
+            sessionId: ack.sessionId,
+            profileId: ack.profileId,
+            submissionId: ack.submissionId,
+            profileSelector: ack.profileSelector,
+          ),
+        ),
+        isTrue,
+      );
+      await delivery.markAccepted(sharedPrompt: ack);
+      expect(delivery.hasDurableSharedAcceptance, isTrue);
+      final terminal = delivery.current.copyWith(
+        state: PreparedTurnState.terminal,
+      );
+      expect(await store.commitSharedTerminal(terminal), isTrue);
+      await store.prune();
+      expect(await TurnOutboxStore().commitSharedTerminal(terminal), isFalse);
+      await expectLater(
+        TurnOutboxStore().commitSharedTerminal(
+          terminal.copyWith(
+            sharedPrompt: terminal.sharedPrompt!.admitted('wrong'),
+          ),
+        ),
+        throwsStateError,
+      );
+    },
+  );
+
   PreparedTurn acceptedDraft() =>
       turn(session: 'mob-draft', profile: 'default').copyWith(
         transport: PreparedTurnTransport.sharedDesktop,

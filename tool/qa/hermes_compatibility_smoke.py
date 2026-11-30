@@ -320,6 +320,9 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
     }
     client_env = {**env, "CI": "true", "PUB_CACHE": str(args.pub_cache),
                   "FLUTTER_SUPPRESS_ANALYTICS": "true", "DART_SUPPRESS_ANALYTICS": "true"}
+    if args.android_serial:
+        client_env["HCONSOLE_QA_ANDROID_SERIAL"] = args.android_serial
+        client_env["HCONSOLE_QA_ANDROID_HOME"] = str(Path.home())
     command = [str(args.flutter), "--no-version-check", "test", "--no-pub", "--reporter", "expanded",
                "tool/qa/hermes_compatibility_smoke_test.dart"]
     failures = []
@@ -361,6 +364,7 @@ def main():
     parser.add_argument("--revision", default="HEAD")
     parser.add_argument("--python", type=Path, required=True, help="Hermes dependency interpreter, not a Hermes CLI launcher")
     parser.add_argument("--flutter", type=Path, required=True, help="Flutter executable (run flutter pub get first)")
+    parser.add_argument("--android-serial", help="Disposable emulator serial for the --flutter Android probe adapter (Shared surface only)")
     parser.add_argument("--pub-cache", type=Path, default=Path.home() / ".pub-cache")
     parser.add_argument('--surface', action='append', choices=('gateway', 'dashboard', 'shared'),
                         help='Run only this surface (repeatable; defaults to all)')
@@ -369,6 +373,8 @@ def main():
     parser.add_argument('--require-activity-history', action='store_true',
                         help='Read the shared Dashboard turn from its durable activity journal')
     args = parser.parse_args()
+    if args.android_serial and (args.surface != ['shared'] or not re.fullmatch(r'emulator-[0-9]+', args.android_serial)):
+        parser.error('--android-serial requires an emulator serial and --surface shared')
     if args.require_dashboard_idempotency and args.surface and 'dashboard' not in args.surface:
         parser.error('--require-dashboard-idempotency requires the standalone Dashboard surface')
     # Do not resolve symlinks on a venv interpreter: bin/python may point out of its venv.

@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -107,9 +108,9 @@ final class _SharedDraftBinding {
   bool get valid =>
       connectionId.isNotEmpty &&
       profile.isNotEmpty &&
-      draftId.startsWith('mob-') &&
+      ((draftId.startsWith('mob-') && canonicalId != draftId) ||
+          (settledAdmission != null && canonicalId == draftId)) &&
       canonicalId.isNotEmpty &&
-      canonicalId != draftId &&
       canonicalId == canonicalId.trim() &&
       SavedGatewayBinding.canonicalBase(dashboardBase) == dashboardBase;
 
@@ -152,7 +153,23 @@ final class _SharedDraftBinding {
   }
 }
 
+const _outboxChannel = MethodChannel('hconsole/transactional_turn_outbox');
+
+Future<({int revision, String payload})?> _readNativeOutbox() async {
+  final data = await _outboxChannel.invokeMapMethod<String, Object>('read');
+  if (data == null) return null;
+  final revision = data['revision'], payload = data['payload'];
+  if (revision is! int ||
+      revision <= 0 ||
+      payload is! String ||
+      payload.isEmpty) {
+    throw StateError('Invalid encrypted outbox revision');
+  }
+  return (revision: revision, payload: payload);
+}
+
 final class _TurnOutboxState {
+  int revision = 0;
   final bindings = <String, _SharedDraftBinding>{};
   void removeBindingsWhere(bool Function(_SharedDraftBinding) matches) {
     final before = bindings.length;
@@ -298,8 +315,17 @@ class AttachmentOwnershipCoordinator {
   }) async {
     try {
       final values = <Object?>[];
+      final native = Platform.isAndroid ? await _readNativeOutbox() : null;
+      if (native != null) {
+        final decoded = jsonDecode(native.payload);
+        if (decoded is! Map) return null;
+        values.add(decoded);
+      }
       final secureEntries = await secure.readAll();
       for (final entry in secureEntries.entries) {
+        if (native != null && entry.key == TurnOutboxStore._storageKey) {
+          continue;
+        }
         final relevant =
             entry.key == 'chat_turn_outbox_v1' ||
             entry.key.startsWith('chat_draft_v3.') ||
@@ -367,9 +393,9 @@ class AttachmentOwnershipCoordinator {
   }
 }
 
-/// Outbox pequeña y cifrada. Una única clave evita mantener un índice sensible
-/// en SharedPreferences. La cola compartida serializa el ownership de adjuntos
-/// frente a los drafts dentro del mismo isolate.
+/// Android commits an encrypted, revisioned outbox snapshot to SQLite. The
+/// local coordinator also serializes attachment ownership with composer drafts;
+/// it is not the durable claim or commit boundary.
 class TurnOutboxStore
     implements TurnOutboxPersistence, FailedPreparedTurnDiscardPersistence {
   static const _storageKey = 'chat_turn_outbox_v1';
@@ -549,8 +575,16 @@ class TurnOutboxStore
   }
 
   Future<_TurnOutboxState> _readState({bool failOnCorruption = false}) async {
-    final raw = await _secure.read(key: _storageKey);
-    if (raw == null || raw.isEmpty) return _TurnOutboxState();
+    final native = Platform.isAndroid ? await _readNativeOutbox() : null;
+    final raw = native?.payload ?? await _secure.read(key: _storageKey);
+    if (raw == null || raw.isEmpty) {
+      if (Platform.isAndroid && raw != null) {
+        throw StateError('Invalid legacy encrypted outbox');
+      }
+      final fresh = _TurnOutboxState();
+      if (Platform.isAndroid) await _writeState(fresh);
+      return fresh;
+    }
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
@@ -589,6 +623,28 @@ class TurnOutboxStore
             continue;
           }
           final turn = PreparedTurn.fromJson(value);
+          if (Platform.isAndroid &&
+              ((value.containsKey('shared_prompt') &&
+                      turn.sharedPrompt == null) ||
+                  (value.containsKey('rest_run_receipt') &&
+                      turn.restRunReceipt == null) ||
+                  (value.containsKey('retry_boundary') &&
+                      turn.retryBoundary == null) ||
+                  (turn.queueDashboardBase != null &&
+                      SavedGatewayBinding.canonicalBase(
+                            turn.queueDashboardBase!,
+                          ) !=
+                          turn.queueDashboardBase) ||
+                  (value.containsKey('transport') &&
+                      !PreparedTurnTransport.values.any(
+                        (item) => item.name == value['transport'],
+                      )) ||
+                  (value.containsKey('state') &&
+                      !PreparedTurnState.values.any(
+                        (item) => item.name == value['state'],
+                      )))) {
+            throw const FormatException('Invalid encrypted delivery metadata');
+          }
           if (entry.key != turn.storageId &&
               entry.key != turn.legacyStorageId) {
             if (failOnCorruption) {
@@ -597,6 +653,20 @@ class TurnOutboxStore
             throw StateError('Encrypted turn outbox identity mismatch');
           }
           final normalized = _normalizedTurn(turn);
+          final scope = normalized.sharedPrompt;
+          if (Platform.isAndroid &&
+              scope != null &&
+              (scope.submissionId != normalized.clientTurnId ||
+                  _profileOwner(scope.profileSelector ?? '') !=
+                      normalized.profile ||
+                  (normalized.queueDashboardBase != null &&
+                      normalized.queueDashboardBase != scope.dashboardBase) ||
+                  (normalized.queueProfileId != null &&
+                      normalized.queueProfileId != scope.profileId))) {
+            throw const FormatException(
+              'Mismatched encrypted delivery identity',
+            );
+          }
           final existing = state.turns[normalized.storageId];
           if (existing != null &&
               jsonEncode(existing.toJson()) !=
@@ -618,6 +688,10 @@ class TurnOutboxStore
           throw StateError('Encrypted turn outbox contains an invalid entry');
         }
       }
+      state.revision = native?.revision ?? 0;
+      // Import the validated snapshot as one SQLite commit; legacy storage is
+      // never authoritative after an initialized native revision.
+      if (Platform.isAndroid && native == null) await _writeState(state);
       await _pruneDiscards(state);
       return state;
     } on StateError {
@@ -634,35 +708,123 @@ class TurnOutboxStore
   }
 
   Future<void> _writeState(_TurnOutboxState state) async {
-    if (state.turns.isEmpty &&
+    if (!Platform.isAndroid &&
+        state.turns.isEmpty &&
         state.discards.isEmpty &&
         state.bindings.isEmpty) {
       await _secure.delete(key: _storageKey);
       return;
     }
-    await _secure.write(
-      key: _storageKey,
-      value: jsonEncode({
-        for (final entry in state.turns.entries)
-          entry.key: entry.value.toJson(),
-        for (final discard in state.discards.values)
-          _discardStorageKey(discard.identity): discard.toJson(),
-        for (final binding in state.bindings.values)
-          binding.key: binding.toJson(),
-      }),
-    );
+    final payload = jsonEncode({
+      for (final entry in state.turns.entries) entry.key: entry.value.toJson(),
+      for (final discard in state.discards.values)
+        _discardStorageKey(discard.identity): discard.toJson(),
+      for (final binding in state.bindings.values)
+        binding.key: binding.toJson(),
+    });
+    if (Platform.isAndroid) {
+      final committed = await _outboxChannel.invokeMethod<int>('commit', {
+        'revision': state.revision,
+        'payload': payload,
+      });
+      if (committed != state.revision + 1) {
+        throw StateError('Encrypted outbox changed concurrently');
+      }
+      state.revision = committed!;
+    } else {
+      await _secure.write(key: _storageKey, value: payload);
+    }
     state.dirty = false;
   }
 
   @override
   Future<void> save(PreparedTurn turn) => _save(turn);
 
+  Future<PreparedTurn> appendSharedQueue(PreparedTurn turn) async {
+    PreparedTurn? committed;
+    await _save(turn, append: (row) => committed = row);
+    return committed ?? (throw StateError('Shared enqueue did not commit'));
+  }
+
+  Future<void> claimSharedHead(
+    PreparedTurn snapshot,
+    PreparedTurn submitting,
+  ) => _save(submitting, claim: snapshot);
+
+  Future<void> mutateExisting(PreparedTurn snapshot, PreparedTurn next) =>
+      _save(next, expected: snapshot);
+
+  Future<void> prepareSharedHandoff(PreparedTurn snapshot, PreparedTurn next) =>
+      _save(next, expected: snapshot, handoff: true);
+
+  Future<void> saveSharedAcceptance(PreparedTurn next) =>
+      _save(next, acceptShared: true);
+
+  Future<PreparedTurn?> readQueueIdentity(PreparedTurn turn) =>
+      _serialized(() async {
+        final state = await _readState(failOnCorruption: true);
+        final row = state.turns[_normalizedTurn(turn).storageId];
+        if (row == null || row.state == PreparedTurnState.terminal) return null;
+        if (row.queueDashboardBase != turn.queueDashboardBase) {
+          throw StateError('Shared queue backend changed');
+        }
+        return row;
+      });
+
+  static bool _sameRoute(
+    PreparedTurn a,
+    PreparedTurn b,
+    _TurnOutboxState state,
+  ) {
+    if (a.connectionId != b.connectionId || a.profile != b.profile) {
+      return false;
+    }
+    final aBase = a.queueDashboardBase ?? a.sharedPrompt?.dashboardBase;
+    final bBase = b.queueDashboardBase ?? b.sharedPrompt?.dashboardBase;
+    if (aBase != null && bBase != null && aBase != bBase) return false;
+    if (a.sessionId == b.sessionId) return true;
+    final base = aBase ?? bBase;
+    if (base == null) return false;
+    Set<String> canonical(PreparedTurn row) => {
+      if (!row.sessionId.startsWith('mob-')) row.sessionId,
+      if (row.sharedPrompt case final receipt?) receipt.sessionId,
+      if (row.retryBoundary?.createdSessionId case final String canonicalId
+          when row.queueDashboardBase == base)
+        canonicalId,
+      for (final binding in state.bindings.values)
+        if (binding.connectionId == row.connectionId &&
+            binding.profile == row.profile &&
+            binding.dashboardBase == base &&
+            binding.draftId == row.sessionId)
+          binding.canonicalId,
+      for (final pending in state.turns.values)
+        if (pending.connectionId == row.connectionId &&
+            pending.profile == row.profile &&
+            pending.sessionId == row.sessionId &&
+            pending.sharedPrompt?.dashboardBase == base)
+          pending.sharedPrompt!.sessionId,
+      for (final pending in state.turns.values)
+        if (pending.retryBoundary?.createdSessionId case final String id
+            when pending.connectionId == row.connectionId &&
+                pending.profile == row.profile &&
+                pending.sessionId == row.sessionId &&
+                pending.queueDashboardBase == base)
+          id,
+    };
+    final left = canonical(a), right = canonical(b);
+    if (left.length > 1 || right.length > 1) {
+      throw StateError('Conflicting Shared route');
+    }
+    return left.length == 1 && right.contains(left.single);
+  }
+
   /// True only for the writer which first committed terminal settlement.
   /// False requires a persisted witness for this exact turn and admission.
   Future<bool> commitSharedTerminal(PreparedTurn turn) async {
     if (turn.transport != PreparedTurnTransport.sharedDesktop ||
-        turn.state != PreparedTurnState.terminal) {
-      throw ArgumentError('Expected a Shared terminal turn');
+        turn.state != PreparedTurnState.terminal ||
+        _bindingForTerminal(_normalizedTurn(turn)) == null) {
+      throw StateError('Expected an exact Shared terminal admission');
     }
     var alreadyCommitted = false;
     await _save(turn, onAlreadyCommitted: () => alreadyCommitted = true);
@@ -676,7 +838,8 @@ class TurnOutboxStore
         receipt == null ||
         receipt.admissionId == null ||
         receipt.submissionId != turn.clientTurnId ||
-        turn.retryBoundary?.createdSessionId != receipt.sessionId ||
+        (turn.sessionId != receipt.sessionId &&
+            turn.retryBoundary?.createdSessionId != receipt.sessionId) ||
         _profileOwner(receipt.profileSelector ?? '') != turn.profile) {
       return null;
     }
@@ -691,7 +854,15 @@ class TurnOutboxStore
     return binding.valid ? binding : null;
   }
 
-  Future<void> _save(PreparedTurn turn, {void Function()? onAlreadyCommitted}) {
+  Future<void> _save(
+    PreparedTurn turn, {
+    void Function()? onAlreadyCommitted,
+    void Function(PreparedTurn)? append,
+    PreparedTurn? claim,
+    PreparedTurn? expected,
+    bool handoff = false,
+    bool acceptShared = false,
+  }) {
     final normalized = _normalizedTurn(turn);
     final binding = _bindingForTerminal(normalized);
     // Shared dispatch and settlement treat successful completion as proof of a
@@ -760,6 +931,15 @@ class TurnOutboxStore
           onAlreadyCommitted?.call();
           return;
         }
+        if (state.bindings.values.any(
+          (witness) =>
+              witness.connectionId == normalized.connectionId &&
+              witness.profile == normalized.profile &&
+              witness.draftId == normalized.sessionId &&
+              witness.settledAdmission?.submissionId == normalized.clientTurnId,
+        )) {
+          throw StateError('Shared turn has already settled');
+        }
         if (mustCommit &&
             _currentMutationGeneration(scope) != admittedGeneration) {
           rejectSkippedWrite();
@@ -774,6 +954,164 @@ class TurnOutboxStore
           if (state.dirty) await _writeState(state);
           return;
         }
+        if (expected != null &&
+            (previous == null ||
+                jsonEncode(previous.toJson()) !=
+                    jsonEncode(_normalizedTurn(expected).toJson()))) {
+          throw StateError('Outbox snapshot changed');
+        }
+        final scopedQueue = normalized.queueDashboardBase != null;
+        if (handoff) {
+          final ref = normalized.sharedPrompt;
+          if (previous?.transport != PreparedTurnTransport.desktop ||
+              previous?.state != PreparedTurnState.submitting ||
+              ref == null ||
+              ref.admissionId != null ||
+              ref.submissionId != normalized.clientTurnId ||
+              (normalized.queueProfileId != null &&
+                  normalized.queueProfileId != ref.profileId) ||
+              (scopedQueue &&
+                  normalized.queueDashboardBase != ref.dashboardBase) ||
+              _profileOwner(ref.profileSelector ?? '') != normalized.profile ||
+              (normalized.sessionId != ref.sessionId &&
+                  normalized.retryBoundary?.createdSessionId != ref.sessionId &&
+                  !state.bindings.values.any(
+                    (binding) =>
+                        binding.connectionId == normalized.connectionId &&
+                        binding.profile == normalized.profile &&
+                        binding.draftId == normalized.sessionId &&
+                        binding.canonicalId == ref.sessionId &&
+                        binding.dashboardBase == ref.dashboardBase,
+                  ))) {
+            throw StateError('Invalid Shared socket handoff scope');
+          }
+        }
+        if (acceptShared &&
+            (previous?.isUnsettledSharedDelivery != true ||
+                previous?.sharedPrompt == null ||
+                normalized.sharedPrompt?.admissionId == null ||
+                normalized.state != PreparedTurnState.accepted)) {
+          throw StateError('Shared ACK has no durable socket handoff');
+        }
+        if (previous?.isUnsettledSharedDelivery == true) {
+          final saved = previous!.sharedPrompt, next = normalized.sharedPrompt;
+          if (saved != null &&
+              (next == null ||
+                  jsonEncode(saved.toJson()..remove('admission_id')) !=
+                      jsonEncode(next.toJson()..remove('admission_id')) ||
+                  (saved.admissionId != null &&
+                      saved.admissionId != next.admissionId) ||
+                  (normalized.state == PreparedTurnState.accepted &&
+                      next.admissionId == null))) {
+            throw StateError('Shared admission scope changed');
+          }
+        }
+        final peers =
+            (scopedQueue ||
+                normalized.transport == PreparedTurnTransport.sharedDesktop ||
+                normalized.state == PreparedTurnState.submitting)
+            ? state.turns.values.where(
+                (row) =>
+                    row.storageId != normalized.storageId &&
+                    row.state != PreparedTurnState.terminal &&
+                    _sameRoute(normalized, row, state),
+              )
+            : const <PreparedTurn>[];
+        var toSave = normalized;
+        if (append != null) {
+          if (!scopedQueue ||
+              !normalized.queued ||
+              normalized.queueOrder != null ||
+              previous != null ||
+              normalized.state != PreparedTurnState.prepared) {
+            throw StateError('Invalid Shared queue append');
+          }
+          var order = 0;
+          // Allocate across Shared routes so two provisional views that are
+          // later proven aliases never collide when their FIFOs merge.
+          for (final row in state.turns.values) {
+            if (row.queued &&
+                row.queueDashboardBase != null &&
+                row.queueOrder != null &&
+                row.queueOrder! >= order) {
+              order = row.queueOrder! + 1;
+            }
+          }
+          final knownProfiles = <String>{
+            if (normalized.queueProfileId case final String id) id,
+            for (final peer in peers)
+              if ((peer.queueProfileId ?? peer.sharedPrompt?.profileId)
+                  case final String id)
+                id,
+          };
+          if (knownProfiles.length > 1) {
+            throw StateError('Conflicting Shared queue profile');
+          }
+          toSave = normalized.copyWith(
+            queueOrder: order,
+            queueProfileId: knownProfiles.firstOrNull,
+          );
+        } else if (claim != null) {
+          if (!scopedQueue ||
+              previous == null ||
+              !previous.queued ||
+              previous.queueOrder == null ||
+              (previous.state != PreparedTurnState.prepared &&
+                  previous.state != PreparedTurnState.failedBeforeAcceptance) ||
+              jsonEncode(previous.toJson()..remove('retry_boundary')) !=
+                  jsonEncode(
+                    _normalizedTurn(claim).toJson()..remove('retry_boundary'),
+                  ) ||
+              peers.any(
+                (row) =>
+                    row.requiresReceiptToSettle ||
+                    (row.queued &&
+                        (row.queueOrder == null ||
+                            row.queueOrder! <= previous.queueOrder!)),
+              )) {
+            throw StateError('Shared queue head changed');
+          }
+        } else if (scopedQueue &&
+            previous == null &&
+            (Platform.isAndroid ||
+                normalized.state != PreparedTurnState.prepared)) {
+          throw StateError('Shared queue entry disappeared');
+        }
+        final updatingOwnedClaim =
+            expected != null &&
+            scopedQueue &&
+            previous?.state == PreparedTurnState.submitting &&
+            previous?.transport == PreparedTurnTransport.desktop;
+        if (claim == null &&
+            !handoff &&
+            !updatingOwnedClaim &&
+            normalized.state == PreparedTurnState.submitting &&
+            peers.any((row) => row.queueDashboardBase != null && row.queued)) {
+          throw StateError('Shared queue owns dispatch');
+        }
+        if (handoff &&
+            peers.any(
+              (row) =>
+                  row.requiresReceiptToSettle ||
+                  (row.queueDashboardBase != null &&
+                      row.queued &&
+                      (!scopedQueue ||
+                          row.queueOrder == null ||
+                          normalized.queueOrder == null ||
+                          row.queueOrder! <= normalized.queueOrder!)),
+            )) {
+          throw StateError('Shared queue owns dispatch');
+        }
+        final queueClaimed =
+            previous?.queueDashboardBase != null &&
+            (previous?.state == PreparedTurnState.submitting ||
+                previous?.state == PreparedTurnState.ambiguous);
+        if (queueClaimed &&
+            (normalized.state == PreparedTurnState.prepared ||
+                (normalized.state == PreparedTurnState.terminal &&
+                    previous?.sharedPrompt == null))) {
+          throw StateError('Shared queue claim cannot be overwritten');
+        }
         final preparing =
             normalized.state == PreparedTurnState.prepared &&
             (!normalized.queued || previous?.requiresReceiptToSettle == true);
@@ -786,6 +1124,12 @@ class TurnOutboxStore
                   (pending.sessionId != normalized.sessionId &&
                       pending.sharedPrompt?.sessionId !=
                           normalized.sessionId)) {
+                return false;
+              }
+              if (scopedQueue &&
+                  normalized.transport == PreparedTurnTransport.sharedDesktop &&
+                  pending.storageId == normalized.storageId &&
+                  pending.transport == PreparedTurnTransport.desktop) {
                 return false;
               }
               // Attachment progress may update the same submitting record.
@@ -806,7 +1150,7 @@ class TurnOutboxStore
           }
           state.bindings[binding.key] = binding;
         }
-        state.turns[normalized.storageId] = normalized;
+        state.turns[normalized.storageId] = toSave;
         final committed = await LocalConversationCleanupFence.commitEffect(
           operation: journalOperation,
           resource: resource,
@@ -814,8 +1158,9 @@ class TurnOutboxStore
         );
         if (!committed) {
           rejectSkippedWrite();
-        } else if (previous != null) {
-          await _cleanupUnowned(previous.attachments);
+        } else {
+          append?.call(toSave);
+          if (previous != null) await _cleanupUnowned(previous.attachments);
         }
       }),
     );
@@ -873,12 +1218,28 @@ class TurnOutboxStore
               turn.isUnsettledLegacyDesktopDelivery) &&
           (turn.sharedPrompt?.sessionId == canonicalId ||
               turn.retryBoundary?.createdSessionId == canonicalId);
+      final queueBase = turn.queueDashboardBase;
       final exactQueuedAlias =
           turn.queued &&
-          turn.queueDashboardBase != null &&
-          (storedDashboardBase == null ||
-              turn.queueDashboardBase == storedDashboardBase) &&
-          turn.sessionId == canonicalId;
+          queueBase != null &&
+          (storedDashboardBase == null || queueBase == storedDashboardBase) &&
+          (turn.sessionId == canonicalId ||
+              outboxState.bindings.values.any(
+                (binding) =>
+                    binding.connectionId == connectionId &&
+                    binding.profile == _profileOwner(profile) &&
+                    binding.draftId == turn.sessionId &&
+                    binding.canonicalId == canonicalId &&
+                    binding.dashboardBase == queueBase,
+              ) ||
+              turns.values.any(
+                (pending) =>
+                    pending.connectionId == connectionId &&
+                    pending.profile == _profileOwner(profile) &&
+                    pending.sessionId == turn.sessionId &&
+                    pending.sharedPrompt?.dashboardBase == queueBase &&
+                    pending.sharedPrompt?.sessionId == canonicalId,
+              ));
       if (turn.connectionId != connectionId ||
           (turn.sessionId != sessionId &&
               !exactSharedAlias &&
@@ -934,7 +1295,10 @@ class TurnOutboxStore
           updatedAtMs: DateTime.now().millisecondsSinceEpoch,
           state: PreparedTurnState.ambiguous,
         );
-        changed = true;
+        if (candidate.queueDashboardBase == null &&
+            !turn.isUnsettledSharedDelivery) {
+          changed = true;
+        }
       }
       if (candidate.queued && candidate.queueOrder == null) {
         candidate = candidate.copyWith(
@@ -949,27 +1313,40 @@ class TurnOutboxStore
         changed = true;
         continue;
       }
-      if (!identical(candidate, turn)) turns[entry.key] = candidate;
+      if (!identical(candidate, turn) &&
+          !(turn.state == PreparedTurnState.submitting &&
+              (turn.queueDashboardBase != null ||
+                  turn.isUnsettledSharedDelivery))) {
+        turns[entry.key] = candidate;
+      }
       restored.add(candidate);
     }
-    final orderCounts = <int, int>{};
+    final orderCounts = <(String?, int), int>{};
     for (final turn in restored) {
       final order = turn.queueOrder;
       if (turn.queued && order != null) {
-        orderCounts.update(order, (value) => value + 1, ifAbsent: () => 1);
+        orderCounts.update(
+          (turn.queueDashboardBase, order),
+          (value) => value + 1,
+          ifAbsent: () => 1,
+        );
       }
     }
     for (var index = 0; index < restored.length; index++) {
       final turn = restored[index];
       final order = turn.queueOrder;
-      if (turn.queued && order != null && orderCounts[order]! > 1) {
+      if (turn.queued &&
+          order != null &&
+          orderCounts[(turn.queueDashboardBase, order)]! > 1) {
         final ambiguous = turn.copyWith(
           updatedAtMs: DateTime.now().millisecondsSinceEpoch,
           state: PreparedTurnState.ambiguous,
         );
         restored[index] = ambiguous;
-        turns[ambiguous.storageId] = ambiguous;
-        changed = true;
+        if (turn.queueDashboardBase == null) {
+          turns[ambiguous.storageId] = ambiguous;
+          changed = true;
+        }
       }
     }
     restored.sort((left, right) {
@@ -1073,8 +1450,11 @@ class TurnOutboxStore
           updatedAtMs: DateTime.now().millisecondsSinceEpoch,
           state: PreparedTurnState.ambiguous,
         );
-        turns[entry.key] = candidate;
-        changed = true;
+        if (turn.queueDashboardBase == null &&
+            !turn.isUnsettledSharedDelivery) {
+          turns[entry.key] = candidate;
+          changed = true;
+        }
       }
       if (candidate.text.trim().isEmpty && candidate.attachments.isEmpty) {
         turns.remove(entry.key);
@@ -1082,7 +1462,10 @@ class TurnOutboxStore
         changed = true;
         continue;
       }
-      if (!identical(candidate, turn)) {
+      if (!identical(candidate, turn) &&
+          !(turn.state == PreparedTurnState.submitting &&
+              (turn.queueDashboardBase != null ||
+                  turn.isUnsettledSharedDelivery))) {
         turns[entry.key] = candidate;
         changed = true;
       }
@@ -1112,8 +1495,13 @@ class TurnOutboxStore
       final state = await _readState();
       // A stale draft may be passed by composer cleanup after an ACK storage
       // failure. Keep even the pre-ACK marker until a terminal is persisted.
-      if (state.turns[normalized.storageId]?.requiresReceiptToSettle == true) {
+      final existing = state.turns[normalized.storageId];
+      if (existing?.requiresReceiptToSettle == true) {
         throw StateError('Previous delivery is unresolved');
+      }
+      if (existing?.queueDashboardBase != null &&
+          jsonEncode(existing!.toJson()) != jsonEncode(normalized.toJson())) {
+        throw StateError('Shared queue snapshot changed');
       }
       _advanceMutationGeneration(
         _mutationScope(

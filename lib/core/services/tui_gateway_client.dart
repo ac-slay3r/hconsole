@@ -1478,6 +1478,9 @@ class TuiGatewayClient
   static final _sharedSubmissionZoneKey = Object();
   static final _sharedPersistenceZoneKey = Object();
 
+  String? sharedProfileForSession(String sessionId) =>
+      _sharedSessions[sessionId]?.profileId;
+
   String? get sharedDashboardBase =>
       SavedGatewayBinding.canonicalBase(_connection.effectiveDashboardUrl);
 

@@ -91,6 +91,7 @@ void main() {
     'cold recovery reopens the provisional route after predecessor retirement before FIFO dispatch',
     'cold recovery stale reader settles the exact compacted admission without draining twice',
     'cold recovery stale reader cannot settle a different admission after compaction',
+    'cold recovery stale reader and provisional writer allocate distinct FIFO positions',
     'cold recovery does not query a provisional route with a conflicting saved binding',
     'cold recovery fences old Shared records that have no stored admission ID',
     'cold recovery fences old Shared records even after editing to standalone',
@@ -405,6 +406,55 @@ void main() {
               secondSnapshot.where((turn) => turn.queued),
               secondReader,
             );
+            if (scenario.contains('distinct FIFO positions')) {
+              ActiveTurnDelivery append(String id, TurnOutboxStore store) {
+                final now = DateTime.now().millisecondsSinceEpoch;
+                return ActiveTurnDelivery(
+                  prepared: PreparedTurn(
+                    connectionId: connection.id,
+                    sessionId: 'fixture-session',
+                    clientTurnId: id,
+                    createdAtMs: now,
+                    updatedAtMs: now,
+                    text: id,
+                    model: '',
+                    profile: 'default',
+                    attachments: const [],
+                    queued: true,
+                  ),
+                  store: store,
+                );
+              }
+
+              await chat.restoreQueuedTurns(
+                restored.where((turn) => turn.queued),
+                reader,
+              );
+              final producerA = append('append-a', reader);
+              final producerB = append('append-b', secondReader);
+              expect(
+                await Future.wait([
+                  chat.enqueuePreparedTurn(producerA),
+                  canonical.enqueuePreparedTurn(producerB),
+                ]),
+                [true, true],
+              );
+              final after = await secondReader.loadAllForChat(
+                connection.id,
+                'fixture-session',
+                profile: 'default',
+              );
+              final appended = after.where(
+                (turn) => turn.clientTurnId.startsWith('append-'),
+              );
+              expect(sends, isEmpty);
+              expect(appended.map((turn) => turn.queueOrder), [2, 3]);
+              expect(
+                appended.map((turn) => turn.state),
+                everyElement(PreparedTurnState.prepared),
+              );
+              return;
+            }
             expect(
               (await chat.reconcileAmbiguousTurn(predecessor, reader)).state,
               PreparedTurnState.terminal,
@@ -444,6 +494,69 @@ void main() {
               'p-first',
               'p-second',
             ]);
+            if (!wrongAdmission) {
+              Future<List<PreparedTurn>> durableRows() =>
+                  secondReader.loadAllForChat(
+                    connection.id,
+                    'fixture-session',
+                    profile: 'default',
+                  );
+              final deadline = DateTime.now().add(const Duration(seconds: 3));
+              while ((await durableRows()).isNotEmpty &&
+                  DateTime.now().isBefore(deadline)) {
+                await Future<void>.delayed(const Duration(milliseconds: 10));
+              }
+              expect(
+                await durableRows(),
+                isEmpty,
+                reason:
+                    'winner must retire both followers before the second wakeup',
+              );
+              final now = DateTime.now().millisecondsSinceEpoch;
+              expect(
+                await canonical.enqueuePreparedTurn(
+                  ActiveTurnDelivery(
+                    prepared: PreparedTurn(
+                      connectionId: connection.id,
+                      sessionId: 'fixture-session',
+                      clientTurnId: 'p-new',
+                      createdAtMs: now,
+                      updatedAtMs: now,
+                      text: 'new payload',
+                      model: '',
+                      profile: 'default',
+                      attachments: const [],
+                      queued: true,
+                    ),
+                    store: secondReader,
+                  ),
+                ),
+                isTrue,
+              );
+              final wakeDeadline = DateTime.now().add(
+                const Duration(seconds: 3),
+              );
+              while (sends.length < 3 &&
+                  DateTime.now().isBefore(wakeDeadline)) {
+                await Future<void>.delayed(const Duration(milliseconds: 10));
+              }
+              expect(sends.map((wire) => wire['submission_id']), [
+                'p-first',
+                'p-second',
+                'p-new',
+              ]);
+              expect(sends.last['text'], 'new payload');
+              while ((await durableRows()).isNotEmpty &&
+                  DateTime.now().isBefore(wakeDeadline)) {
+                await Future<void>.delayed(const Duration(milliseconds: 10));
+              }
+              expect(await durableRows(), isEmpty);
+              expect(sends.map((wire) => wire['text']), [
+                'p-first',
+                'p-second',
+                'new payload',
+              ]);
+            }
             return;
           }
           if (retiresBeforeDrain) {

@@ -7459,7 +7459,8 @@ class _ChatScreenState extends State<ChatScreen>
         _sending ||
         waitsForExternalOwner ||
         waitsForDelivery ||
-        _chat.hasSharedQueueBacklog) {
+        _chat.hasSharedQueueBacklog ||
+        _chat.usesSharedQueueForComposer) {
       // Normal sends are next turns, never implicit steering: redirecting can
       // interrupt the live parent and its children. Steer stays a queue action.
       final now = DateTime.now().millisecondsSinceEpoch;

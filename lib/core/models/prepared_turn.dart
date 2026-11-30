@@ -286,6 +286,9 @@ class PreparedTurn {
   /// migraciones legacy y bloquea el drain hasta cancelación/reconciliación.
   final int? queueOrder;
   final String? queueDashboardBase;
+
+  /// Server identity when it was already proven at local enqueue time.
+  final String? queueProfileId;
   final String text;
   final String fullText;
   final String? desktopText;
@@ -316,6 +319,7 @@ class PreparedTurn {
     required this.updatedAtMs,
     this.queueOrder,
     this.queueDashboardBase,
+    this.queueProfileId,
     required this.text,
     String? fullText,
     this.desktopText,
@@ -357,7 +361,9 @@ class PreparedTurn {
   }.contains(state);
 
   bool get requiresReceiptToSettle =>
-      isUnsettledRestDelivery || isUnsettledSharedDelivery;
+      isUnsettledRestDelivery ||
+      isUnsettledSharedDelivery ||
+      (queueDashboardBase != null && isUnsettledLegacyDesktopDelivery);
 
   String get storageId =>
       jsonEncode([connectionId, profile, sessionId, clientTurnId]);
@@ -402,6 +408,7 @@ class PreparedTurn {
     int? updatedAtMs,
     int? queueOrder,
     String? queueDashboardBase,
+    String? queueProfileId,
     String? text,
     String? profile,
     List<AttachmentDraft>? attachments,
@@ -423,6 +430,7 @@ class PreparedTurn {
     updatedAtMs: updatedAtMs ?? this.updatedAtMs,
     queueOrder: queueOrder ?? this.queueOrder,
     queueDashboardBase: queueDashboardBase ?? this.queueDashboardBase,
+    queueProfileId: queueProfileId ?? this.queueProfileId,
     text: text ?? this.text,
     fullText: fullText ?? this.fullText,
     desktopText: desktopText ?? this.desktopText,
@@ -450,6 +458,7 @@ class PreparedTurn {
     'updated_at_ms': updatedAtMs,
     if (queueOrder != null) 'queue_order': queueOrder,
     if (queueDashboardBase != null) 'queue_dashboard_base': queueDashboardBase,
+    if (queueProfileId != null) 'queue_profile_id': queueProfileId,
     'text': text,
     'full_text': fullText,
     if (mentionAnnotation.isNotEmpty) 'mention_annotation': mentionAnnotation,
@@ -550,6 +559,7 @@ class PreparedTurn {
                 ? json['queue_dashboard_base'] as String
                 : '')
           : null,
+      queueProfileId: json['queue_profile_id'] as String?,
       text: text,
       fullText: persistedSchema != 1 && persistedSchema != 2
           ? (json['full_text'] ?? text).toString()

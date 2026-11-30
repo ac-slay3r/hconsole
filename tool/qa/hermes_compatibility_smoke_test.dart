@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/models/desktop_session_config.dart';
 import 'package:hermes_android/core/models/prepared_turn.dart';
+import 'package:hermes_android/core/services/active_chat_service.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
+import 'package:hermes_android/core/services/turn_outbox_store.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:http/http.dart' as http;
 
@@ -199,7 +202,8 @@ void main() {
       addTearDown(subscription.cancel);
       const prompt = 'Reply to the Dashboard fixture prompt.';
       const submissionId = 'hconsole-mount-fixture-turn';
-      Map<String, String>? savedAdmission;
+      ActiveTurnDelivery? delivery;
+      TurnOutboxStore? outbox;
       if (Platform.environment['HCONSOLE_QA_REQUIRE_IDEMPOTENCY'] == '1') {
         const turn = 'hconsole-compatibility-fixture-turn';
         final ack = await client.submitPromptIdempotent(
@@ -210,11 +214,49 @@ void main() {
         expect(ack.clientTurnId, turn);
         expect(ack.serverTurnId, isNotEmpty);
       } else if (shared) {
+        // This fixture is deliberately outside Flutter's test/ directory.
+        // ignore: invalid_use_of_visible_for_testing_member
+        FlutterSecureStorage.setMockInitialValues({});
+        outbox = TurnOutboxStore();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final queued = await outbox.appendSharedQueue(
+          PreparedTurn(
+            connectionId: connection.id,
+            sessionId: session.storedSessionId,
+            clientTurnId: submissionId,
+            createdAtMs: now,
+            updatedAtMs: now,
+            text: prompt,
+            model: '',
+            profile: 'default',
+            attachments: const [],
+            queued: true,
+            queueDashboardBase: client.sharedDashboardBase,
+            queueProfileId: client.sharedProfileForSession(
+              session.storedSessionId,
+            ),
+          ),
+        );
+        final owner = delivery = ActiveTurnDelivery(
+          prepared: queued,
+          store: outbox,
+        );
+        final stale = ActiveTurnDelivery(
+          prepared: queued,
+          store: TurnOutboxStore(),
+        );
+        final claims = await Future.wait([
+          owner.beginTransport(PreparedTurnTransport.desktop),
+          stale.beginTransport(PreparedTurnTransport.desktop),
+        ]);
+        expect(claims, [true, false]);
         await TuiGatewayClient.withSharedSubmissionIdentity(
           submissionId,
           () => client.submitPrompt(session.runtimeSessionId, prompt),
-          onAdmission: (scope) async => savedAdmission = scope.toJson(),
+          beforeSubmit: owner.prepareSharedSubmission,
+          onAdmission: (scope) => owner.markAccepted(sharedPrompt: scope),
         );
+        expect(owner.hasDurableSharedAcceptance, isTrue);
       } else {
         await client.submitPrompt(session.runtimeSessionId, prompt);
       }
@@ -235,12 +277,22 @@ void main() {
       if (shared) {
         final fresh = TuiGatewayClient(connection, dashboard: dashboard);
         addTearDown(fresh.close);
-        final restored = PreparedSharedPrompt.fromJson(savedAdmission)!;
+        final restored = (await TurnOutboxStore().loadAllForChat(
+          connection.id,
+          session.storedSessionId,
+          profile: 'default',
+        )).single.sharedPrompt!;
         final coldReceipt = await fresh.readPersistedSharedPromptReceipt(
           restored,
         );
         expect(coldReceipt?.status, 'terminal');
         expect(coldReceipt?.output, fixtureReply);
+        final settled = delivery!.current.copyWith(
+          state: PreparedTurnState.terminal,
+        );
+        expect(await outbox!.commitSharedTerminal(settled), isTrue);
+        await outbox.prune();
+        expect(await TurnOutboxStore().commitSharedTerminal(settled), isFalse);
         final receipt = await client.readSharedPromptReceipt(
           session.storedSessionId,
           submissionId,

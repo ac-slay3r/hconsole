@@ -2561,6 +2561,7 @@ class ActiveTurnDelivery {
   final Set<ValueChanged<List<AttachmentDraft>>> _attachmentListeners = {};
   PreparedTurn _current;
   bool _transportStarted = false;
+  bool _ownsNewTransport = false;
   bool _acknowledged = false;
   bool _discarded = false;
   bool _persistenceFailed = false;
@@ -2598,13 +2599,16 @@ class ActiveTurnDelivery {
     return true;
   }
 
-  void freezeQueueDashboard(String base) {
+  void freezeQueueDashboard(String base, {String? profileId}) {
     if (_discarded ||
         _transportStarted ||
         _current.queueDashboardBase != null) {
       return;
     }
-    _current = _current.copyWith(queueDashboardBase: base);
+    _current = _current.copyWith(
+      queueDashboardBase: base,
+      queueProfileId: profileId,
+    );
   }
 
   void freezeReplyLanguage(String language) {
@@ -2614,16 +2618,23 @@ class ActiveTurnDelivery {
     _current = _current.copyWith(replyLanguage: language);
   }
 
-  Future<bool> persistPrepared() => _serializeMutation(() async {
-    if (_discarded || _transportStarted || _acknowledged) return false;
-    try {
-      await _store.save(_current);
-      return true;
-    } catch (_) {
-      _persistenceFailed = true;
-      return false;
-    }
-  });
+  Future<bool> persistPrepared({bool appendQueue = false}) =>
+      _serializeMutation(() async {
+        if (_discarded || _transportStarted || _acknowledged) return false;
+        try {
+          final store = _store;
+          if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+            if (!appendQueue) return false;
+            _current = await store.appendSharedQueue(_current);
+          } else {
+            await store.save(_current);
+          }
+          return true;
+        } catch (_) {
+          _persistenceFailed = true;
+          return false;
+        }
+      });
 
   Future<bool> updatePreparedText(String text) => _serializeMutation(() async {
     final normalized = text.trim();
@@ -2651,7 +2662,12 @@ class ActiveTurnDelivery {
           : updateProjection(_current.desktopText!),
     );
     try {
-      await _store.save(next);
+      final store = _store;
+      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+        await store.mutateExisting(_current, next);
+      } else {
+        await store.save(next);
+      }
       _current = next;
       return true;
     } catch (_) {
@@ -2676,7 +2692,12 @@ class ActiveTurnDelivery {
     );
     try {
       if (_sharedAcceptanceNeedsSave) {
-        await _store.save(_current);
+        final store = _store;
+        if (store is TurnOutboxStore) {
+          await store.saveSharedAcceptance(_current);
+        } else {
+          await store.save(_current);
+        }
         _sharedAcceptanceNeedsSave = false;
       }
       // Tombstone primero: un cierre entre ambas escrituras no resucita el
@@ -2731,7 +2752,12 @@ class ActiveTurnDelivery {
       state: PreparedTurnState.terminal,
     );
     try {
-      await _store.save(terminal);
+      final store = _store;
+      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+        await store.mutateExisting(_current, terminal);
+      } else {
+        await store.save(terminal);
+      }
     } catch (_) {
       _persistenceFailed = true;
       return false;
@@ -2849,7 +2875,13 @@ class ActiveTurnDelivery {
           return;
         }
         try {
-          await _store.save(updated);
+          final store = _store;
+          if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+            if (!_ownsNewTransport) return;
+            await store.mutateExisting(_current, updated);
+          } else {
+            await store.save(updated);
+          }
           _current = updated;
         } catch (_) {
           // Sin clave persistida el 404 nunca prueba «no entregado».
@@ -2859,17 +2891,26 @@ class ActiveTurnDelivery {
   Future<bool> beginTransport(PreparedTurnTransport transport) =>
       _serializeMutation(() async {
         if (_discarded) return false;
-        if (_transportStarted) return true;
+        if (_transportStarted) {
+          return _current.queueDashboardBase == null || _ownsNewTransport;
+        }
         final next = _current.copyWith(
           updatedAtMs: _nowMs(),
           transport: transport,
           state: PreparedTurnState.submitting,
         );
         try {
-          await _store.save(next);
+          final store = _store;
+          if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+            if (transport != PreparedTurnTransport.desktop) return false;
+            await store.claimSharedHead(_current, next);
+          } else {
+            await store.save(next);
+          }
           if (_discarded) return false;
           _current = next;
           _transportStarted = true;
+          _ownsNewTransport = true;
           return true;
         } catch (_) {
           _persistenceFailed = true;
@@ -3047,6 +3088,7 @@ class ActiveTurnDelivery {
       _serializeMutation(() async {
         if (_discarded ||
             !_transportStarted ||
+            !_ownsNewTransport ||
             _acknowledged ||
             scope.submissionId != _current.clientTurnId) {
           return false;
@@ -3057,7 +3099,12 @@ class ActiveTurnDelivery {
           sharedPrompt: scope,
         );
         try {
-          await _store.save(next);
+          final store = _store;
+          if (store is TurnOutboxStore) {
+            await store.prepareSharedHandoff(_current, next);
+          } else {
+            await store.save(next);
+          }
           if (_discarded) return false;
           _current = next;
           return true;
@@ -3077,7 +3124,12 @@ class ActiveTurnDelivery {
         state: PreparedTurnState.failedBeforeAcceptance,
       );
       try {
-        await _store.save(rejected);
+        final store = _store;
+        if (store is TurnOutboxStore) {
+          await store.mutateExisting(_current, rejected);
+        } else {
+          await store.save(rejected);
+        }
         _current = rejected;
         _transportStarted = false;
         return true;
@@ -3104,7 +3156,12 @@ class ActiveTurnDelivery {
     );
     _current = next;
     try {
-      await _store.save(next);
+      final store = _store;
+      if (sharedPrompt != null && store is TurnOutboxStore) {
+        await store.saveSharedAcceptance(next);
+      } else {
+        await store.save(next);
+      }
       _sharedAcceptanceNeedsSave = false;
     } catch (_) {
       // El ACK es verdad aunque Keystore falle. La UI no debe ofrecer este lote
@@ -3120,13 +3177,19 @@ class ActiveTurnDelivery {
         _current.state == PreparedTurnState.running) {
       return;
     }
-    final next = _current.copyWith(
+    final previous = _current;
+    final next = previous.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.running,
     );
-    _current = next;
     try {
-      await _store.save(next);
+      final store = _store;
+      if (previous.isUnsettledSharedDelivery && store is TurnOutboxStore) {
+        await store.mutateExisting(previous, next);
+      } else {
+        await store.save(next);
+      }
+      _current = next;
     } catch (_) {
       _persistenceFailed = true;
     }
@@ -3158,9 +3221,16 @@ class ActiveTurnDelivery {
           ? PreparedTurnState.ambiguous
           : PreparedTurnState.failedBeforeAcceptance,
     );
-    _current = next;
+    final store = _store;
     try {
-      await _store.save(next);
+      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+        // A lost claim never writes failed/ambiguous state over the winner.
+        if (!_ownsNewTransport) return;
+        await store.mutateExisting(_current, next);
+      } else {
+        await store.save(next);
+      }
+      _current = next;
     } catch (_) {
       _persistenceFailed = true;
     }
@@ -3174,7 +3244,12 @@ class ActiveTurnDelivery {
     String? invalidateRemoteSessionId,
     AttachmentRemoteTransport? invalidateTransport,
   }) => _serializeMutation(() async {
-    if (_discarded || _acknowledged) return;
+    if (_discarded ||
+        _acknowledged ||
+        _current.isUnsettledSharedDelivery ||
+        (_current.queueDashboardBase != null && !_ownsNewTransport)) {
+      return;
+    }
     var attachmentsChanged = false;
     final remoteSessionId = invalidateRemoteSessionId?.trim() ?? '';
     final attachments = remoteSessionId.isEmpty || invalidateTransport == null
@@ -8378,6 +8453,11 @@ class ActiveChat {
             !isStreaming ||
             !delivery.hasDurableSharedAcceptance,
       );
+
+  bool get usesSharedQueueForComposer {
+    final gateway = _desktopGateway;
+    return gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority;
+  }
 
   bool get hasSharedQueueBacklog => _preparedTurnOwners.values.any(
     (owner) => owner.delivery.current.queueDashboardBase != null,
@@ -16382,6 +16462,10 @@ class ActiveChat {
   }) async {
     if (!(stillCurrent?.call() ?? true)) return turn;
     final sharedDelivery = registerSharedRecovery(turn, store);
+    if (turn.queueDashboardBase != null &&
+        turn.isUnsettledLegacyDesktopDelivery) {
+      return turn;
+    }
     if (sharedDelivery != null) {
       final resolved = await _recoverSavedSharedAdmission(sharedDelivery);
       if (turn.isUnsettledSharedDelivery ||
@@ -16721,6 +16805,15 @@ class ActiveChat {
         _failRun(
           'This action cannot be saved for Shared Gateway delivery. Use the chat composer.',
         );
+        return false;
+      }
+      // A losing reader must not even create a second remote session for a
+      // provisional draft. The later handoff checks canonical scope again.
+      if (queuedBase != null &&
+          !await _beginTurnTransport(
+            turnEpoch,
+            PreparedTurnTransport.desktop,
+          )) {
         return false;
       }
       var runtimeId = _desktopRuntimeSessionId;
@@ -22181,13 +22274,31 @@ class ActiveChat {
                   connection.effectiveDashboardUrl,
                 ));
       if (base == null) return false;
-      delivery.freezeQueueDashboard(base);
+      final profiles = <String>{
+        if (gateway is TuiGatewayClient)
+          if (gateway.sharedProfileForSession(serverSessionId)
+              case final String profileId)
+            profileId,
+        for (final pending in _unresolvedSharedAdmissions.values)
+          if (pending.current.sharedPrompt case final scope?
+              when scope.dashboardBase == base)
+            scope.profileId,
+      };
+      if (profiles.length > 1) return false;
+      delivery.freezeQueueDashboard(base, profileId: profiles.firstOrNull);
     }
     delivery.freezeReplyLanguage(
       _appLanguageCode?.call() == 'es' ? 'es' : 'en',
     );
     final queueOrder = delivery.current.queueOrder ?? _nextQueueOrder;
-    if (!delivery.assignQueueOrder(queueOrder)) return false;
+    final usesDurableOrder =
+        delivery.current.queueDashboardBase != null &&
+        delivery._store is TurnOutboxStore;
+    if (usesDurableOrder
+        ? delivery.current.queueOrder != null
+        : !delivery.assignQueueOrder(queueOrder)) {
+      return false;
+    }
     if (queueOrder >= _nextQueueOrder) _nextQueueOrder = queueOrder + 1;
     final queueGeneration = _queueGeneration;
     final queueParkGeneration = _queueParkGeneration;
@@ -22203,7 +22314,7 @@ class ActiveChat {
     _pendingPreparedTurnIds.add(id);
     _pendingPreparedQueueOrders.add(queueOrder);
     try {
-      if (!await delivery.persistPrepared()) {
+      if (!await delivery.persistPrepared(appendQueue: true)) {
         if (identical(_preparedTurnOwners[id], owner) &&
             owner.state == _PreparedTurnOwnershipState.pendingSave) {
           _preparedTurnOwners.remove(id);
@@ -22215,6 +22326,10 @@ class ActiveChat {
           owner.state != _PreparedTurnOwnershipState.pendingSave) {
         await _cancelOwnedPreparedTurn(owner);
         return false;
+      }
+      owner.queueOrder = delivery.current.queueOrder ?? queueOrder;
+      if (owner.queueOrder >= _nextQueueOrder) {
+        _nextQueueOrder = owner.queueOrder + 1;
       }
       owner.state = _PreparedTurnOwnershipState.queued;
       _insertPreparedTurnByOrder(owner.queued);
@@ -22285,11 +22400,7 @@ class ActiveChat {
       return;
     }
     final uncertain = _uncertainQueuedTurns
-        .where(
-          (item) =>
-              !item.turn.isUnsettledRestDelivery &&
-              !item.turn.isUnsettledSharedDelivery,
-        )
+        .where((item) => !item.turn.requiresReceiptToSettle)
         .toList(growable: false);
     if (uncertain.isEmpty) return;
     final nowMs = _wallClockMs();
@@ -22598,6 +22709,9 @@ class ActiveChat {
     if (index < 0) return false;
     final target = items[index];
     if (target.queueOrder == occupiedOrders.reduce(math.min)) return true;
+    if (target.turn.queueDashboardBase != null || hasSharedQueueBacklog) {
+      return false;
+    }
     final promoted = QueuedPreparedTurn(
       target.delivery,
       queueOrder: promotedOrder,
@@ -22661,6 +22775,23 @@ class ActiveChat {
         id == 'desktop-accepted') {
       return false;
     }
+    if (hasSharedQueueBacklog || usesSharedQueueForComposer) {
+      final head = _preparedTurnQueue.firstOrNull;
+      if (head == null ||
+          head.turn.queueDashboardBase == null ||
+          id != 'prepared:${head.turn.clientTurnId}' ||
+          isStreaming) {
+        return false;
+      }
+      // Never reorder or interrupt a Shared turn to reach a successor.
+      if (_blockedPreparedTurnId == head.turn.clientTurnId) {
+        _blockedPreparedTurnId = null;
+      }
+      _clearQueuedRetryState(head.turn.clientTurnId);
+      _unparkQueueLease();
+      await _drainQueue();
+      return true;
+    }
     final preparedId = id.startsWith('prepared:')
         ? id.substring('prepared:'.length)
         : null;
@@ -22694,6 +22825,8 @@ class ActiveChat {
 
   Future<QueuedSteerOutcome> steerQueuedTurnWithOutcome(String id) async {
     if (deliveryBlocksDispatch ||
+        hasSharedQueueBacklog ||
+        usesSharedQueueForComposer ||
         mutationsBlockedByOwnershipConflict ||
         _disposed ||
         !isStreaming) {
@@ -23064,7 +23197,9 @@ class ActiveChat {
     }
     final preparedHeadBlocked =
         _preparedTurnQueue.isNotEmpty &&
-        (_blockedPreparedTurnId == _preparedTurnQueue.first.turn.clientTurnId ||
+        ((_blockedPreparedTurnId ==
+                    _preparedTurnQueue.first.turn.clientTurnId &&
+                _preparedTurnQueue.first.turn.queueDashboardBase == null) ||
             _preparedTurnCancellationsInFlight.contains(
               _preparedTurnQueue.first.turn.clientTurnId,
             ));
@@ -23079,16 +23214,18 @@ class ActiveChat {
       if (_queuedRetriesExhausted.contains(next.turn.clientTurnId)) return;
       final owner = _preparedTurnOwners[next.turn.clientTurnId];
       if (owner?.state == _PreparedTurnOwnershipState.cancelling ||
-          _blockedPreparedTurnId == next.turn.clientTurnId ||
+          (_blockedPreparedTurnId == next.turn.clientTurnId &&
+              next.turn.queueDashboardBase == null) ||
           _preparedTurnCancellationsInFlight.contains(next.turn.clientTurnId)) {
         return;
       }
       final turn = next.turn;
       if (turn.queueOrder == null ||
-          turn.state == PreparedTurnState.submitting ||
-          turn.state == PreparedTurnState.ambiguous ||
-          turn.state == PreparedTurnState.accepted ||
-          turn.state == PreparedTurnState.running ||
+          (turn.queueDashboardBase == null &&
+              (turn.state == PreparedTurnState.submitting ||
+                  turn.state == PreparedTurnState.ambiguous ||
+                  turn.state == PreparedTurnState.accepted ||
+                  turn.state == PreparedTurnState.running)) ||
           turn.activeAttachments.any(
             (attachment) =>
                 attachment.uploadState == AttachmentUploadState.error &&
@@ -23101,7 +23238,62 @@ class ActiveChat {
       }
       _preparedTurnDrainInFlight = true;
       final previousEpoch = _turnEpoch;
+      var droppedStaleHead = false;
       try {
+        final store = next.delivery._store;
+        if (turn.queueDashboardBase != null && store is TurnOutboxStore) {
+          final row = await store.readQueueIdentity(turn);
+          if (_disposed || !identical(_preparedTurnQueue.firstOrNull, next)) {
+            return;
+          }
+          if (row == null) {
+            _preparedTurnQueue.removeFirst();
+            if (identical(
+              _preparedTurnOwners[turn.clientTurnId]?.delivery,
+              next.delivery,
+            )) {
+              _preparedTurnOwners.remove(turn.clientTurnId);
+            }
+            if (_blockedPreparedTurnId == turn.clientTurnId) {
+              _blockedPreparedTurnId = null;
+            }
+            _clearQueuedRetryState(turn.clientTurnId);
+            droppedStaleHead = true;
+            _emit(ActiveChatEvent.queueChanged);
+            return;
+          }
+          if (row.requiresReceiptToSettle) {
+            _blockedPreparedTurnId = turn.clientTurnId;
+            if (row.sharedPrompt?.admissionId != null) {
+              unawaited(reconcileAmbiguousTurn(row, store));
+            }
+            _emit(ActiveChatEvent.queueChanged);
+            return;
+          }
+          if (jsonEncode(row.toJson()..remove('retry_boundary')) !=
+              jsonEncode(turn.toJson()..remove('retry_boundary'))) {
+            final replacement = _PreparedTurnOwner(
+              delivery: ActiveTurnDelivery(prepared: row, store: store),
+              queueOrder: row.queueOrder ?? next.queueOrder,
+              allowTransportFallback: false,
+              state: _PreparedTurnOwnershipState.queued,
+            );
+            _preparedTurnOwners[turn.clientTurnId] = replacement;
+            _preparedTurnQueue.removeFirst();
+            _insertPreparedTurnByOrder(replacement.queued);
+            if (_blockedPreparedTurnId == turn.clientTurnId) {
+              _blockedPreparedTurnId = null;
+            }
+            droppedStaleHead = true;
+            _emit(ActiveChatEvent.queueChanged);
+            return;
+          }
+          if (_blockedPreparedTurnId == turn.clientTurnId ||
+              (row.state != PreparedTurnState.prepared &&
+                  row.state != PreparedTurnState.failedBeforeAcceptance)) {
+            return;
+          }
+        }
         final accepted = await send(
           fullText: turn.fullText,
           desktopText: turn.desktopText,
@@ -23128,17 +23320,22 @@ class ActiveChat {
         } else if (!accepted) {
           _blockedPreparedTurnId = next.turn.clientTurnId;
           _emit(ActiveChatEvent.queueChanged);
-          if (_queueRetryWasProvenSafe(previousEpoch)) {
+          if (turn.queueDashboardBase == null &&
+              _queueRetryWasProvenSafe(previousEpoch)) {
             _scheduleQueuedRetry(next.turn.clientTurnId);
           }
         }
+      } catch (error) {
+        _blockedPreparedTurnId = turn.clientTurnId;
+        _emit(ActiveChatEvent.queueChanged);
       } finally {
         _preparedTurnDrainInFlight = false;
         if (!_disposed &&
             !isStreaming &&
             !deliveryBlocksDispatch &&
-            next.turn.transport == PreparedTurnTransport.sharedDesktop &&
-            next.turn.state == PreparedTurnState.terminal &&
+            (droppedStaleHead ||
+                (next.turn.transport == PreparedTurnTransport.sharedDesktop &&
+                    next.turn.state == PreparedTurnState.terminal)) &&
             queuedEntries.isNotEmpty) {
           unawaited(_drainQueue());
         }
