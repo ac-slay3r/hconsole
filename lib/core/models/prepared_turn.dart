@@ -289,6 +289,10 @@ class PreparedTurn {
 
   /// Server identity when it was already proven at local enqueue time.
   final String? queueProfileId;
+
+  /// Imported queue payload with no proof of its original backend. It can be
+  /// recovered as text, but never submitted as this queued turn.
+  final bool legacyQueueUnbound;
   final String text;
   final String fullText;
   final String? desktopText;
@@ -320,6 +324,7 @@ class PreparedTurn {
     this.queueOrder,
     this.queueDashboardBase,
     this.queueProfileId,
+    this.legacyQueueUnbound = false,
     required this.text,
     String? fullText,
     this.desktopText,
@@ -409,6 +414,7 @@ class PreparedTurn {
     int? queueOrder,
     String? queueDashboardBase,
     String? queueProfileId,
+    bool? legacyQueueUnbound,
     String? text,
     String? profile,
     List<AttachmentDraft>? attachments,
@@ -431,6 +437,7 @@ class PreparedTurn {
     queueOrder: queueOrder ?? this.queueOrder,
     queueDashboardBase: queueDashboardBase ?? this.queueDashboardBase,
     queueProfileId: queueProfileId ?? this.queueProfileId,
+    legacyQueueUnbound: legacyQueueUnbound ?? this.legacyQueueUnbound,
     text: text ?? this.text,
     fullText: fullText ?? this.fullText,
     desktopText: desktopText ?? this.desktopText,
@@ -459,6 +466,7 @@ class PreparedTurn {
     if (queueOrder != null) 'queue_order': queueOrder,
     if (queueDashboardBase != null) 'queue_dashboard_base': queueDashboardBase,
     if (queueProfileId != null) 'queue_profile_id': queueProfileId,
+    if (legacyQueueUnbound) 'legacy_queue_unbound': true,
     'text': text,
     'full_text': fullText,
     if (mentionAnnotation.isNotEmpty) 'mention_annotation': mentionAnnotation,
@@ -560,6 +568,7 @@ class PreparedTurn {
                 : '')
           : null,
       queueProfileId: json['queue_profile_id'] as String?,
+      legacyQueueUnbound: json['legacy_queue_unbound'] as bool? ?? false,
       text: text,
       fullText: persistedSchema != 1 && persistedSchema != 2
           ? (json['full_text'] ?? text).toString()

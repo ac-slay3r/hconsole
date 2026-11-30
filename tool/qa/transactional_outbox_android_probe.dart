@@ -50,6 +50,14 @@ void _require(bool condition, String reason) {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const SizedBox.shrink());
+  if (_scenario == 'migration-crash') {
+    try {
+      await _migrationCrashProbe();
+    } catch (error, stack) {
+      debugPrint('OUTBOX_NATIVE_PROBE_FAILED $error\n$stack');
+    }
+    return;
+  }
   if (_scenario == 'wire') {
     try {
       await _mountedWireProbe();
@@ -318,4 +326,70 @@ Future<void> _mountedWireProbe() async {
     await client.close();
     dashboard.close();
   }
+}
+
+Future<void> _migrationCrashProbe() async {
+  const phaseKey = 'outbox-migration-crash-phase';
+  final prefs = await SharedPreferences.getInstance();
+  final phase = prefs.getString(phaseKey);
+  final store = TurnOutboxStore();
+  Future<List<PreparedTurn>> load() =>
+      store.loadAllForChat(_connection, _session, profile: _profile);
+  final seed = _message('legacy');
+  final legacy = {...seed.toJson(), 'queue_order': 0}
+    ..remove('queue_dashboard_base');
+  if (phase == null) {
+    final payload = jsonEncode({seed.storageId: legacy});
+    await sharedSecureStorage.write(key: _legacyKey, value: payload);
+    _require(
+      await prefs.setString(phaseKey, 'interrupted'),
+      'fixture phase not durable',
+    );
+    await _native.invokeMethod<int>('commit', {
+      'revision': 0,
+      'payload': payload,
+      'qaHoldAfterKey': true,
+    });
+    throw StateError('QA barrier unexpectedly returned');
+  }
+  if (phase == 'interrupted') {
+    final migrated = (await load()).single;
+    _require(
+      migrated.clientTurnId == 'legacy' && migrated.legacyQueueUnbound,
+      'interrupted import lost the legacy row or its quarantine',
+    );
+    final stale = ActiveTurnDelivery(prepared: migrated, store: store);
+    _require(
+      !await stale.beginTransport(PreparedTurnTransport.desktop),
+      'imported row acquired transport',
+    );
+    await store.delete(migrated);
+    var recreated = false;
+    try {
+      await store.save(migrated);
+      recreated = true;
+    } on StateError {
+      // The removed imported identity cannot be re-created by an upsert.
+    }
+    _require(!recreated, 'stale imported row was re-created');
+    _require((await load()).isEmpty, 'fixture row was not durably removed');
+    _require(
+      await prefs.setString(phaseKey, 'committed'),
+      'fixture phase not durable',
+    );
+    debugPrint('OUTBOX_QA_RESTARTED_INITIAL_MIGRATION');
+    return;
+  }
+  _require(
+    await sharedSecureStorage.read(key: _legacyKey) != null,
+    'fixture must still have a stale legacy snapshot',
+  );
+  var refused = false;
+  try {
+    await load();
+  } on PlatformException catch (error) {
+    refused = error.code == 'outbox_unavailable';
+  }
+  _require(refused, 'database loss was mistaken for first migration');
+  debugPrint('OUTBOX_QA_COMMITTED_DATABASE_LOSS_REFUSED');
 }

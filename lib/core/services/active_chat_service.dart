@@ -2663,7 +2663,9 @@ class ActiveTurnDelivery {
     );
     try {
       final store = _store;
-      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+      if ((_current.queueDashboardBase != null ||
+              _current.legacyQueueUnbound) &&
+          store is TurnOutboxStore) {
         await store.mutateExisting(_current, next);
       } else {
         await store.save(next);
@@ -2753,7 +2755,9 @@ class ActiveTurnDelivery {
     );
     try {
       final store = _store;
-      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+      if ((_current.queueDashboardBase != null ||
+              _current.legacyQueueUnbound) &&
+          store is TurnOutboxStore) {
         await store.mutateExisting(_current, terminal);
       } else {
         await store.save(terminal);
@@ -2890,7 +2894,7 @@ class ActiveTurnDelivery {
 
   Future<bool> beginTransport(PreparedTurnTransport transport) =>
       _serializeMutation(() async {
-        if (_discarded) return false;
+        if (_discarded || _current.legacyQueueUnbound) return false;
         if (_transportStarted) {
           return _current.queueDashboardBase == null || _ownsNewTransport;
         }
@@ -3339,6 +3343,7 @@ class QueuedEntryView {
     required this.text,
     this.attachments = const [],
     this.blocked = false,
+    this.legacyUnbound = false,
   });
 
   final String id;
@@ -3347,8 +3352,10 @@ class QueuedEntryView {
   final String text;
   final List<AttachmentDraft> attachments;
   final bool blocked;
+  final bool legacyUnbound;
 
   bool get isSteerable =>
+      !legacyUnbound &&
       text.trim().isNotEmpty &&
       attachments.isEmpty &&
       !text.trimLeft().startsWith('/');
@@ -7496,6 +7503,7 @@ class ActiveChat {
             item.turn.activeAttachments,
           ),
           blocked: _blockedPreparedTurnId == item.turn.clientTurnId,
+          legacyUnbound: item.turn.legacyQueueUnbound,
         ),
       ),
     ]..sort((left, right) => left.queueOrder.compareTo(right.queueOrder));
@@ -16345,7 +16353,8 @@ class ActiveChat {
   /// transcript vacío), fila posterior a la creación y mismo perfil. Ante
   /// cualquier duda devuelve false; nunca reenvía nada.
   Future<bool> composerTurnDeliveredPerTranscript(PreparedTurn turn) async {
-    if (turn.isUnsettledRestDelivery ||
+    if (turn.legacyQueueUnbound ||
+        turn.isUnsettledRestDelivery ||
         turn.isUnsettledSharedDelivery ||
         hasUnconfirmedSharedDelivery) {
       return false;
@@ -16462,6 +16471,7 @@ class ActiveChat {
   }) async {
     if (!(stillCurrent?.call() ?? true)) return turn;
     final sharedDelivery = registerSharedRecovery(turn, store);
+    if (turn.legacyQueueUnbound && !turn.isUnsettledRestDelivery) return turn;
     if (turn.queueDashboardBase != null &&
         turn.isUnsettledLegacyDesktopDelivery) {
       return turn;
@@ -22400,7 +22410,11 @@ class ActiveChat {
       return;
     }
     final uncertain = _uncertainQueuedTurns
-        .where((item) => !item.turn.requiresReceiptToSettle)
+        .where(
+          (item) =>
+              !item.turn.legacyQueueUnbound &&
+              !item.turn.requiresReceiptToSettle,
+        )
         .toList(growable: false);
     if (uncertain.isEmpty) return;
     final nowMs = _wallClockMs();
@@ -22708,6 +22722,7 @@ class ActiveChat {
     );
     if (index < 0) return false;
     final target = items[index];
+    if (target.turn.legacyQueueUnbound) return false;
     if (target.queueOrder == occupiedOrders.reduce(math.min)) return true;
     if (target.turn.queueDashboardBase != null || hasSharedQueueBacklog) {
       return false;
@@ -22771,7 +22786,7 @@ class ActiveChat {
         _disposed) {
       return false;
     }
-    if (!queuedEntries.any((entry) => entry.id == id) ||
+    if (!queuedEntries.any((entry) => entry.id == id && !entry.legacyUnbound) ||
         id == 'desktop-accepted') {
       return false;
     }
@@ -23199,7 +23214,8 @@ class ActiveChat {
         _preparedTurnQueue.isNotEmpty &&
         ((_blockedPreparedTurnId ==
                     _preparedTurnQueue.first.turn.clientTurnId &&
-                _preparedTurnQueue.first.turn.queueDashboardBase == null) ||
+                _preparedTurnQueue.first.turn.queueDashboardBase == null &&
+                !_preparedTurnQueue.first.turn.legacyQueueUnbound) ||
             _preparedTurnCancellationsInFlight.contains(
               _preparedTurnQueue.first.turn.clientTurnId,
             ));
@@ -23215,22 +23231,24 @@ class ActiveChat {
       final owner = _preparedTurnOwners[next.turn.clientTurnId];
       if (owner?.state == _PreparedTurnOwnershipState.cancelling ||
           (_blockedPreparedTurnId == next.turn.clientTurnId &&
-              next.turn.queueDashboardBase == null) ||
+              next.turn.queueDashboardBase == null &&
+              !next.turn.legacyQueueUnbound) ||
           _preparedTurnCancellationsInFlight.contains(next.turn.clientTurnId)) {
         return;
       }
       final turn = next.turn;
-      if (turn.queueOrder == null ||
-          (turn.queueDashboardBase == null &&
-              (turn.state == PreparedTurnState.submitting ||
-                  turn.state == PreparedTurnState.ambiguous ||
-                  turn.state == PreparedTurnState.accepted ||
-                  turn.state == PreparedTurnState.running)) ||
-          turn.activeAttachments.any(
-            (attachment) =>
-                attachment.uploadState == AttachmentUploadState.error &&
-                attachment.errorKind == AttachmentErrorKind.missingFile,
-          )) {
+      if (!turn.legacyQueueUnbound &&
+          (turn.queueOrder == null ||
+              (turn.queueDashboardBase == null &&
+                  (turn.state == PreparedTurnState.submitting ||
+                      turn.state == PreparedTurnState.ambiguous ||
+                      turn.state == PreparedTurnState.accepted ||
+                      turn.state == PreparedTurnState.running)) ||
+              turn.activeAttachments.any(
+                (attachment) =>
+                    attachment.uploadState == AttachmentUploadState.error &&
+                    attachment.errorKind == AttachmentErrorKind.missingFile,
+              ))) {
         _blockedPreparedTurnId = turn.clientTurnId;
         _emit(ActiveChatEvent.queueChanged);
         unawaited(_settleDeliveredQueuedTurns());
@@ -23241,7 +23259,8 @@ class ActiveChat {
       var droppedStaleHead = false;
       try {
         final store = next.delivery._store;
-        if (turn.queueDashboardBase != null && store is TurnOutboxStore) {
+        if ((turn.queueDashboardBase != null || turn.legacyQueueUnbound) &&
+            store is TurnOutboxStore) {
           final row = await store.readQueueIdentity(turn);
           if (_disposed || !identical(_preparedTurnQueue.firstOrNull, next)) {
             return;
@@ -23262,6 +23281,7 @@ class ActiveChat {
             _emit(ActiveChatEvent.queueChanged);
             return;
           }
+          if (row.legacyQueueUnbound || turn.legacyQueueUnbound) return;
           if (row.requiresReceiptToSettle) {
             _blockedPreparedTurnId = turn.clientTurnId;
             if (row.sharedPrompt?.admissionId != null) {
@@ -23294,6 +23314,7 @@ class ActiveChat {
             return;
           }
         }
+        if (turn.legacyQueueUnbound) return;
         final accepted = await send(
           fullText: turn.fullText,
           desktopText: turn.desktopText,

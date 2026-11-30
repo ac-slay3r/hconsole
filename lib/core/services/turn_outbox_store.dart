@@ -691,7 +691,17 @@ class TurnOutboxStore
       state.revision = native?.revision ?? 0;
       // Import the validated snapshot as one SQLite commit; legacy storage is
       // never authoritative after an initialized native revision.
-      if (Platform.isAndroid && native == null) await _writeState(state);
+      if (Platform.isAndroid && native == null) {
+        state.turns.updateAll(
+          (_, turn) =>
+              turn.queued &&
+                  turn.queueDashboardBase == null &&
+                  turn.sharedPrompt == null
+              ? turn.copyWith(legacyQueueUnbound: true)
+              : turn,
+        );
+        await _writeState(state);
+      }
       await _pruneDiscards(state);
       return state;
     } on StateError {
@@ -959,6 +969,18 @@ class TurnOutboxStore
                 jsonEncode(previous.toJson()) !=
                     jsonEncode(_normalizedTurn(expected).toJson()))) {
           throw StateError('Outbox snapshot changed');
+        }
+        if ((previous?.legacyQueueUnbound == true ||
+                normalized.legacyQueueUnbound) &&
+            (previous == null ||
+                !normalized.legacyQueueUnbound ||
+                handoff ||
+                claim != null ||
+                append != null ||
+                normalized.state == PreparedTurnState.submitting)) {
+          throw StateError(
+            'Imported queue entry cannot be submitted or recreated',
+          );
         }
         final scopedQueue = normalized.queueDashboardBase != null;
         if (handoff) {
@@ -1499,7 +1521,8 @@ class TurnOutboxStore
       if (existing?.requiresReceiptToSettle == true) {
         throw StateError('Previous delivery is unresolved');
       }
-      if (existing?.queueDashboardBase != null &&
+      if ((existing?.queueDashboardBase != null ||
+              existing?.legacyQueueUnbound == true) &&
           jsonEncode(existing!.toJson()) != jsonEncode(normalized.toJson())) {
         throw StateError('Shared queue snapshot changed');
       }

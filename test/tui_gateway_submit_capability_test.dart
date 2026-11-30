@@ -91,6 +91,7 @@ void main() {
     'cold recovery reopens the provisional route after predecessor retirement before FIFO dispatch',
     'cold recovery stale reader settles the exact compacted admission without draining twice',
     'cold recovery stale reader cannot settle a different admission after compaction',
+    'cold recovery stale reader never sends a removed imported unbound queue row',
     'cold recovery stale reader and provisional writer allocate distinct FIFO positions',
     'cold recovery does not query a provisional route with a conflicting saved binding',
     'cold recovery fences old Shared records that have no stored admission ID',
@@ -513,6 +514,58 @@ void main() {
                     'winner must retire both followers before the second wakeup',
               );
               final now = DateTime.now().millisecondsSinceEpoch;
+              if (scenario.contains('imported unbound')) {
+                final legacy = PreparedTurn(
+                  connectionId: connection.id,
+                  sessionId: 'fixture-session',
+                  clientTurnId: 'legacy-removed',
+                  createdAtMs: now,
+                  updatedAtMs: now,
+                  text: 'Removed legacy payload',
+                  model: '',
+                  profile: 'default',
+                  attachments: const [],
+                  queued: true,
+                  queueOrder: 0,
+                );
+                const secure = FlutterSecureStorage();
+                const key = TurnOutboxStore.storageKeyForTesting;
+                final raw = jsonDecode((await secure.read(key: key))!) as Map;
+                raw[legacy.storageId] = {
+                  ...legacy.toJson(),
+                  'legacy_queue_unbound': true,
+                };
+                await secure.write(key: key, value: jsonEncode(raw));
+                final imported = (await durableRows()).single;
+                await canonical.restoreQueuedTurns(
+                  [imported],
+                  secondReader,
+                  scheduleDrain: false,
+                );
+                expect(
+                  canonical.queuedMessages,
+                  contains('Removed legacy payload'),
+                );
+                final entry = canonical.queuedEntries.singleWhere(
+                  (row) => row.id == 'prepared:legacy-removed',
+                );
+                expect(entry.legacyUnbound, isTrue);
+                expect(entry.isSteerable, isFalse);
+                expect(await canonical.sendQueuedNow(entry.id), isFalse);
+                await reader.delete(imported);
+                expect(await durableRows(), isEmpty);
+                canonical.resumeQueueDrainAfterComposerTurnResolved();
+                await Future<void>.delayed(const Duration(milliseconds: 500));
+                expect(sends.map((wire) => wire['submission_id']), [
+                  'p-first',
+                  'p-second',
+                ]);
+                expect(
+                  await durableRows(),
+                  isEmpty,
+                  reason: 'stale wake must not re-create the row',
+                );
+              }
               expect(
                 await canonical.enqueuePreparedTurn(
                   ActiveTurnDelivery(

@@ -18270,9 +18270,11 @@ class _QueuedRow extends StatelessWidget {
                       color: colors.textSecondary,
                     ),
                   ),
-                if (entry.blocked)
+                if (entry.legacyUnbound || entry.blocked)
                   Text(
-                    Strings.of(context).chatQueueBlockedRetry,
+                    entry.legacyUnbound
+                        ? 'Held: original connection unverified'
+                        : Strings.of(context).chatQueueBlockedRetry,
                     key: ValueKey('chat-queue-blocked-${entry.id}'),
                     style: TextStyle(fontSize: 10.5, color: colors.warning),
                   ),
@@ -18314,7 +18316,9 @@ class _QueuedRow extends StatelessWidget {
             keyName: 'chat-queue-send-now-${entry.id}',
             label: sendLabel,
             icon: Icons.keyboard_return_rounded,
-            onPressed: isEditing || accepted ? null : onSendNow,
+            onPressed: isEditing || accepted || entry.legacyUnbound
+                ? null
+                : onSendNow,
           ),
           action(
             keyName: 'chat-queue-delete-${entry.id}',
