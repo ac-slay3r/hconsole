@@ -92,6 +92,7 @@ void main() {
     'cold recovery stale reader settles the exact compacted admission without draining twice',
     'cold recovery stale reader cannot settle a different admission after compaction',
     'cold recovery stale reader never sends a removed imported unbound queue row',
+    'cold recovery stale reader can remove colliding imported unbound queue rows before the next scoped send',
     'cold recovery stale reader and provisional writer allocate distinct FIFO positions',
     'cold recovery does not query a provisional route with a conflicting saved binding',
     'cold recovery fences old Shared records that have no stored admission ID',
@@ -514,6 +515,7 @@ void main() {
                     'winner must retire both followers before the second wakeup',
               );
               final now = DateTime.now().millisecondsSinceEpoch;
+              final collidingImports = scenario.contains('colliding imported');
               if (scenario.contains('imported unbound')) {
                 final legacy = PreparedTurn(
                   connectionId: connection.id,
@@ -535,10 +537,25 @@ void main() {
                   ...legacy.toJson(),
                   'legacy_queue_unbound': true,
                 };
+                if (collidingImports) {
+                  raw[jsonEncode([
+                    connection.id,
+                    'default',
+                    'fixture-session',
+                    'legacy-second',
+                  ])] = {
+                    ...legacy.toJson(),
+                    'client_turn_id': 'legacy-second',
+                    'text': 'Second held payload',
+                    'full_text': 'Second held payload',
+                    'legacy_queue_unbound': true,
+                  };
+                }
                 await secure.write(key: key, value: jsonEncode(raw));
-                final imported = (await durableRows()).single;
+                final imported = await durableRows();
+                expect(imported, hasLength(collidingImports ? 2 : 1));
                 await canonical.restoreQueuedTurns(
-                  [imported],
+                  imported,
                   secondReader,
                   scheduleDrain: false,
                 );
@@ -546,25 +563,29 @@ void main() {
                   canonical.queuedMessages,
                   contains('Removed legacy payload'),
                 );
-                final entry = canonical.queuedEntries.singleWhere(
-                  (row) => row.id == 'prepared:legacy-removed',
-                );
-                expect(entry.legacyUnbound, isTrue);
-                expect(entry.isSteerable, isFalse);
-                expect(await canonical.sendQueuedNow(entry.id), isFalse);
-                await reader.delete(imported);
-                expect(await durableRows(), isEmpty);
-                canonical.resumeQueueDrainAfterComposerTurnResolved();
-                await Future<void>.delayed(const Duration(milliseconds: 500));
-                expect(sends.map((wire) => wire['submission_id']), [
-                  'p-first',
-                  'p-second',
-                ]);
-                expect(
-                  await durableRows(),
-                  isEmpty,
-                  reason: 'stale wake must not re-create the row',
-                );
+                for (final turn in imported) {
+                  final entry = canonical.queuedEntries.singleWhere(
+                    (row) => row.id == 'prepared:${turn.clientTurnId}',
+                  );
+                  expect(entry.legacyUnbound, isTrue);
+                  expect(entry.isSteerable, isFalse);
+                  expect(await canonical.sendQueuedNow(entry.id), isFalse);
+                }
+                if (!collidingImports) {
+                  await reader.delete(imported.single);
+                  expect(await durableRows(), isEmpty);
+                  canonical.resumeQueueDrainAfterComposerTurnResolved();
+                  await Future<void>.delayed(const Duration(milliseconds: 500));
+                  expect(sends.map((wire) => wire['submission_id']), [
+                    'p-first',
+                    'p-second',
+                  ]);
+                  expect(
+                    await durableRows(),
+                    isEmpty,
+                    reason: 'stale wake must not re-create the row',
+                  );
+                }
               }
               expect(
                 await canonical.enqueuePreparedTurn(
@@ -586,6 +607,26 @@ void main() {
                 ),
                 isTrue,
               );
+              if (collidingImports) {
+                canonical.resumeQueueDrainAfterComposerTurnResolved();
+                await Future<void>.delayed(const Duration(milliseconds: 200));
+                expect(sends.map((wire) => wire['submission_id']), [
+                  'p-first',
+                  'p-second',
+                ]);
+                expect(
+                  await canonical.cancelQueuedByIdentity(
+                    'prepared:legacy-removed',
+                  ),
+                  isTrue,
+                );
+                expect(
+                  await canonical.cancelQueuedByIdentity(
+                    'prepared:legacy-second',
+                  ),
+                  isTrue,
+                );
+              }
               final wakeDeadline = DateTime.now().add(
                 const Duration(seconds: 3),
               );

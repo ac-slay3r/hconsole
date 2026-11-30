@@ -1357,6 +1357,13 @@ class TurnOutboxStore
     for (var index = 0; index < restored.length; index++) {
       final turn = restored[index];
       final order = turn.queueOrder;
+      // An unbound import is already held. An order collision is not evidence
+      // that a prepared import started delivery, and must not prevent removal.
+      if (turn.legacyQueueUnbound &&
+          turn.queueDashboardBase == null &&
+          turn.state == PreparedTurnState.prepared) {
+        continue;
+      }
       if (turn.queued &&
           order != null &&
           orderCounts[(turn.queueDashboardBase, order)]! > 1) {

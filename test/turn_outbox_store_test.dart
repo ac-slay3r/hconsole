@@ -186,6 +186,56 @@ void main() {
     },
   );
 
+  test(
+    'FIFO collision preserves genuine ambiguity and fences scoped claims',
+    () async {
+      PreparedTurn atHead(String id) => turn(
+        session: 'canonical',
+        id: id,
+        profile: 'default',
+        queued: true,
+        queueOrder: 0,
+      );
+      final held = atHead('held').copyWith(legacyQueueUnbound: true);
+      final uncertain = atHead(
+        'uncertain',
+      ).copyWith(legacyQueueUnbound: true, state: PreparedTurnState.ambiguous);
+      final scoped = [
+        for (final id in ['first', 'second'])
+          atHead(id).copyWith(queueDashboardBase: bindingBase),
+      ];
+      secure[TurnOutboxStore.storageKeyForTesting] = jsonEncode({
+        for (final row in [held, uncertain, ...scoped])
+          row.storageId: row.toJson(),
+      });
+      final store = TurnOutboxStore();
+      final recovered = {
+        for (final row in await store.loadAllForChat(
+          'c1',
+          'canonical',
+          profile: 'default',
+        ))
+          row.clientTurnId: row,
+      };
+      expect(recovered['held']!.state, PreparedTurnState.prepared);
+      expect(recovered['uncertain']!.state, PreparedTurnState.ambiguous);
+      expect(
+        await queueReader(recovered['uncertain']!, store).discardPrepared(),
+        isFalse,
+      );
+      for (final row in scoped) {
+        expect(recovered[row.clientTurnId]!.state, PreparedTurnState.ambiguous);
+        expect(
+          await queueReader(
+            row,
+            store,
+          ).beginTransport(PreparedTurnTransport.desktop),
+          isFalse,
+        );
+      }
+    },
+  );
+
   test('Shared FIFO stale editor cannot recreate a removed row', () async {
     final head = queuedHead();
     final writer = TurnOutboxStore();
