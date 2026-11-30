@@ -3266,11 +3266,27 @@ class DashboardClient {
             .map((entry) => '${entry.key}=${entry.value}')
             .join('; ');
 
+  // The gateway Webapp scopes cookies with a 16-digit gateway ID. Standalone
+  // Dashboards use the same names without a suffix.
+  static const _cookiePrefix = r'(?:__Host-|__Secure-)?';
+  static const _gatewayCookieSuffix = r'(?:_[0-9a-f]{16})?';
+  static final _accessCookieName = RegExp(
+    '^${_cookiePrefix}hermes_session_at$_gatewayCookieSuffix\$',
+  );
+  static final _refreshCookieName = RegExp(
+    '^${_cookiePrefix}hermes_session_rt$_gatewayCookieSuffix\$',
+  );
+  static final _loginSetCookie = RegExp(
+    '(?:^|,\\s*)($_cookiePrefix'
+    '(?:hermes_session_(?:at|rt|pkce|provider)|hermes_webapp_signin)'
+    '$_gatewayCookieSuffix)=([^;,\\s]*)',
+  );
+
   static bool _hasSessionCredential(Map<String, String> cookies) =>
       cookies.keys.any(
         (name) =>
-            name.endsWith('hermes_session_at') ||
-            name.endsWith('hermes_session_rt'),
+            _accessCookieName.hasMatch(name) ||
+            _refreshCookieName.hasMatch(name),
       );
 
   /// Lee cookies rotadas sin dejar que una respuesta tardía de una sesión vieja
@@ -3279,11 +3295,8 @@ class DashboardClient {
     final raw = res.headers['set-cookie'];
     if (raw == null || raw.isEmpty) return;
     final updated = Map<String, String>.from(_cookies);
-    final re = RegExp(
-      r'((?:__Host-|__Secure-)?hermes_session_(?:at|rt|pkce|provider))=([^;,\s]*)',
-    );
     var changed = false;
-    for (final match in re.allMatches(raw)) {
+    for (final match in _loginSetCookie.allMatches(raw)) {
       changed = true;
       final name = match.group(1)!;
       final value = match.group(2)!;
@@ -3379,7 +3392,7 @@ class DashboardClient {
       );
     }
     _ingestSetCookie(res);
-    if (!_cookies.keys.any((k) => k.endsWith('hermes_session_at'))) {
+    if (!_cookies.keys.any(_accessCookieName.hasMatch)) {
       throw DashboardAuthException(
         DashboardAuthFailureCode.sessionCookieMissing,
         statusCode: res.statusCode,

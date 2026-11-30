@@ -3,6 +3,10 @@
 All notable public changes are documented here. Internal QA/profile artifacts
 are not releases.
 
+## hconsole 0.1.22 (4026) — private test candidate
+
+- Recognize Hermes Webapp session cookies so Dashboard verification works after password sign-in.
+
 ## hconsole 0.1.21 (4025) — private test candidate
 
 - Remove the persistent reconnect banner from chat. Keep send-retry feedback,
