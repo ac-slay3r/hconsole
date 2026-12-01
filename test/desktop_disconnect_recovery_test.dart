@@ -9500,6 +9500,71 @@ void main() {
     },
   );
 
+  test(
+    'exact terminal stops live Activity while the partial reply is held',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      const id = 'terminal-activity-projection';
+      final gateway = _LifecycleRecoverableGateway()
+        ..recoveryStatusGate = Completer<void>()
+        ..recoveredState = DesktopTurnState.terminal;
+      final api = _ControlledApiClient();
+      final outbox = _NoopOutbox();
+      final chat = _recoverableChat(id, gateway, api: api);
+      addTearDown(chat.dispose);
+      final events = <ActiveChatEvent>[];
+      final changes = chat.changes.listen(events.add);
+      addTearDown(changes.cancel);
+      final activityChanges = <bool>[];
+      void captureActivity() => activityChanges.add(chat.isTurnActivityLive);
+      chat.turnActivityProofListenable.addListener(captureActivity);
+      addTearDown(
+        () => chat.turnActivityProofListenable.removeListener(captureActivity),
+      );
+
+      expect(
+        await chat.send(
+          fullText: 'original prompt',
+          model: 'hermes-agent',
+          history: const [],
+          delivery: _delivery(id, outbox),
+        ),
+        isTrue,
+      );
+      gateway.emit(
+        'message.delta',
+        sessionId: chat.desktopRuntimeSessionId,
+        payload: const {'text': 'visible partial'},
+      );
+      await _waitUntil(() => chat.assistantContent == 'visible partial');
+      gateway.drop();
+      await _waitUntil(() => gateway.statusCalls == 1);
+      expect(chat.isTurnActivityLive, isTrue);
+      gateway.recoveryStatusGate!.complete();
+
+      await _waitUntil(() => api.requests.isNotEmpty);
+      expect(chat.isTurnActivityLive, isFalse);
+      expect(activityChanges, [false]);
+      expect(chat.isStreaming, isTrue);
+      expect(chat.assistantContent, 'visible partial');
+      expect(events, isNot(contains(ActiveChatEvent.done)));
+      expect(gateway.submitCalls, 1);
+
+      api.requests.first.complete(const [
+        {'message_id': 'user-1', 'role': 'user', 'content': 'original prompt'},
+        {
+          'message_id': 'assistant-1',
+          'role': 'assistant',
+          'content': 'durable final',
+        },
+      ]);
+      await _waitUntil(() => chat.state == ChatPipelineState.completed);
+      expect(chat.assistantContent, 'durable final');
+      expect(chat.isTurnActivityLive, isFalse);
+      expect(gateway.submitCalls, 1);
+    },
+  );
+
   test('una recuperación vieja no completa el turno nuevo', () async {
     final gateway = _LifecycleRecoverableGateway()
       ..recoveryStatusGate = Completer<void>()

@@ -114,6 +114,8 @@ import 'package:hermes_android/core/widgets/chat_event_cards.dart';
 import 'package:hermes_android/core/widgets/compaction_dock.dart';
 import 'package:hermes_android/core/widgets/generated_image_card.dart';
 import 'package:hermes_android/core/widgets/activity_panel.dart';
+import 'package:hermes_android/core/widgets/activity_task_linger.dart';
+import 'package:hermes_android/l10n/app_localizations.dart';
 import 'package:hermes_android/core/widgets/hermes_notice.dart';
 import 'package:hermes_android/core/widgets/reasoning_block.dart';
 import 'package:hermes_android/core/widgets/hermes_premium_ui.dart';
@@ -19590,6 +19592,38 @@ void main() {
     },
   );
 
+  testWidgets('active Activity bar follows transport-only changes', (
+    tester,
+  ) async {
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: _UiRewindGateway(),
+      connection: _remoteConn('conn-active-activity-transport'),
+      chatState: ChatPipelineState.executing,
+    );
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    final host = find.byKey(const ValueKey('chat-activity-pill'));
+    final strings = Strings.of(tester.element(host));
+    String? headline() =>
+        tester.widget<ActivityTaskLingerHost>(host).snapshot.headline;
+    final status =
+        chat.transportStatusListenable as ValueNotifier<ChatTransportStatus>;
+    expect(chat.isStreaming, isTrue);
+    expect(headline(), strings.chaPipelineExecuting);
+
+    status.value = ChatTransportStatus(
+      ChatTransportState.reconnecting,
+      disconnectedSince: DateTime.now(),
+    );
+    await tester.pump();
+    expect(headline(), strings.chaConnectionLostReconnecting);
+
+    status.value = chat.transportStatus;
+    await tester.pump();
+    expect(headline(), strings.chaPipelineExecuting);
+  });
+
   testWidgets('chat has no top reconnect banner during a prolonged loss', (
     tester,
   ) async {
@@ -27739,6 +27773,44 @@ void main() {
       );
     },
   );
+
+  testWidgets('Bot Chat header stops showing work on terminal Activity proof', (
+    tester,
+  ) async {
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: _UiRewindGateway(),
+      connection: _remoteConn('conn-bot-terminal-activity'),
+      chatState: ChatPipelineState.executing,
+      session: const Session(
+        id: 'mob-bot-terminal-activity',
+        lineageRootId: 'stored-bot-terminal-activity',
+        title: 'Bot Chat',
+        model: 'hermes-agent',
+        source: 'bot-mode',
+        messageCount: 0,
+        isActive: false,
+        preview: '',
+        startedAt: 1,
+        profile: 'infra',
+      ),
+    );
+    final subtitle = find.byKey(const ValueKey('bot-chat-header-subtitle'));
+    String? header() => tester.widget<Text>(subtitle).data;
+    final pill = find.byKey(const ValueKey('chat-activity-pill'));
+    bool pillHasTurn() =>
+        tester.widget<ActivityTaskLingerHost>(pill).snapshot.turnActive;
+    expect(header(), contains('Working'));
+    expect(pillHasTurn(), isTrue);
+
+    // This seeded, never-submitted chat is at epoch zero. Exercise the same
+    // proof publication used by the recovery test without changing its state.
+    (chat.turnActivityProofListenable as ValueNotifier<int?>).value = 0;
+    await tester.pump();
+    expect(chat.isStreaming, isTrue);
+    expect(pillHasTurn(), isFalse);
+    expect(header(), '@infra');
+  });
 
   testWidgets('Bot Chat chrome leads with bot identity, not the model picker', (
     tester,

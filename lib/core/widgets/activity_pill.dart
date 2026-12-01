@@ -109,6 +109,7 @@ ActivityPillModel? buildActivityPillModel(
 }) {
   if (!snapshot.isLive) return null;
   final realWork =
+      snapshot.turnActivityInterrupted ||
       snapshot.current != null ||
       snapshot.showTasks ||
       snapshot.waitingForUser ||
@@ -128,9 +129,15 @@ ActivityPillModel? buildActivityPillModel(
   var primary = 'turn';
 
   if (snapshot.turnActive) {
-    timerStart = snapshot.turnStartedAt;
+    timerStart = snapshot.turnActivityInterrupted
+        ? null
+        : snapshot.turnStartedAt;
     final current = snapshot.current;
-    if (snapshot.noActivityHint) {
+    if (snapshot.turnActivityInterrupted) {
+      glyph = ActivityGlyph.connecting;
+      action = snapshot.headline ?? strings.chaBackgroundActivityStale;
+      live = false;
+    } else if (snapshot.noActivityHint) {
       glyph = ActivityGlyph.thinking;
       action = strings.chaTurnStillWorking;
     } else if (snapshot.waitingForUser) {

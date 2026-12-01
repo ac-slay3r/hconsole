@@ -5117,7 +5117,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   /// Hay un turno propio vivo: lo que mantiene encendida la pastilla de
   /// actividad. El texto del turno ya no vive en la burbuja.
-  bool get _turnLive => _chat.isStreaming;
+  bool get _turnLive => _chat.isTurnActivityLive;
 
   Future<void> _runBackgroundAction(Future<void> Function() action) async {
     try {
@@ -5164,9 +5164,22 @@ class _ChatScreenState extends State<ChatScreen>
     return _activitySteps;
   }
 
+  Widget _buildActivityPill() => ListenableBuilder(
+    listenable: Listenable.merge([
+      _chat.transportStatusListenable,
+      _chat.turnActivityProofListenable,
+    ]),
+    builder: (_, _) => ActivityTaskLingerHost(
+      key: const ValueKey('chat-activity-pill'),
+      snapshot: _buildActivitySnapshot(_chat.transportStatusListenable.value),
+      actions: _buildActivityActions(),
+      suspended: _slashPaletteVisible,
+    ),
+  );
+
   /// Un solo valor con todo lo que está vivo: turno, tareas, compactación,
   /// segundo plano y subagentes. La pastilla y el panel se pintan desde aquí.
-  ActivitySnapshot _buildActivitySnapshot() {
+  ActivitySnapshot _buildActivitySnapshot(ChatTransportStatus transport) {
     final turnActive = _turnLive;
     final activity = _chat.sessionActivity;
     final steps = turnActive
@@ -5182,7 +5195,8 @@ class _ChatScreenState extends State<ChatScreen>
       turnStartedAt: turnActive
           ? (_turnActivityStartedAt ?? _chat.desktopTurnStartedAt)
           : null,
-      headline: turnActive ? _traceHeadline() : null,
+      headline: turnActive ? _traceHeadline(transport) : null,
+      turnActivityInterrupted: turnActive && !transport.isConnected,
       waitingForUser: turnActive && _turnWaitsForUser,
       noActivityHint: turnActive && _chat.noActivityHint,
       turnActivityGap: turnActive && _chat.restRunActivityGap,
@@ -5418,6 +5432,25 @@ class _ChatScreenState extends State<ChatScreen>
     final startedAt = _turnActivityStartedAt;
     if (!_turnLive || startedAt == null) return false;
     return DateTime.now().difference(startedAt) >= const Duration(seconds: 2);
+  }
+
+  Widget _buildBotChatAppBarTitle() {
+    Widget title(ChatActivityKind? activity) => _BotChatAppBarTitle(
+      key: const ValueKey('bot-chat-header'),
+      profile: widget.missionBotProfile,
+      fallbackName: Session.profileOwner(widget.session.profile),
+      activity: activity,
+      avatarCache: widget.missionAvatarCache,
+    );
+    if (!_chatBound) return title(null);
+    return ListenableBuilder(
+      listenable: _chat.turnActivityProofListenable,
+      builder: (_, _) => title(
+        !_chat.hasConfirmedTurnActivityEnd && !_turnActivityPillRevealed
+            ? _chat.activityKind
+            : null,
+      ),
+    );
   }
 
   void _syncTurnActivityClock() {
@@ -9911,8 +9944,11 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   /// Cabecera de la ThinkingTraceCard mientras aún no hay herramientas.
-  String _traceHeadline() {
+  String _traceHeadline(ChatTransportStatus transport) {
     final s = Strings.of(context);
+    if (!transport.isConnected && _chat.dashboardAuthRequired) {
+      return s.chaBackgroundActivityStale;
+    }
     final activityHeadline = switch (_pipelineState) {
       ChatPipelineState.connecting => s.chaPipelineConnecting,
       ChatPipelineState.executing => s.chaPipelineExecuting,
@@ -9920,7 +9956,7 @@ class _ChatScreenState extends State<ChatScreen>
       _ => s.chaPipelineThinking,
     };
     return chatActivityHeadlineForTransport(
-      status: _chat.transportStatus,
+      status: transport,
       authRequired: _chat.dashboardAuthRequired,
       activityHeadline: activityHeadline,
       reconnectingHeadline: s.chaConnectionLostReconnecting,
@@ -10501,15 +10537,7 @@ class _ChatScreenState extends State<ChatScreen>
                   ),
                 ),
           title: botSurface
-              ? _BotChatAppBarTitle(
-                  key: const ValueKey('bot-chat-header'),
-                  profile: widget.missionBotProfile,
-                  fallbackName: Session.profileOwner(widget.session.profile),
-                  activity: _chatBound && !_turnActivityPillRevealed
-                      ? _chat.activityKind
-                      : null,
-                  avatarCache: widget.missionAvatarCache,
-                )
+              ? _buildBotChatAppBarTitle()
               : Semantics(
                   button: !showVoiceSurface,
                   label: str.chaModelSheetTitle,
@@ -10856,15 +10884,7 @@ class _ChatScreenState extends State<ChatScreen>
                                         child: Column(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
-                                            ActivityTaskLingerHost(
-                                              key: const ValueKey(
-                                                'chat-activity-pill',
-                                              ),
-                                              snapshot:
-                                                  _buildActivitySnapshot(),
-                                              actions: _buildActivityActions(),
-                                              suspended: _slashPaletteVisible,
-                                            ),
+                                            _buildActivityPill(),
                                             KeyedSubtree(
                                               key: const ValueKey(
                                                 'chat-session-activity',

@@ -205,6 +205,7 @@ Future<GlobalKey<_HarnessState>> _pump(
   bool reduceMotion = true,
   double textScale = 1,
   ThemeData? theme,
+  Locale locale = const Locale('es'),
 }) async {
   final key = GlobalKey<_HarnessState>();
   await tester.pumpWidget(
@@ -218,6 +219,7 @@ Future<GlobalKey<_HarnessState>> _pump(
       reduceMotion: reduceMotion,
       textScale: textScale,
       theme: theme,
+      locale: locale,
     ),
   );
   await tester.pump();
@@ -231,6 +233,33 @@ Future<void> _openPanel(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('interrupted turn shows its cached tool only as last known', (
+    tester,
+  ) async {
+    final strings = lookupStrings(const Locale('en'));
+    final running = _everything();
+    final interrupted = running.copyWith(
+      headline: strings.chaConnectionLostReconnecting,
+      turnActivityInterrupted: true,
+    );
+    final model = buildActivityPillModel(interrupted, strings, now: _t0)!;
+    expect(model.action, strings.chaConnectionLostReconnecting);
+    expect(model.detail, isNull);
+    expect(model.timerStart, isNull);
+    expect(model.live, isFalse);
+
+    final harness = await _pump(tester, interrupted, locale: const Locale('en'));
+    await _openPanel(tester);
+    final cached = '${strings.chaBackgroundActivityStale}: terminal';
+    expect(find.text(cached), findsOneWidget);
+    harness.currentState!.set(running);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text(cached), findsNothing);
+    expect(find.text(strings.chaConnectionLostReconnecting), findsNothing);
+    expect(find.textContaining('terminal', findRichText: true), findsWidgets);
+  });
+
   testWidgets('a replay gap appears only in the open Activity panel', (
     tester,
   ) async {

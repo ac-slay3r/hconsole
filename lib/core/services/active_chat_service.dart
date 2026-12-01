@@ -8417,6 +8417,24 @@ class ActiveChat {
       state == ChatPipelineState.executing ||
       state == ChatPipelineState.streaming;
 
+  final _activityEndedAtTurnEpoch = ValueNotifier<int?>(null);
+
+  Listenable get turnActivityProofListenable => _activityEndedAtTurnEpoch;
+
+  bool get hasConfirmedTurnActivityEnd =>
+      _activityEndedAtTurnEpoch.value == _turnEpoch;
+
+  /// Exact execution proof can stop Activity before transcript and delivery
+  /// recovery have finished. This must not change the dispatch fence.
+  bool get isTurnActivityLive => isStreaming && !hasConfirmedTurnActivityEnd;
+
+  void _recordTurnActivityEnded(int turnEpoch) {
+    if (!_canRecoverTurn(turnEpoch)) {
+      return;
+    }
+    _activityEndedAtTurnEpoch.value = turnEpoch;
+  }
+
   /// Estado "enviando" derivado (para deshabilitar el composer, mostrar spinner).
   bool get sending =>
       state != ChatPipelineState.idle &&
@@ -18336,6 +18354,9 @@ class ActiveChat {
             case DesktopTurnState.terminal:
               if (!_canRecoverTurn(turnEpoch)) return;
               // Exact terminal status does not adopt a runtime or replay cut.
+              if (status.clientTurnId == delivery.current.clientTurnId) {
+                _recordTurnActivityEnded(turnEpoch);
+              }
               debugPrint('[active-chat] converged kind=terminal');
               await _completeRun();
               return;
@@ -18414,6 +18435,7 @@ class ActiveChat {
         if (!_canRecoverTurn(turnEpoch)) return;
         if (receipt == null || receipt.status == 'unknown') break;
         if (receipt.status != 'terminal') continue;
+        _recordTurnActivityEnded(turnEpoch);
         _sharedTerminalProofEpoch = turnEpoch;
         if (receipt.outcome == 'completed') {
           // Receipt settlement is not proof of which transcript rows we saw.
@@ -27851,6 +27873,7 @@ class ActiveChat {
     unawaited(_desktopGateway?.close());
     _api.close();
     _transportStatusListenable.dispose();
+    _activityEndedAtTurnEpoch.dispose();
     _changes.close();
   }
 }

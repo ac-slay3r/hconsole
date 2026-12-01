@@ -570,7 +570,21 @@ class ActivityNowSection extends StatelessWidget {
     final s = Strings.of(context);
     final current = snapshot.current;
     final Widget row;
-    if (snapshot.noActivityHint) {
+    if (snapshot.turnActivityInterrupted) {
+      row = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _NowLine(
+            text: snapshot.headline ?? s.chaBackgroundActivityStale,
+            since: null,
+            now: now,
+            live: false,
+          ),
+          if (current != null && current.kind != ActivityStepKind.reasoning)
+            Text('${s.chaBackgroundActivityStale}: ${current.label}'),
+        ],
+      );
+    } else if (snapshot.noActivityHint) {
       row = _NowLine(
         text: s.chaTurnStillWorking,
         since: snapshot.turnStartedAt,
@@ -622,11 +636,17 @@ class ActivityNowSection extends StatelessWidget {
 }
 
 class _NowLine extends StatelessWidget {
-  const _NowLine({required this.text, required this.since, required this.now});
+  const _NowLine({
+    required this.text,
+    required this.since,
+    required this.now,
+    this.live = true,
+  });
 
   final String text;
   final DateTime? since;
   final DateTime now;
+  final bool live;
 
   @override
   Widget build(BuildContext context) {
@@ -645,7 +665,7 @@ class _NowLine extends StatelessWidget {
           SizedBox(
             width: 20,
             child: Center(
-              child: reduceMotion
+              child: reduceMotion || !live
                   ? Icon(
                       Icons.more_horiz_rounded,
                       size: 15,
