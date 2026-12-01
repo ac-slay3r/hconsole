@@ -315,6 +315,12 @@ class PreparedTurn {
   final PreparedRestRunReceipt? restRunReceipt;
   final PreparedSharedPrompt? sharedPrompt;
 
+  /// A unique attempt owns Shared document staging. With desktop transport,
+  /// prepared means only staging is possible; submitting/ambiguous means a
+  /// session create might have run. Prompt handoff uses sharedDesktop instead.
+  /// Absence does not relax any legacy submitting row's recovery fence.
+  final String? sharedDocumentClaim;
+
   const PreparedTurn({
     required this.connectionId,
     required this.sessionId,
@@ -341,7 +347,21 @@ class PreparedTurn {
     this.retryBoundary,
     this.restRunReceipt,
     this.sharedPrompt,
+    this.sharedDocumentClaim,
   }) : fullText = fullText ?? text;
+
+  bool get isSharedDocumentStaging =>
+      sharedDocumentClaim != null &&
+      queued &&
+      queueDashboardBase != null &&
+      transport == PreparedTurnTransport.desktop &&
+      state == PreparedTurnState.prepared;
+
+  bool get isUnresolvedSharedDocumentCreate =>
+      sharedDocumentClaim != null &&
+      queued &&
+      queueDashboardBase != null &&
+      isUnsettledLegacyDesktopDelivery;
 
   bool get isUnsettledRestDelivery =>
       transport == PreparedTurnTransport.rest &&
@@ -428,6 +448,8 @@ class PreparedTurn {
     PreparedTurnRetryBoundary? retryBoundary,
     PreparedRestRunReceipt? restRunReceipt,
     PreparedSharedPrompt? sharedPrompt,
+    String? sharedDocumentClaim,
+    bool clearSharedDocumentClaim = false,
   }) => PreparedTurn(
     connectionId: connectionId,
     sessionId: sessionId,
@@ -454,6 +476,9 @@ class PreparedTurn {
     retryBoundary: retryBoundary ?? this.retryBoundary,
     restRunReceipt: restRunReceipt ?? this.restRunReceipt,
     sharedPrompt: sharedPrompt ?? this.sharedPrompt,
+    sharedDocumentClaim: clearSharedDocumentClaim
+        ? null
+        : sharedDocumentClaim ?? this.sharedDocumentClaim,
   );
 
   Map<String, dynamic> toJson() => {
@@ -485,6 +510,8 @@ class PreparedTurn {
     if (retryBoundary != null) 'retry_boundary': retryBoundary!.toJson(),
     if (restRunReceipt != null) 'rest_run_receipt': restRunReceipt!.toJson(),
     if (sharedPrompt != null) 'shared_prompt': sharedPrompt!.toJson(),
+    if (sharedDocumentClaim != null)
+      'shared_document_claim': sharedDocumentClaim,
   };
 
   factory PreparedTurn.fromJson(Map<String, dynamic> json) {
@@ -606,6 +633,7 @@ class PreparedTurn {
           : null,
       retryBoundary: PreparedTurnRetryBoundary.fromJson(json['retry_boundary']),
       sharedPrompt: PreparedSharedPrompt.fromJson(json['shared_prompt']),
+      sharedDocumentClaim: json['shared_document_claim'] as String?,
       restRunReceipt: persistedSchema == schemaVersion
           ? PreparedRestRunReceipt.fromJson(json['rest_run_receipt'])
           : null,

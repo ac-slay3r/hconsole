@@ -23,6 +23,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/command_descriptor.dart';
 import '../models/agent_profile.dart';
+import '../models/attachment_draft.dart';
 import '../models/admin_integrations.dart';
 import '../models/bot_visual_identity.dart';
 import '../models/desktop_active_session.dart';
@@ -100,6 +101,7 @@ abstract final class SanitizedRpcFailureFactory {
   static const Set<String> sensitiveMethods = {
     'sudo.respond',
     'secret.respond',
+    'file.attach',
   };
 
   static TuiGatewayRpcError remote(String method, {int? safeCode}) {
@@ -1490,6 +1492,7 @@ class TuiGatewayClient
     Future<void> Function() send, {
     Future<bool> Function(PreparedSharedPrompt)? beforeSubmit,
     bool Function()? canDispatch,
+    void Function()? onWireAttempt,
     Future<void> Function()? onNotDispatched,
     Future<void> Function(PreparedSharedPrompt)? onAdmission,
   }) => runZoned(
@@ -1499,6 +1502,7 @@ class TuiGatewayClient
       _sharedPersistenceZoneKey: (
         beforeSubmit: beforeSubmit,
         canDispatch: canDispatch,
+        onWireAttempt: onWireAttempt,
         onNotDispatched: onNotDispatched,
         onAdmission: onAdmission,
       ),
@@ -3072,6 +3076,7 @@ class TuiGatewayClient
               as ({
                 Future<bool> Function(PreparedSharedPrompt)? beforeSubmit,
                 bool Function()? canDispatch,
+                void Function()? onWireAttempt,
                 Future<void> Function()? onNotDispatched,
                 Future<void> Function(PreparedSharedPrompt)? onAdmission,
               })?;
@@ -3105,7 +3110,12 @@ class TuiGatewayClient
       if (session.selector != null) wire['profile'] = session.selector;
       late final Map<String, dynamic> result;
       try {
-        result = await _requestConnected(method, wire, timeout: timeout);
+        result = await _requestConnected(
+          method,
+          wire,
+          timeout: timeout,
+          onWireAttempt: persistence?.onWireAttempt,
+        );
       } on TuiGatewayRpcError {
         // 4001 here is not the legacy reconnect-and-resubmit verdict.
         throw const TuiGatewayRpcError(
@@ -3295,6 +3305,7 @@ class TuiGatewayClient
     Map<String, dynamic> params, {
     Duration timeout = const Duration(seconds: 120),
     bool redactRemoteError = false,
+    void Function()? onWireAttempt,
   }) {
     final channel = _channel;
     final generation = _socketGeneration;
@@ -3331,14 +3342,15 @@ class TuiGatewayClient
       if (generation != _socketGeneration || !identical(_channel, channel)) {
         throw StateError('Hermes Desktop WebSocket was replaced');
       }
-      channel.sink.add(
-        jsonEncode({
-          'jsonrpc': '2.0',
-          'id': id,
-          'method': method,
-          'params': params,
-        }),
-      );
+      final frame = jsonEncode({
+        'jsonrpc': '2.0',
+        'id': id,
+        'method': method,
+        'params': params,
+      });
+      // A sink throw cannot prove the frame never crossed the transport.
+      onWireAttempt?.call();
+      channel.sink.add(frame);
     } catch (error, stackTrace) {
       final pending = _pending.remove(id);
       pending?.timer.cancel();
@@ -6728,6 +6740,106 @@ class TuiGatewayClient
       path: result['path']?.toString(),
       refText: result['ref_text']?.toString(),
     );
+  }
+
+  /// Check the current Shared transport, not whether upload is implemented by
+  /// an older backend. That is established by the guarded staging response.
+  Future<bool> canSubmitSharedDocuments() async {
+    final generation = _socketGeneration;
+    final channel = _channel;
+    if (!usesSharedSessionAuthority || sharedDashboardBase == null) {
+      return false;
+    }
+    try {
+      final exclusive = await _requireExclusiveSubmitCapabilityProof();
+      return usesSharedSessionAuthority &&
+          generation == _socketGeneration &&
+          identical(channel, _channel) &&
+          exclusive.generation == generation &&
+          identical(exclusive.channel, channel);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Keep upload, session binding and admission on the same owner. Before a
+  /// session is bound, the guard permits creation only on this socket.
+  bool Function()? captureSharedDocumentDispatchGuard(
+    String? runtimeSessionId,
+  ) {
+    final base = sharedDashboardBase;
+    final generation = _socketGeneration;
+    final channel = _channel;
+    final session = _sharedSessions[runtimeSessionId];
+    if (base == null ||
+        channel == null ||
+        !usesSharedSessionAuthority ||
+        (runtimeSessionId != null && session == null)) {
+      return null;
+    }
+    return () =>
+        usesSharedSessionAuthority &&
+        _dashboard.hasCurrentAuthority &&
+        base == sharedDashboardBase &&
+        base == SavedGatewayBinding.canonicalBase(_dashboard.baseUrl) &&
+        generation == _socketGeneration &&
+        identical(channel, _channel) &&
+        (runtimeSessionId == null ||
+            _sharedSessions[runtimeSessionId] == session);
+  }
+
+  /// Webapp document staging is separate from image admission. Only the
+  /// server-issued receipt goes to file.attach; only its reference goes in
+  /// the prompt. Never follow a replacement socket or upload endpoint here.
+  Future<DesktopAttachmentResult> attachSharedDocument(
+    String runtimeSessionId,
+    AttachmentDraft attachment, {
+    required bool Function() canDispatch,
+  }) async {
+    const refused = TuiGatewayRpcError(
+      'file.attach',
+      'Could not attach the document to this Shared Gateway chat.',
+      origin: CompressionFailureOrigin.localPreflight,
+    );
+    final session = _sharedSessions[runtimeSessionId];
+    final sameOwner = captureSharedDocumentDispatchGuard(runtimeSessionId);
+    bool current() => sameOwner?.call() == true && canDispatch();
+    if (attachment.isImage ||
+        !current() ||
+        !await canSubmitSharedDocuments() ||
+        !current()) {
+      throw refused;
+    }
+    final receipt = await _dashboard.stageChatDocument(
+      filePath: attachment.localPath,
+      filename: attachment.name,
+      profile: session!.selector,
+      canDispatch: current,
+    );
+    if (!current() || receipt['profile_home'] != session.profileId) {
+      throw refused;
+    }
+    final result = await _requestConnected(
+      'file.attach',
+      {
+        'session_id': runtimeSessionId,
+        if (session.selector != null) 'profile': session.selector,
+        'name': attachment.name,
+        'staged_upload': receipt,
+      },
+      timeout: const Duration(seconds: 30),
+      redactRemoteError: true,
+    );
+    final reference = result['ref_text'];
+    if (!current() ||
+        result['attached'] != true ||
+        reference is! String ||
+        !reference.startsWith('@file:') ||
+        reference.length <= 6 ||
+        reference.contains(RegExp(r'[\r\n\x00]'))) {
+      throw refused;
+    }
+    return DesktopAttachmentResult(refText: reference);
   }
 
   @override

@@ -11,6 +11,7 @@ import 'package:hermes_android/core/services/compression_dispatcher.dart';
 import 'package:hermes_android/core/models/desktop_compression_outcome.dart';
 import 'package:hermes_android/core/models/desktop_session_config.dart';
 import 'package:hermes_android/core/models/prepared_turn.dart';
+import 'package:hermes_android/core/models/attachment_draft.dart';
 import 'package:hermes_android/core/services/active_chat_service.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -55,8 +56,8 @@ class _RecordingOutbox implements TurnOutboxPersistence {
 }
 
 class _CapabilityDashboardClient extends DashboardClient {
-  _CapabilityDashboardClient()
-    : super(host: '127.0.0.1', port: 1, manualToken: 'unused');
+  _CapabilityDashboardClient([int port = 1])
+    : super(host: '127.0.0.1', port: port, manualToken: 'unused');
 
   @override
   Future<DashboardWebSocketAuth> webSocketAuth() async =>
@@ -75,10 +76,577 @@ SavedConnection _connectionFor(int port) => SavedConnection(
   dashboardUrl: 'http://127.0.0.1:$port',
 );
 
+class _DocumentCapabilityClient extends TuiGatewayClient {
+  _DocumentCapabilityClient(super.connection, this.stage)
+    : super(
+        dashboard: _CapabilityDashboardClient(
+          Uri.parse(connection.dashboardUrl!).port,
+        ),
+      );
+
+  final Future<DesktopAttachmentResult> Function(
+    String,
+    AttachmentDraft,
+    bool Function(),
+  )
+  stage;
+
+  @override
+  Future<bool> canSubmitSharedDocuments() async => true;
+
+  @override
+  Future<DesktopAttachmentResult> attachSharedDocument(
+    String runtimeSessionId,
+    AttachmentDraft attachment, {
+    required bool Function() canDispatch,
+  }) => stage(runtimeSessionId, attachment, canDispatch);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
   SharedPreferences.setMockInitialValues({});
+  for (final scenario in [
+    'new',
+    'existing',
+    'invalid reference',
+    'lost ACK',
+    'cold existing during upload',
+    'cold existing with Stop on started',
+    'cold new during upload',
+    'cold lost create reply',
+    'Stop while staging',
+    'Stop at durable handoff',
+    'socket replaced while staging',
+    'takeover while creating',
+    'mixed batch',
+  ]) {
+    test('Shared document dispatch: $scenario', () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final methods = <String>[];
+      final prompts = <Map<String, dynamic>>[];
+      final staged = <(String, String)>[];
+      final uploaded = <String>[];
+      final stopOnColdStart = scenario == 'cold existing with Stop on started';
+      final recoverUpload =
+          scenario.endsWith('during upload') || stopOnColdStart;
+      final lostCreate = scenario == 'cold lost create reply';
+      final realDocumentTransport =
+          scenario == 'new' || scenario == 'existing' || recoverUpload;
+      final uploadEntered = Completer<void>();
+      final releaseUpload = Completer<void>();
+      final createEntered = Completer<void>();
+      final releaseCreate = Completer<void>();
+      final originalSocket = Completer<WebSocket>();
+      server.listen((request) async {
+        if (request.uri.path == '/api/chat/file-upload') {
+          final body = await utf8.decoder.bind(request).join();
+          final match = RegExp(
+            r'filename="(first|second)\.txt"',
+          ).firstMatch(body)!;
+          final id = match.group(1)!;
+          expect(body, contains('\r\n\r\n$id\r\n'));
+          uploaded.add(id);
+          if (recoverUpload && !uploadEntered.isCompleted) {
+            uploadEntered.complete();
+            await releaseUpload.future;
+          }
+          request.response.write(
+            jsonEncode({
+              'ok': true,
+              'staged_upload': {
+                'install_id': 'fixture-install',
+                'profile_home': 'owner',
+                'path': '/owner/uploads/$id.txt',
+              },
+            }),
+          );
+          await request.response.close();
+          return;
+        }
+        final socket = await WebSocketTransformer.upgrade(request);
+        if (!originalSocket.isCompleted) originalSocket.complete(socket);
+        socket.add(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'method': 'event',
+            'params': {
+              'type': 'gateway.ready',
+              'payload': {'session_authority': true, 'replay_epoch': 'fixture'},
+            },
+          }),
+        );
+        socket.listen((raw) async {
+          final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+          final params = frame['params'] as Map<String, dynamic>;
+          final method = frame['method'] as String;
+          methods.add(method);
+          if (method == 'file.attach') {
+            final desc = params['staged_upload'] as Map<String, dynamic>;
+            final filename = params['name'] as String;
+            expect(params['session_id'], 'fixture-session');
+            expect(params.containsKey('data_url'), isFalse);
+            expect(params.containsKey('path'), isFalse);
+            expect(desc['install_id'], 'fixture-install');
+            expect(desc['profile_home'], 'owner');
+            expect(desc['path'], '/owner/uploads/$filename');
+            staged.add(('fixture-session', filename.split('.').first));
+          }
+          if (method == 'session.create' &&
+              scenario == 'takeover while creating') {
+            if (!createEntered.isCompleted) createEntered.complete();
+            await releaseCreate.future;
+          }
+          if (method == 'session.create' && lostCreate) {
+            if (!createEntered.isCompleted) createEntered.complete();
+            await socket.close();
+            return;
+          }
+          if (method == 'prompt.submit') {
+            prompts.add(params);
+            if (scenario == 'lost ACK') {
+              await socket.close();
+              return;
+            }
+          }
+          final result = switch (method) {
+            'gateway.capabilities' => {'per_session_exclusive_submit': true},
+            'runtime.describe' => {
+              'profile_id': 'owner',
+              'capabilities': ['durable-admission-v1'],
+              'session_create': {
+                'sources': ['gui'],
+              },
+            },
+            'session.create' || 'session.resume' => {
+              'session_id': 'fixture-session',
+              'stored_session_id': 'fixture-session',
+              'info': {'profile_id': 'owner'},
+              'messages': [],
+            },
+            'prompt.submit' => {
+              'status': 'queued',
+              'admission_id': 'document-admission',
+              'ref': {'session_id': 'fixture-session', 'profile_id': 'owner'},
+            },
+            'file.attach' => {
+              'attached': true,
+              'ref_text': '@file:fixture/${params['name']}',
+            },
+            _ => <String, dynamic>{},
+          };
+          if (socket.readyState != WebSocket.open) return;
+          socket.add(
+            jsonEncode({'jsonrpc': '2.0', 'id': frame['id'], 'result': result}),
+          );
+        });
+      });
+      final connection = _connectionFor(server.port);
+      final stageEntered = Completer<void>();
+      final releaseStage = Completer<void>();
+      final client = realDocumentTransport
+          ? TuiGatewayClient(
+              connection,
+              dashboard: _CapabilityDashboardClient(server.port),
+            )
+          : _DocumentCapabilityClient(connection, (
+              runtime,
+              attachment,
+              canDispatch,
+            ) async {
+              expect(canDispatch(), isTrue);
+              staged.add((
+                runtime,
+                await File(attachment.localPath).readAsString(),
+              ));
+              if (scenario == 'Stop while staging' ||
+                  scenario == 'socket replaced while staging') {
+                stageEntered.complete();
+                await releaseStage.future;
+                expect(canDispatch(), isFalse);
+              }
+              return DesktopAttachmentResult(
+                refText:
+                    scenario == 'invalid reference' &&
+                        attachment.localId == 'second'
+                    ? null
+                    : '@file:fixture/${attachment.name}',
+              );
+            });
+      addTearDown(client.close);
+      final isExisting =
+          scenario == 'existing' ||
+          scenario == 'cold existing during upload' ||
+          stopOnColdStart;
+      final route = isExisting ? 'fixture-session' : 'mob-documents';
+      ActiveChat openChat(
+        TuiGatewayClient gateway, {
+        void Function(ActiveChatEvent)? onEvent,
+      }) => ActiveChat(
+        compressionRestoreStore: testCompressionRestoreStore(),
+        connection: connection,
+        sessionId: route,
+        initialStoredSessionId: isExisting ? route : null,
+        sessionTitle: 'Document fixture',
+        notifications: null,
+        onTerminal: () {},
+        desktopGateway: gateway,
+        storedMessageLoader: (_, _) async => const [],
+        onEvent: onEvent,
+      );
+      final stoppedAtHandoff = scenario == 'Stop at durable handoff';
+      final stopAtHandoff = Completer<void>();
+      late final ActiveTurnDelivery delivery;
+      late final ActiveChat chat;
+      var stopStarted = false;
+      chat = openChat(
+        client,
+        onEvent: (event) {
+          if (stoppedAtHandoff &&
+              !stopStarted &&
+              event == ActiveChatEvent.queueChanged &&
+              delivery.current.isUnsettledSharedDelivery) {
+            stopStarted = true;
+            stopAtHandoff.complete(chat.cancel());
+          }
+        },
+      );
+      addTearDown(chat.dispose);
+      final scratch = await Directory.systemTemp.createTemp(
+        'shared-document-test',
+      );
+      addTearDown(() => scratch.delete(recursive: true));
+      final attachments = <AttachmentDraft>[];
+      for (final id in ['first', 'second']) {
+        final file = await File('${scratch.path}/$id.txt').writeAsString(id);
+        attachments.add(
+          AttachmentDraft(
+            localId: id,
+            type: scenario == 'mixed batch' && id == 'second'
+                ? AttachmentType.image
+                : AttachmentType.document,
+            name: '$id.txt',
+            mimeType: 'text/plain',
+            sizeBytes: id.length,
+            localPath: file.path,
+          ),
+        );
+      }
+      final store = TurnOutboxStore();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      delivery = ActiveTurnDelivery(
+        prepared: PreparedTurn(
+          connectionId: connection.id,
+          sessionId: route,
+          clientTurnId: 'doc-turn',
+          createdAtMs: now,
+          updatedAtMs: now,
+          text: 'Read both',
+          attachments: attachments,
+          model: '',
+          profile: 'default',
+          queued: true,
+        ),
+        store: store,
+      );
+      await client.connect();
+      final queued = await chat.enqueuePreparedTurn(delivery);
+      if (scenario == 'mixed batch') {
+        expect(queued, isFalse);
+        expect(staged, isEmpty);
+        expect(prompts, isEmpty);
+        return;
+      }
+      expect(queued, isTrue);
+      if (recoverUpload || lostCreate) {
+        if (recoverUpload) {
+          addTearDown(() {
+            if (!releaseUpload.isCompleted) releaseUpload.complete();
+          });
+          await uploadEntered.future.timeout(const Duration(seconds: 3));
+        } else {
+          await createEntered.future.timeout(const Duration(seconds: 3));
+          final deadline = DateTime.now().add(const Duration(seconds: 3));
+          while (chat.isStreaming && DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(chat.isStreaming, isFalse);
+        }
+        final reader = TurnOutboxStore();
+        final secondClient = TuiGatewayClient(
+          connection,
+          dashboard: _CapabilityDashboardClient(server.port),
+        );
+        addTearDown(secondClient.close);
+        await secondClient.connect();
+        final cancelledOnStart = Completer<void>();
+        late final ActiveChat reopened;
+        reopened = openChat(
+          secondClient,
+          onEvent: (event) {
+            if (stopOnColdStart &&
+                event == ActiveChatEvent.started &&
+                !cancelledOnStart.isCompleted) {
+              cancelledOnStart.complete(reopened.cancel());
+            }
+          },
+        );
+        addTearDown(reopened.dispose);
+        final rows = await reopened.loadPreparedTurnsForRecovery(
+          reader,
+          profile: 'default',
+          provisional: !isExisting,
+        );
+        expect(
+          rows.single.state,
+          lostCreate ? PreparedTurnState.ambiguous : PreparedTurnState.prepared,
+        );
+        if (recoverUpload && !isExisting) {
+          expect(
+            rows.single.retryBoundary?.createdSessionId,
+            'fixture-session',
+          );
+        }
+        await reopened.restoreQueuedTurns(rows, reader, scheduleDrain: false);
+        if (lostCreate) {
+          expect(reopened.deliveryBlocksDispatch, isTrue);
+          expect(await reopened.sendQueuedNow('prepared:doc-turn'), isFalse);
+          expect(
+            await reopened.enqueuePreparedTurn(
+              ActiveTurnDelivery(
+                prepared: PreparedTurn(
+                  connectionId: connection.id,
+                  sessionId: route,
+                  clientTurnId: 'doc-follower',
+                  createdAtMs: now,
+                  updatedAtMs: now,
+                  text: 'Follow-up after unresolved create',
+                  attachments: const [],
+                  model: '',
+                  profile: 'default',
+                  queued: true,
+                ),
+                store: reader,
+              ),
+            ),
+            isTrue,
+          );
+          reopened.resumeQueueDrainAfterComposerTurnResolved();
+          expect(
+            await reopened.sendQueuedNow('prepared:doc-follower'),
+            isFalse,
+          );
+          final pending = await reader.loadAllForChat(
+            connection.id,
+            route,
+            profile: 'default',
+          );
+          expect(pending.map((row) => row.state), [
+            PreparedTurnState.ambiguous,
+            PreparedTurnState.prepared,
+          ]);
+          expect(prompts, isEmpty);
+          expect(staged, isEmpty);
+          expect(methods, isNot(contains('prompt.receipt')));
+        } else if (stopOnColdStart) {
+          expect(
+            await reopened.ensureDesktopRuntime(acquireForExplicitAction: true),
+            isTrue,
+          );
+          reopened.resumeQueueDrainAfterComposerTurnResolved();
+          await cancelledOnStart.future.timeout(const Duration(seconds: 3));
+          expect(methods, isNot(contains('session.interrupt')));
+          expect(prompts, isEmpty);
+          expect(staged, isEmpty);
+          await client.close();
+          releaseUpload.complete();
+        } else {
+          reopened.resumeQueueDrainAfterComposerTurnResolved();
+          final deadline = DateTime.now().add(const Duration(seconds: 3));
+          while (prompts.isEmpty && DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(prompts, hasLength(1));
+          expect(staged, [
+            ('fixture-session', 'first'),
+            ('fixture-session', 'second'),
+          ]);
+          releaseUpload.complete();
+          while (chat.isStreaming && DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(chat.isStreaming, isFalse);
+          expect(prompts, hasLength(1));
+          final winner = (await reader.loadAllForChat(
+            connection.id,
+            route,
+            profile: 'default',
+          )).single;
+          expect(winner.sharedPrompt?.admissionId, 'document-admission');
+        }
+        expect(
+          methods.where((method) => method == 'session.create'),
+          hasLength(isExisting ? 0 : 1),
+        );
+        return;
+      }
+      if (scenario == 'takeover while creating') {
+        await createEntered.future.timeout(const Duration(seconds: 3));
+        final observer = _DocumentCapabilityClient(
+          connection,
+          (_, _, _) async => throw StateError('Second reader must not stage'),
+        );
+        addTearDown(observer.close);
+        final secondChat = openChat(observer);
+        addTearDown(secondChat.dispose);
+        final reader = TurnOutboxStore();
+        final rows = await secondChat.loadPreparedTurnsForRecovery(
+          reader,
+          profile: 'default',
+          provisional: true,
+        );
+        await secondChat.restoreQueuedTurns(rows, reader);
+        expect(await secondChat.sendQueuedNow('prepared:doc-turn'), isFalse);
+        releaseCreate.complete();
+      }
+      final stoppedStage = scenario == 'Stop while staging';
+      final replacedWhileStaging = scenario == 'socket replaced while staging';
+      if (stoppedStage || replacedWhileStaging) {
+        await stageEntered.future.timeout(const Duration(seconds: 3));
+        if (stoppedStage) {
+          await chat.cancel().timeout(const Duration(seconds: 3));
+        } else {
+          final socket = await originalSocket.future;
+          await socket.close();
+          final deadline = DateTime.now().add(const Duration(seconds: 3));
+          while (client.isConnected && DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(client.isConnected, isFalse);
+          await client.connect();
+        }
+        releaseStage.complete();
+      }
+      if (stoppedAtHandoff) {
+        await stopAtHandoff.future.timeout(const Duration(seconds: 3));
+        expect(prompts, isEmpty);
+        expect(methods, isNot(contains('session.interrupt')));
+      }
+      final failure =
+          scenario == 'invalid reference' ||
+          stoppedAtHandoff ||
+          stoppedStage ||
+          replacedWhileStaging;
+      final expected = failure
+          ? PreparedTurnState.failedBeforeAcceptance
+          : scenario == 'lost ACK'
+          ? PreparedTurnState.ambiguous
+          : PreparedTurnState.running;
+      final until = DateTime.now().add(const Duration(seconds: 3));
+      var rows = <PreparedTurn>[];
+      do {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        rows = await store.loadAllForChat(
+          connection.id,
+          route,
+          profile: 'default',
+        );
+      } while ((!rows.any(
+                (row) =>
+                    row.state == expected &&
+                    (scenario != 'lost ACK' || row.sharedPrompt != null),
+              ) ||
+              (scenario == 'lost ACK' && prompts.isEmpty)) &&
+          DateTime.now().isBefore(until));
+      final saved = rows.single;
+      expect(saved.state, expected);
+      expect(saved.text, 'Read both');
+      expect(saved.attachments.map((item) => item.localId), [
+        'first',
+        'second',
+      ]);
+      expect(saved.attachments.map((item) => item.remoteRef), [null, null]);
+      expect(
+        methods.where((item) => item == 'session.create'),
+        hasLength(isExisting ? 0 : 1),
+      );
+      if (isExisting) expect(methods, contains('session.resume'));
+      expect(methods, isNot(contains('session.interrupt')));
+      expect(staged, [
+        ('fixture-session', 'first'),
+        if (!stoppedStage && !replacedWhileStaging)
+          ('fixture-session', 'second'),
+      ]);
+      if (realDocumentTransport) expect(uploaded, ['first', 'second']);
+      if (failure) {
+        expect(prompts, isEmpty);
+        expect(saved.isUnsettledSharedDelivery, isFalse);
+        if (stoppedAtHandoff) {
+          expect(saved.sharedPrompt?.admissionId, isNull);
+        } else {
+          expect(saved.sharedPrompt, isNull);
+        }
+        expect(saved.retryBoundary?.createdSessionId, 'fixture-session');
+        if (scenario == 'invalid reference') {
+          final canonicalRows = await TurnOutboxStore().loadAllForChat(
+            connection.id,
+            'fixture-session',
+            profile: 'default',
+            storedDashboardBase: 'http://127.0.0.1:${server.port}',
+          );
+          expect(canonicalRows.map((row) => row.clientTurnId), ['doc-turn']);
+          final retryClient = _DocumentCapabilityClient(connection, (
+            runtime,
+            attachment,
+            canDispatch,
+          ) async {
+            expect(canDispatch(), isTrue);
+            expect(runtime, 'fixture-session');
+            return DesktopAttachmentResult(
+              refText: '@file:retry/${attachment.name}',
+            );
+          });
+          addTearDown(retryClient.close);
+          final retryChat = openChat(retryClient);
+          addTearDown(retryChat.dispose);
+          final reader = TurnOutboxStore();
+          final retryRows = await retryChat.loadPreparedTurnsForRecovery(
+            reader,
+            profile: 'default',
+            provisional: true,
+          );
+          await retryChat.restoreQueuedTurns(retryRows, reader);
+          expect(await retryChat.sendQueuedNow('prepared:doc-turn'), isTrue);
+          final retryDeadline = DateTime.now().add(const Duration(seconds: 3));
+          while (prompts.isEmpty && DateTime.now().isBefore(retryDeadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(
+            methods.where((method) => method == 'session.create'),
+            hasLength(1),
+          );
+          expect(methods, contains('session.resume'));
+          expect(
+            prompts.single['text'],
+            'Read both\n\n@file:retry/first.txt\n@file:retry/second.txt',
+          );
+        }
+      } else {
+        expect(
+          prompts.single['text'],
+          'Read both\n\n@file:fixture/first.txt\n@file:fixture/second.txt',
+        );
+        expect(prompts.single.containsKey('attachments'), isFalse);
+        expect(prompts.single['submission_id'], 'doc-turn');
+        expect(
+          saved.sharedPrompt?.admissionId,
+          scenario == 'lost ACK' ? null : 'document-admission',
+        );
+      }
+    });
+  }
   for (final scenario in [
     'unadvertised',
     'wrong receipt',

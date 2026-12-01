@@ -764,6 +764,11 @@ class TurnOutboxStore
   Future<void> mutateExisting(PreparedTurn snapshot, PreparedTurn next) =>
       _save(next, expected: snapshot);
 
+  Future<void> reserveDocumentCreate(
+    PreparedTurn snapshot,
+    PreparedTurn next,
+  ) => _save(next, expected: snapshot, reserveDocumentCreate: true);
+
   Future<void> prepareSharedHandoff(PreparedTurn snapshot, PreparedTurn next) =>
       _save(next, expected: snapshot, handoff: true);
 
@@ -872,6 +877,7 @@ class TurnOutboxStore
     PreparedTurn? expected,
     bool handoff = false,
     bool acceptShared = false,
+    bool reserveDocumentCreate = false,
   }) {
     final normalized = _normalizedTurn(turn);
     final binding = _bindingForTerminal(normalized);
@@ -983,10 +989,38 @@ class TurnOutboxStore
           );
         }
         final scopedQueue = normalized.queueDashboardBase != null;
+        final sameDocumentClaim =
+            previous?.sharedDocumentClaim != null &&
+            previous!.sharedDocumentClaim == normalized.sharedDocumentClaim;
+        if (reserveDocumentCreate &&
+            (previous?.isSharedDocumentStaging != true ||
+                !sameDocumentClaim ||
+                !normalized.isUnresolvedSharedDocumentCreate ||
+                normalized.state != PreparedTurnState.submitting ||
+                previous.retryBoundary?.createdSessionId != null ||
+                normalized.retryBoundary?.createdSessionId != null)) {
+          throw StateError('Invalid Shared document create reservation');
+        }
+        final recordDocumentAlias =
+            expected != null &&
+            sameDocumentClaim &&
+            previous.state == PreparedTurnState.submitting &&
+            previous.isUnresolvedSharedDocumentCreate &&
+            previous.retryBoundary?.createdSessionId == null &&
+            normalized.isSharedDocumentStaging &&
+            normalized.retryBoundary?.createdSessionId?.isNotEmpty == true;
+        if (expected == null &&
+            ((previous?.isSharedDocumentStaging == true && claim == null) ||
+                previous?.isUnresolvedSharedDocumentCreate == true)) {
+          throw StateError('Shared document write requires its exact claim');
+        }
         if (handoff) {
           final ref = normalized.sharedPrompt;
           if (previous?.transport != PreparedTurnTransport.desktop ||
-              previous?.state != PreparedTurnState.submitting ||
+              !(previous?.isSharedDocumentStaging == true ||
+                  (previous?.state == PreparedTurnState.submitting &&
+                      previous?.isUnresolvedSharedDocumentCreate != true)) ||
+              normalized.state != PreparedTurnState.submitting ||
               ref == null ||
               ref.admissionId != null ||
               ref.submissionId != normalized.clientTurnId ||
@@ -1073,16 +1107,22 @@ class TurnOutboxStore
             queueOrder: order,
             queueProfileId: knownProfiles.firstOrNull,
           );
-        } else if (claim != null) {
+        } else if (claim != null || reserveDocumentCreate) {
+          final claiming = claim ?? expected!;
           if (!scopedQueue ||
               previous == null ||
               !previous.queued ||
               previous.queueOrder == null ||
               (previous.state != PreparedTurnState.prepared &&
                   previous.state != PreparedTurnState.failedBeforeAcceptance) ||
+              (normalized.state != PreparedTurnState.submitting &&
+                  !normalized.isSharedDocumentStaging) ||
+              previous.retryBoundary?.createdSessionId !=
+                  claiming.retryBoundary?.createdSessionId ||
               jsonEncode(previous.toJson()..remove('retry_boundary')) !=
                   jsonEncode(
-                    _normalizedTurn(claim).toJson()..remove('retry_boundary'),
+                    _normalizedTurn(claiming).toJson()
+                      ..remove('retry_boundary'),
                   ) ||
               peers.any(
                 (row) =>
@@ -1102,7 +1142,8 @@ class TurnOutboxStore
         final updatingOwnedClaim =
             expected != null &&
             scopedQueue &&
-            previous?.state == PreparedTurnState.submitting &&
+            (previous?.state == PreparedTurnState.submitting ||
+                reserveDocumentCreate) &&
             previous?.transport == PreparedTurnTransport.desktop;
         if (claim == null &&
             !handoff &&
@@ -1129,7 +1170,8 @@ class TurnOutboxStore
             (previous?.state == PreparedTurnState.submitting ||
                 previous?.state == PreparedTurnState.ambiguous);
         if (queueClaimed &&
-            (normalized.state == PreparedTurnState.prepared ||
+            ((normalized.state == PreparedTurnState.prepared &&
+                    !recordDocumentAlias) ||
                 (normalized.state == PreparedTurnState.terminal &&
                     previous?.sharedPrompt == null))) {
           throw StateError('Shared queue claim cannot be overwritten');
@@ -1152,6 +1194,10 @@ class TurnOutboxStore
                   normalized.transport == PreparedTurnTransport.sharedDesktop &&
                   pending.storageId == normalized.storageId &&
                   pending.transport == PreparedTurnTransport.desktop) {
+                return false;
+              }
+              if (recordDocumentAlias &&
+                  pending.storageId == normalized.storageId) {
                 return false;
               }
               // Attachment progress may update the same submitting record.
@@ -1261,7 +1307,16 @@ class TurnOutboxStore
                     pending.sessionId == turn.sessionId &&
                     pending.sharedPrompt?.dashboardBase == queueBase &&
                     pending.sharedPrompt?.sessionId == canonicalId,
-              ));
+              ) ||
+              (storedDashboardBase == queueBase &&
+                  turns.values.any(
+                    (pending) =>
+                        pending.connectionId == connectionId &&
+                        pending.profile == _profileOwner(profile) &&
+                        pending.sessionId == turn.sessionId &&
+                        pending.queueDashboardBase == queueBase &&
+                        pending.retryBoundary?.createdSessionId == canonicalId,
+                  )));
       if (turn.connectionId != connectionId ||
           (turn.sessionId != sessionId &&
               !exactSharedAlias &&

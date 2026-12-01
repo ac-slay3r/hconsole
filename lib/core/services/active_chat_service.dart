@@ -2860,67 +2860,147 @@ class ActiveTurnDelivery {
   /// nunca se reescribe una vez iniciado el transporte.
   void stageRetryBoundary(PreparedTurnRetryBoundary boundary) {
     if (_discarded || _transportStarted || _acknowledged) return;
+    // A committed Shared draft alias is routing identity, not retry evidence
+    // that the next view may recalculate from its local transcript.
+    if (_current.queueDashboardBase != null &&
+        _current.retryBoundary?.createdSessionId != null) {
+      return;
+    }
     _current = _current.copyWith(retryBoundary: boundary);
   }
 
-  /// Anota la clave durable que `session.create` devolvió para este turno.
-  /// Antes de [beginTransport] viaja con su primera escritura; si el
-  /// transporte ya empezó se persiste aparte. Un fallo de guardado solo deja
-  /// la frontera sin clave, que el retry trata como `unknown` (fail-closed).
-  Future<void> recordCreatedSession(String storedSessionId) =>
+  /// Records this turn's key from `session.create`. Before [beginTransport],
+  /// it travels with the first transport write. Returns true only if the key
+  /// is durable; a failed write leaves recovery without proof of the binding.
+  Future<bool> recordCreatedSession(String storedSessionId) =>
       _serializeMutation(() async {
         final boundary = _current.retryBoundary;
-        if (_discarded || _acknowledged || boundary == null) return;
+        if (_discarded || _acknowledged || boundary == null) return false;
         final next = boundary.withCreatedSessionId(storedSessionId);
-        if (identical(next, boundary)) return;
-        final updated = _current.copyWith(retryBoundary: next);
+        if (next.createdSessionId != storedSessionId) return false;
+        if (identical(next, boundary)) return true;
+        final updated = _current.copyWith(
+          retryBoundary: next,
+          // The alias and the return to reclaimable staging are one commit.
+          state: _current.isUnresolvedSharedDocumentCreate
+              ? PreparedTurnState.prepared
+              : null,
+        );
         if (!_transportStarted) {
           _current = updated;
-          return;
+          return false;
         }
         try {
           final store = _store;
           if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
-            if (!_ownsNewTransport) return;
+            if (!_ownsNewTransport) return false;
             await store.mutateExisting(_current, updated);
           } else {
             await store.save(updated);
           }
           _current = updated;
-        } catch (_) {
-          // Sin clave persistida el 404 nunca prueba «no entregado».
-        }
-      });
-
-  Future<bool> beginTransport(PreparedTurnTransport transport) =>
-      _serializeMutation(() async {
-        if (_discarded || _current.legacyQueueUnbound) return false;
-        if (_transportStarted) {
-          return _current.queueDashboardBase == null || _ownsNewTransport;
-        }
-        final next = _current.copyWith(
-          updatedAtMs: _nowMs(),
-          transport: transport,
-          state: PreparedTurnState.submitting,
-        );
-        try {
-          final store = _store;
-          if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
-            if (transport != PreparedTurnTransport.desktop) return false;
-            await store.claimSharedHead(_current, next);
-          } else {
-            await store.save(next);
-          }
-          if (_discarded) return false;
-          _current = next;
-          _transportStarted = true;
-          _ownsNewTransport = true;
           return true;
         } catch (_) {
-          _persistenceFailed = true;
           return false;
         }
       });
+
+  Future<bool> _reserveDocumentSessionCreate() => _serializeMutation(() async {
+    final store = _store;
+    if (_discarded ||
+        !_ownsNewTransport ||
+        !_current.isSharedDocumentStaging ||
+        _current.retryBoundary?.createdSessionId != null ||
+        store is! TurnOutboxStore) {
+      return false;
+    }
+    final next = _current.copyWith(
+      updatedAtMs: _nowMs(),
+      state: PreparedTurnState.submitting,
+    );
+    try {
+      await store.reserveDocumentCreate(_current, next);
+      _current = next;
+      return true;
+    } catch (_) {
+      _persistenceFailed = true;
+      return false;
+    }
+  });
+
+  Future<void> _releaseUndispatchedDocumentClaim() =>
+      _serializeMutation(() async {
+        if (_discarded ||
+            _acknowledged ||
+            !_ownsNewTransport ||
+            !(_current.isSharedDocumentStaging ||
+                _current.isUnresolvedSharedDocumentCreate)) {
+          return;
+        }
+        final next = _current.copyWith(
+          updatedAtMs: _nowMs(),
+          state: PreparedTurnState.failedBeforeAcceptance,
+          clearSharedDocumentClaim: true,
+        );
+        try {
+          final store = _store;
+          if (store is TurnOutboxStore) {
+            await store.mutateExisting(_current, next);
+          } else {
+            await store.save(next);
+          }
+          _current = next;
+          _transportStarted = false;
+          _ownsNewTransport = false;
+        } catch (_) {
+          _persistenceFailed = true;
+        }
+      });
+
+  Future<bool> beginTransport(
+    PreparedTurnTransport transport, {
+    bool stageSharedDocuments = false,
+  }) => _serializeMutation(() async {
+    if (_discarded || _current.legacyQueueUnbound) return false;
+    if (_transportStarted) {
+      return _current.queueDashboardBase == null || _ownsNewTransport;
+    }
+    final store = _store;
+    if (stageSharedDocuments &&
+        (_current.queueDashboardBase == null ||
+            store is! TurnOutboxStore ||
+            transport != PreparedTurnTransport.desktop)) {
+      return false;
+    }
+    final random = stageSharedDocuments ? math.Random.secure() : null;
+    final next = _current.copyWith(
+      updatedAtMs: _nowMs(),
+      transport: transport,
+      state: stageSharedDocuments
+          ? PreparedTurnState.prepared
+          : PreparedTurnState.submitting,
+      sharedDocumentClaim: random == null
+          ? null
+          : base64UrlEncode(List<int>.generate(16, (_) => random.nextInt(256))),
+      clearSharedDocumentClaim: !stageSharedDocuments,
+    );
+    try {
+      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+        if (transport != PreparedTurnTransport.desktop) return false;
+        await store.claimSharedHead(_current, next);
+      } else {
+        await store.save(next);
+      }
+      if (_discarded) return false;
+      _current = next;
+      _transportStarted = true;
+      _ownsNewTransport = true;
+      return true;
+    } catch (_) {
+      _persistenceFailed = true;
+      return false;
+    }
+  });
 
   Future<AttachmentDraft?> beginAttachmentUpload(
     String localId, {
@@ -3100,7 +3180,9 @@ class ActiveTurnDelivery {
         final next = _current.copyWith(
           updatedAtMs: _nowMs(),
           transport: PreparedTurnTransport.sharedDesktop,
+          state: PreparedTurnState.submitting,
           sharedPrompt: scope,
+          clearSharedDocumentClaim: true,
         );
         try {
           final store = _store;
@@ -3219,7 +3301,9 @@ class ActiveTurnDelivery {
     if (_discarded || _acknowledged) return;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
-      state: _current.state == PreparedTurnState.failedBeforeAcceptance
+      state:
+          _current.state == PreparedTurnState.failedBeforeAcceptance ||
+              _current.isSharedDocumentStaging
           ? PreparedTurnState.failedBeforeAcceptance
           : _transportStarted
           ? PreparedTurnState.ambiguous
@@ -8501,20 +8585,34 @@ class ActiveChat {
         (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
   }
 
-  Future<bool> canPrepareAttachmentBatch() async {
-    if (sharedAttachmentsUnsupported) return false;
+  Future<bool> canPrepareAttachmentBatch({
+    List<AttachmentDraft> attachments = const [],
+  }) async {
     final gateway = _desktopGateway;
-    if (gateway is! TuiGatewayClient) return true;
+    if (gateway is! TuiGatewayClient) return !sharedAttachmentsUnsupported;
     try {
       await gateway.connect().timeout(_desktopRecoveryAttemptTimeout);
+      final shared = gateway.usesSharedSessionAuthority;
+      final allowed = shared
+          ? attachments.isNotEmpty &&
+                !attachments.any((attachment) => attachment.isImage) &&
+                await gateway.canSubmitSharedDocuments().timeout(
+                  _desktopRecoveryAttemptTimeout,
+                )
+          : !sharedAttachmentsUnsupported;
+      return allowed &&
+          !_disposed &&
+          identical(gateway, _desktopGateway) &&
+          gateway.isConnected &&
+          shared == gateway.usesSharedSessionAuthority &&
+          (!shared || gateway.sharedDashboardBase != null);
     } catch (_) {
       return false;
     }
-    return !_disposed &&
-        identical(gateway, _desktopGateway) &&
-        gateway.isConnected &&
-        !sharedAttachmentsUnsupported;
   }
+
+  int? _preparingSharedDocumentsEpoch;
+  int? _sharedDocumentWireAttemptEpoch;
 
   bool get cannotSendUnsavedVoice {
     final gateway = _desktopGateway;
@@ -13453,6 +13551,16 @@ class ActiveChat {
       _storedSessionProfile = sessionProfile;
       _expireInteractivePromptsForRuntime(_desktopRuntimeSessionId);
       _activeTurnDelivery = delivery;
+      final prepared = delivery?.current;
+      if (prepared != null &&
+          prepared.queued &&
+          prepared.queueDashboardBase != null &&
+          prepared.activeAttachments.isNotEmpty &&
+          prepared.activeAttachments.every((item) => !item.isImage)) {
+        // A reclaimed row can already be marked Desktop before connect().
+        // Publish it as pre-wire before any listener can react to started.
+        _preparingSharedDocumentsEpoch = turnEpoch;
+      }
       lastPrompt = stripBotMentionNote(fullText);
       _lastModel = model;
       _turnProfile = sessionProfile;
@@ -13541,6 +13649,10 @@ class ActiveChat {
     _emit(ActiveChatEvent.started);
     if (rewriteReservation != null) {
       rewriteReservation.transcriptRevision = _transcriptRevision;
+    }
+    if (_preparingSharedDocumentsEpoch == turnEpoch &&
+        !_canRecoverTurn(turnEpoch)) {
+      return _finishTurnDelivery(delivery, false, turnEpoch);
     }
 
     if (!mobileBridgeEnabled &&
@@ -13699,14 +13811,18 @@ class ActiveChat {
 
   Future<bool> _beginTurnTransport(
     int turnEpoch,
-    PreparedTurnTransport transport,
-  ) async {
+    PreparedTurnTransport transport, {
+    bool stageSharedDocuments = false,
+  }) async {
     if (_conversationDeleted || _turnEpoch != turnEpoch || _runTerminal) {
       return false;
     }
     final delivery = _activeTurnDelivery;
     if (delivery == null) return true;
-    final ready = await delivery.beginTransport(transport);
+    final ready = await delivery.beginTransport(
+      transport,
+      stageSharedDocuments: stageSharedDocuments,
+    );
     if (_conversationDeleted || _turnEpoch != turnEpoch || _runTerminal) {
       return false;
     }
@@ -16706,10 +16822,11 @@ class ActiveChat {
     required List<Map<String, dynamic>> history,
     required String legacyModel,
     required DesktopSessionCreateConfig config,
+    String? createdSessionId,
   }) async {
     if (gateway is HermesDesktopSessionLifecycleGateway) {
       final lifecycle = gateway as HermesDesktopSessionLifecycleGateway;
-      final durableId = _desktopStoredSessionId;
+      final durableId = _desktopStoredSessionId ?? createdSessionId;
       final createsNewMobileSession =
           durableId == null &&
           (sessionId.startsWith('mob-') || _desktopStoredSessionKnownMissing);
@@ -16795,6 +16912,15 @@ class ActiveChat {
     int? attemptedSessionEpoch;
     int? attemptedBindEpoch;
     var boundOrAvailabilityResumedForSubmit = false;
+    final activeDelivery = _activeTurnDelivery;
+    final attachmentsForRuntime =
+        activeDelivery?.current.activeAttachments ??
+        nativeAttachments
+            .where((item) => item.uploadState != AttachmentUploadState.removed)
+            .toList(growable: false);
+    TuiGatewayClient? sharedDocumentGateway;
+    bool Function()? documentRouteGuard;
+    var canReleaseDocumentClaim = true;
     ({
       String connectionId,
       String profile,
@@ -16835,28 +16961,128 @@ class ActiveChat {
         );
         return false;
       }
-      // A losing reader must not even create a second remote session for a
-      // provisional draft. The later handoff checks canonical scope again.
+      if (gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          attachmentsForRuntime.isNotEmpty) {
+        if (!queued ||
+            queuedBase == null ||
+            attachmentsForRuntime.any((item) => item.isImage)) {
+          _failRun(
+            'This attachment batch cannot be sent through Shared Gateway.',
+          );
+          return false;
+        }
+        sharedDocumentGateway = gateway;
+        _preparingSharedDocumentsEpoch = turnEpoch;
+        final socketGuard = gateway.captureSharedDocumentDispatchGuard(null);
+        final queueGeneration = _queueGeneration;
+        bool canUseRoute() =>
+            socketGuard?.call() == true &&
+            _canRecoverTurn(turnEpoch) &&
+            !_conversationDeleted &&
+            !_queueAdmissionFrozen &&
+            activeDelivery?.discarded == false &&
+            identical(_activeTurnDelivery, activeDelivery) &&
+            identical(_desktopGateway, gateway) &&
+            _queueGeneration == queueGeneration &&
+            gateway.sharedDashboardBase == queuedBase;
+        documentRouteGuard = canUseRoute;
+        if (!await gateway.canSubmitSharedDocuments().timeout(
+              _desktopRecoveryAttemptTimeout,
+            ) ||
+            !canUseRoute()) {
+          throw const TuiGatewayRpcError(
+            'file.attach',
+            'Shared Gateway document staging is unavailable',
+          );
+        }
+        for (final item in attachmentsForRuntime) {
+          if (item.localPath.isEmpty || !await File(item.localPath).exists()) {
+            _failRun('Could not read a local attachment.');
+            return false;
+          }
+        }
+        if (!_canRecoverTurn(turnEpoch)) return false;
+        if (_desktopRuntimeSessionId == null &&
+            _desktopStoredSessionId == null &&
+            activeDelivery?.current.retryBoundary?.createdSessionId == null &&
+            (sessionId.startsWith('mob-') ||
+                _desktopStoredSessionKnownMissing)) {
+          activeDelivery?.stageRetryBoundary(
+            const PreparedTurnRetryBoundary.knownMissing(),
+          );
+        }
+      }
+      // Staging can be reclaimed before any prompt write. A reader that loses
+      // its attempt cannot reserve a create or hand the prompt to the socket.
       if (queuedBase != null &&
           !await _beginTurnTransport(
             turnEpoch,
             PreparedTurnTransport.desktop,
+            stageSharedDocuments: sharedDocumentGateway != null,
           )) {
+        return false;
+      }
+      if (documentRouteGuard?.call() == false) {
+        if (_canRecoverTurn(turnEpoch)) {
+          _failRun(
+            'Shared Gateway changed before the documents could be sent.',
+          );
+        }
         return false;
       }
       var runtimeId = _desktopRuntimeSessionId;
       if (runtimeId == null) {
+        final firstCreatedId = sharedDocumentGateway == null
+            ? null
+            : activeDelivery?.current.retryBoundary?.createdSessionId;
         final draftSource = serverSessionId;
         final draftSessionEpoch = _desktopSessionEpoch;
         final draftBindEpoch = _desktopBindEpoch;
         final draftWasUnbound = _desktopStoredSessionId == null;
-        final binding = await _bindDesktopSessionForFirstSubmit(
-          gateway,
-          profile: profile,
-          history: history,
-          legacyModel: model,
-          config: sessionConfig,
-        );
+        final routeGuard = documentRouteGuard;
+        final mustCreateDocumentSession =
+            sharedDocumentGateway != null &&
+            draftWasUnbound &&
+            firstCreatedId == null &&
+            (sessionId.startsWith('mob-') || _desktopStoredSessionKnownMissing);
+        if (mustCreateDocumentSession) {
+          // Persist the exact attempt before the non-idempotent create. A lost
+          // response cannot be recovered by creating another session.
+          if (activeDelivery == null ||
+              !await activeDelivery._reserveDocumentSessionCreate()) {
+            throw StateError('Could not reserve the Shared Gateway session');
+          }
+          if (routeGuard?.call() != true ||
+              draftSessionEpoch != _desktopSessionEpoch ||
+              draftBindEpoch != _desktopBindEpoch) {
+            return false;
+          }
+          canReleaseDocumentClaim = false;
+        }
+        Future<DesktopSessionBinding> bind() =>
+            _bindDesktopSessionForFirstSubmit(
+              gateway,
+              profile: profile,
+              history: history,
+              legacyModel: model,
+              config: sessionConfig,
+              createdSessionId: firstCreatedId,
+            );
+        final DesktopSessionBinding binding;
+        try {
+          binding = routeGuard == null
+              ? await bind()
+              : await TuiGatewayClient.withCompressionAuthorization(
+                  routeGuard,
+                  bind,
+                );
+        } on TuiGatewayRpcError catch (error) {
+          if (error.origin == CompressionFailureOrigin.localPreflight) {
+            canReleaseDocumentClaim = true;
+          }
+          rethrow;
+        }
         runtimeId = binding.runtimeSessionId;
         if (binding.created &&
             _canRecoverTurn(turnEpoch) &&
@@ -16881,9 +17107,19 @@ class ActiveChat {
           // A5: la clave creada tiene que sobrevivir a process death ANTES de
           // prompt.submit; sin ella un 404 del id provisional no prueba nada.
           final createdKey = binding.storedSessionId;
-          final creatingDelivery = _activeTurnDelivery;
+          final creatingDelivery = sharedDocumentGateway != null
+              ? activeDelivery
+              : _activeTurnDelivery;
           if (createdKey.isNotEmpty && creatingDelivery != null) {
-            await creatingDelivery.recordCreatedSession(createdKey);
+            final recorded = await creatingDelivery.recordCreatedSession(
+              createdKey,
+            );
+            if (sharedDocumentGateway != null) {
+              if (!recorded) {
+                throw StateError('Could not save the Shared Gateway session');
+              }
+              canReleaseDocumentClaim = true;
+            }
           }
           _stagedFirstSubmitConfig = const DesktopSessionCreateConfig();
           if (_activeTurnTranscriptBoundaryEpoch == turnEpoch &&
@@ -16901,6 +17137,12 @@ class ActiveChat {
               _activeTurnTranscriptBoundarySessionId = binding.storedSessionId;
             }
           }
+        }
+        if (sharedDocumentGateway != null &&
+            (!_canRecoverTurn(turnEpoch) ||
+                draftSessionEpoch != _desktopSessionEpoch ||
+                draftBindEpoch != _desktopBindEpoch)) {
+          return false;
         }
         _desktopStoredSessionId = binding.storedSessionId;
         _desktopStoredSessionKnownMissing = false;
@@ -16940,25 +17182,19 @@ class ActiveChat {
         );
       }
       captureRuntimeAttempt(runtimeId);
-      _usingDesktopGateway = true;
+      _usingDesktopGateway = sharedDocumentGateway == null;
       currentRunId = null;
       state = ChatPipelineState.waiting;
       await _onForegroundKeepAlive?.call();
       _emit(ActiveChatEvent.connected);
-      _armActivityWatchdog();
+      if (sharedDocumentGateway == null) _armActivityWatchdog();
       final annotatedText = desktopText ?? fullText;
       final mentionAnnotation = botMentionNote(annotatedText);
       var promptText = stripBotMentionNote(annotatedText);
       final attachedImagePaths = <String>[];
       final legacyFileRefs = <String>[];
       final delivery = _activeTurnDelivery;
-      final attachmentsForRuntime =
-          delivery?.current.activeAttachments ??
-          nativeAttachments
-              .where(
-                (item) => item.uploadState != AttachmentUploadState.removed,
-              )
-              .toList(growable: false);
+      bool Function()? sharedDocumentGuard;
       if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
         // Queue admission can commit before a user row exists. A missing row
         // cannot authorize a retry or release a successor after process death.
@@ -16969,14 +17205,53 @@ class ActiveChat {
             const PreparedTurnRetryBoundary.unknown(),
           );
         }
-        if (attachmentsForRuntime.isNotEmpty) {
-          throw const TuiGatewayRpcError(
-            'file.attach',
-            'Shared Gateway attachments are not supported by this client',
-          );
-        }
       }
-      if (attachmentsForRuntime.isNotEmpty) {
+      final documentGateway = sharedDocumentGateway;
+      if (documentGateway != null) {
+        final boundRuntime = runtimeId;
+        final bindEpoch = _desktopBindEpoch;
+        final sessionEpoch = _desktopSessionEpoch;
+        final socketGuard = documentGateway.captureSharedDocumentDispatchGuard(
+          boundRuntime,
+        );
+        final queuedProfile = activeDelivery?.current.queueProfileId;
+        bool canStageOrSubmit() =>
+            documentRouteGuard?.call() == true &&
+            socketGuard?.call() == true &&
+            (queuedProfile == null ||
+                documentGateway.sharedProfileForSession(boundRuntime) ==
+                    queuedProfile) &&
+            _desktopRuntimeSessionId == boundRuntime &&
+            _desktopBindEpoch == bindEpoch &&
+            _desktopSessionEpoch == sessionEpoch;
+        sharedDocumentGuard = canStageOrSubmit;
+        const stagingError = TuiGatewayRpcError(
+          'file.attach',
+          'Could not attach the complete document batch to this chat.',
+        );
+        final refs = <String>[];
+        for (final attachment in attachmentsForRuntime) {
+          if (!canStageOrSubmit()) throw stagingError;
+          final result = await documentGateway.attachSharedDocument(
+            boundRuntime,
+            attachment,
+            canDispatch: canStageOrSubmit,
+          );
+          final ref = result.refText;
+          if (!canStageOrSubmit() ||
+              ref == null ||
+              !ref.startsWith('@file:') ||
+              ref.length <= 6 ||
+              ref.contains(RegExp(r'[\r\n\x00]'))) {
+            throw stagingError;
+          }
+          refs.add(ref);
+        }
+        // These references belong only to this wire attempt, not to the draft.
+        promptText = '$promptText\n\n${refs.join('\n')}'.trim();
+        _usingDesktopGateway = true;
+        _armActivityWatchdog();
+      } else if (attachmentsForRuntime.isNotEmpty) {
         final String attachmentRuntimeId = runtimeId;
         final HermesDesktopAttachmentGateway? attachmentGateway =
             gateway is HermesDesktopAttachmentGateway
@@ -17399,14 +17674,21 @@ class ActiveChat {
                       .submitQueuedPrompt(targetRuntimeId, promptText)
                 : gateway.submitPrompt(targetRuntimeId, promptText);
             if (gateway is TuiGatewayClient && delivery != null) {
+              final documentGuard = sharedDocumentGuard;
               final bindEpoch = _desktopBindEpoch;
               final sessionEpoch = _desktopSessionEpoch;
               final queueGeneration = _queueGeneration;
               await TuiGatewayClient.withSharedSubmissionIdentity(
                 delivery.current.clientTurnId,
-                send,
+                documentGuard == null
+                    ? send
+                    : () => TuiGatewayClient.withCompressionAuthorization(
+                        documentGuard,
+                        send,
+                      ),
                 beforeSubmit: (scope) async {
-                  if (!await delivery.prepareSharedSubmission(scope)) {
+                  if (documentGuard?.call() == false ||
+                      !await delivery.prepareSharedSubmission(scope)) {
                     return false;
                   }
                   _retainSharedDelivery(delivery);
@@ -17416,6 +17698,7 @@ class ActiveChat {
                 // with no yield before its write. Stop does not prove anything
                 // once the frame might have crossed the socket.
                 canDispatch: () =>
+                    documentGuard?.call() != false &&
                     _canRecoverTurn(turnEpoch) &&
                     !_conversationDeleted &&
                     !_queueAdmissionFrozen &&
@@ -17426,6 +17709,9 @@ class ActiveChat {
                     _desktopBindEpoch == bindEpoch &&
                     _desktopSessionEpoch == sessionEpoch &&
                     _queueGeneration == queueGeneration,
+                onWireAttempt: documentGuard == null
+                    ? null
+                    : () => _sharedDocumentWireAttemptEpoch = turnEpoch,
                 onNotDispatched: () async {
                   if (!await delivery.rejectUndispatchedSharedSubmission()) {
                     return;
@@ -17637,8 +17923,17 @@ class ActiveChat {
       } else {
         debugPrint('[active-chat] Desktop turn failed (${error.runtimeType})');
       }
+      final unresolvedDocumentCreate =
+          !canReleaseDocumentClaim &&
+          activeDelivery?.current.isUnresolvedSharedDocumentCreate == true;
       final rejectedBeforeAcceptance =
-          activeChatPromptWasRejectedBeforeAcceptance(error);
+          !unresolvedDocumentCreate &&
+          (activeChatPromptWasRejectedBeforeAcceptance(error) ||
+              (sharedDocumentGateway != null &&
+                  activeDelivery?.current.isUnsettledSharedDelivery != true));
+      if (unresolvedDocumentCreate) {
+        _retainSharedDelivery(activeDelivery!);
+      }
       if (idempotentSubmission && !rejectedBeforeAcceptance) {
         // Anunciada pero incompatible (method-not-found, eco/payload inválido o
         // timeout): se invalida durante esta generación. No hay fallback porque
@@ -17647,7 +17942,9 @@ class ActiveChat {
       }
       if (rejectedBeforeAcceptance) {
         _rejectedSubmissionEpoch = turnEpoch;
-        await _activeTurnDelivery?.markRejectedBeforeAcceptance();
+        if (sharedDocumentGateway == null) {
+          await _activeTurnDelivery?.markRejectedBeforeAcceptance();
+        }
       }
       if (!failureStillCurrent()) return false;
       final ownershipConflict =
@@ -17670,7 +17967,9 @@ class ActiveChat {
       _retireDesktopRuntime();
       // Solo degradamos antes de entregar el prompt. Después podría estar
       // ejecutándose pese a un timeout de respuesta y repetirlo sería peor.
-      if (!submissionAttempted && sessionConfig.allowTransportFallback) {
+      if (!submissionAttempted &&
+          sharedDocumentGateway == null &&
+          sessionConfig.allowTransportFallback) {
         return fallback();
       } else {
         if (submissionAttempted &&
@@ -17686,12 +17985,27 @@ class ActiveChat {
           return false;
         }
         _failRun(
-          activeChatPromptFailureUiMessage(
-            error,
-            languageCode: _desktopLanguageCode,
-          ),
+          unresolvedDocumentCreate
+              ? 'Shared Gateway session creation is unconfirmed. Follow-ups stay on this device.'
+              : sharedDocumentGateway != null &&
+                    error is TuiGatewayRpcError &&
+                    error.method == 'file.attach'
+              ? 'Could not attach the complete document batch. Your message is still queued.'
+              : activeChatPromptFailureUiMessage(
+                  error,
+                  languageCode: _desktopLanguageCode,
+                ),
         );
         return false;
+      }
+    } finally {
+      if (sharedDocumentGateway != null) {
+        if (canReleaseDocumentClaim) {
+          await activeDelivery?._releaseUndispatchedDocumentClaim();
+        }
+        if (_preparingSharedDocumentsEpoch == turnEpoch) {
+          _preparingSharedDocumentsEpoch = null;
+        }
       }
     }
   }
@@ -19118,6 +19432,15 @@ class ActiveChat {
       return routeRecords;
     }
     for (final turn in routeRecords) {
+      final stagedAlias = turn.retryBoundary?.createdSessionId;
+      if (turn.isSharedDocumentStaging &&
+          turn.sessionId == sessionId &&
+          _ownsOutboxTurn(turn) &&
+          turn.queueDashboardBase == dashboardBase &&
+          stagedAlias != null &&
+          stagedAlias != sessionId) {
+        bindings.add(stagedAlias);
+      }
       final scope = turn.sharedPrompt;
       if (turn.isUnsettledSharedDelivery &&
           turn.sessionId == sessionId &&
@@ -22268,11 +22591,21 @@ class ActiveChat {
   }
 
   Future<bool> enqueuePreparedTurn(ActiveTurnDelivery delivery) async {
-    if (_queueAdmissionFrozen ||
-        mutationsBlockedByOwnershipConflict ||
-        (delivery.current.activeAttachments.isNotEmpty &&
-            (sharedAttachmentsUnsupported ||
-                delivery.current.queueDashboardBase != null))) {
+    final admissionGeneration = _queueGeneration;
+    final parkGeneration = _queueParkGeneration;
+    if (_queueAdmissionFrozen || mutationsBlockedByOwnershipConflict) {
+      return false;
+    }
+    final attachments = delivery.current.activeAttachments;
+    if (attachments.isNotEmpty &&
+        (!await canPrepareAttachmentBatch(attachments: attachments) ||
+            _disposed ||
+            _queueAdmissionFrozen ||
+            mutationsBlockedByOwnershipConflict ||
+            admissionGeneration != _queueGeneration ||
+            parkGeneration != _queueParkGeneration ||
+            (delivery.current.queueDashboardBase != null &&
+                !usesSharedQueueForComposer))) {
       return false;
     }
     final id = delivery.current.clientTurnId;
@@ -23312,8 +23645,10 @@ class ActiveChat {
             _emit(ActiveChatEvent.queueChanged);
             return;
           }
-          if (jsonEncode(row.toJson()..remove('retry_boundary')) !=
-              jsonEncode(turn.toJson()..remove('retry_boundary'))) {
+          if (row.retryBoundary?.createdSessionId !=
+                  turn.retryBoundary?.createdSessionId ||
+              jsonEncode(row.toJson()..remove('retry_boundary')) !=
+                  jsonEncode(turn.toJson()..remove('retry_boundary'))) {
             final replacement = _PreparedTurnOwner(
               delivery: ActiveTurnDelivery(prepared: row, store: store),
               queueOrder: row.queueOrder ?? next.queueOrder,
@@ -26952,7 +27287,11 @@ class ActiveChat {
     final cancelGateway = stop.gateway;
     final usesExactDesktopRuntime =
         cancelRuntimeId != null && cancelGateway != null;
+    final preparingDocuments =
+        _preparingSharedDocumentsEpoch == cancelEpoch &&
+        _sharedDocumentWireAttemptEpoch != cancelEpoch;
     final hasDesktopStopTarget =
+        !preparingDocuments &&
         cancelGateway != null &&
         ((stop.affectsLiveTurn && _usingDesktopGateway) ||
             _activeTurnDelivery?.current.transport ==
@@ -27044,7 +27383,7 @@ class ActiveChat {
       stop,
       _StopTransitionState.confirmed,
       StopConfirmationState.confirmed,
-      requestServerStop: !hasDesktopStopTarget,
+      requestServerStop: !hasDesktopStopTarget && !preparingDocuments,
     );
   }
 

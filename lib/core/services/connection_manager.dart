@@ -172,7 +172,8 @@ class ConnectionManager {
         }
         await _dashboardAccessTail;
         if (expectedRevision != null &&
-            connectionRevisionFor(save.connection.id).value != expectedRevision) {
+            connectionRevisionFor(save.connection.id).value !=
+                expectedRevision) {
           throw StateError('Connection changed before pairing was saved');
         }
         try {
@@ -1031,7 +1032,8 @@ class ConnectionManager {
       if (password != null && password.isNotEmpty) 'pass': password,
     };
     if (edits.isEmpty) return Future<void>.value();
-    if (connId == pendingPairingId || (_pairingBusy && _pendingPairing == null)) {
+    if (connId == pendingPairingId ||
+        (_pairingBusy && _pendingPairing == null)) {
       return Future<void>.error(StateError('Pairing save pending'));
     }
     // Fence pending authenticated writes synchronously, before queueing any
@@ -3778,6 +3780,37 @@ class DashboardClient {
     return _decodeMapResponse(res);
   }
 
+  Future<Map<String, String>> stageChatDocument({
+    required String filePath,
+    required String filename,
+    String? profile,
+    required bool Function() canDispatch,
+  }) async {
+    if (!canDispatch()) throw StateError('Document upload was cancelled');
+    if (await File(filePath).length() > 16 * 1024 * 1024) {
+      throw StateError('Documents are limited to 16 MiB');
+    }
+    final response = await apiPostMultipartFile(
+      'chat/file-upload',
+      fieldName: 'file',
+      filePath: filePath,
+      filename: filename,
+      query: {'profile': ?profile},
+      canDispatch: canDispatch,
+    );
+    final staged = response['staged_upload'];
+    const keys = ['install_id', 'profile_home', 'path'];
+    if (response['ok'] != true ||
+        staged is! Map ||
+        keys.any(
+          (key) =>
+              staged[key] is! String || (staged[key] as String).trim().isEmpty,
+        )) {
+      throw const FormatException('Hermes did not return a document receipt');
+    }
+    return {for (final key in keys) key: staged[key] as String};
+  }
+
   /// Envía un único fichero mediante multipart conservando exactamente la
   /// misma autenticación, cookies rotatorias y reintento 401 que el resto del
   /// Dashboard. El caller decide y valida el límite de dominio antes de red.
@@ -3787,14 +3820,27 @@ class DashboardClient {
     required String filePath,
     required String filename,
     Map<String, String> fields = const {},
+    Map<String, String> query = const {},
+    bool Function()? canDispatch,
     bool retried = false,
     Duration timeout = const Duration(minutes: 2),
   }) async {
+    void ensureCurrent() {
+      _requireOpen();
+      if (canDispatch?.call() == false) {
+        throw StateError('Document upload was cancelled');
+      }
+    }
+
+    ensureCurrent();
     final authHeaders = await _authHeaders();
+    ensureCurrent();
+    final uri = Uri.parse('$_baseUrl/api/$endpoint');
     final request = http.MultipartRequest(
       'POST',
-      Uri.parse('$_baseUrl/api/$endpoint'),
+      query.isEmpty ? uri : uri.replace(queryParameters: query),
     );
+    if (canDispatch != null) request.followRedirects = false;
     request.headers.addAll({
       for (final entry in authHeaders.entries)
         if (entry.key.toLowerCase() != 'content-type') entry.key: entry.value,
@@ -3807,7 +3853,12 @@ class DashboardClient {
         filename: filename,
       ),
     );
+    ensureCurrent();
     final streamed = await _http.send(request).timeout(timeout);
+    if (canDispatch?.call() == false) {
+      await _cancelResponseStream(streamed.stream);
+      ensureCurrent();
+    }
     final responseMetadata = http.Response(
       '',
       streamed.statusCode,
@@ -3827,6 +3878,8 @@ class DashboardClient {
           filePath: filePath,
           filename: filename,
           fields: fields,
+          query: query,
+          canDispatch: canDispatch,
           retried: nextRetried,
           timeout: timeout,
         );
@@ -4918,8 +4971,10 @@ class DashboardClient {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
+  bool get hasCurrentAuthority => !_closed && _poolRevision?.isCurrent != false;
+
   void _requireOpen() {
-    if (_closed || _poolRevision?.isCurrent == false) {
+    if (!hasCurrentAuthority) {
       throw http.ClientException('Dashboard client is closed');
     }
   }

@@ -7345,7 +7345,8 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return true;
     }
-    if (attachments.isNotEmpty && !await _chat.canPrepareAttachmentBatch()) {
+    if (attachments.isNotEmpty &&
+        !await _chat.canPrepareAttachmentBatch(attachments: attachments)) {
       if (mounted) _showAttachmentDeliveryUnavailable();
       return false;
     }
