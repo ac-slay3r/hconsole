@@ -7930,6 +7930,7 @@ class ActiveChat {
     if (state == ChatTransportState.connected &&
         !isStreaming &&
         hasUnconfirmedSharedDelivery) {
+      _resetSharedReceiptPollBudget();
       unawaited(_recoverSavedSharedAdmissions());
     }
   }
@@ -19777,14 +19778,14 @@ class ActiveChat {
           identical(_desktopGateway, gateway) &&
           identical(_unresolvedSharedAdmissions[key], delivery) &&
           _ownsOutboxTurn(turn);
+      bool exactScope() =>
+          stillCurrent() &&
+          scope != null &&
+          scope.submissionId == turn.clientTurnId &&
+          scope.sessionId == serverSessionId;
       try {
         if (gateway is! TuiGatewayClient || !stillCurrent()) return turn;
         if (turn.isUnsettledLegacyDesktopDelivery) return turn;
-        bool exactScope() =>
-            stillCurrent() &&
-            scope != null &&
-            scope.submissionId == turn.clientTurnId &&
-            scope.sessionId == serverSessionId;
         if (scope == null || scope.admissionId == null || !exactScope()) {
           return turn;
         }
@@ -19795,12 +19796,19 @@ class ActiveChat {
           return turn;
         }
         if (receipt?.status != 'terminal') return turn;
-        if (!await delivery._retireAfterProof()) return turn;
+        if (!await delivery._retireAfterProof()) {
+          if (exactScope() && delivery.persistenceFailed) {
+            _scheduleSharedReceiptPoll(key, delivery);
+          }
+          return turn;
+        }
         if (exactScope()) _releaseSharedDeliveryFence(key, delivery);
         return delivery.current;
       } catch (error) {
         if (stillCurrent() && _isDashboardAuthRequired(error)) {
           _publishDashboardAuthRequired(true);
+        } else if (exactScope() && _isTransientSharedReceiptFailure(error)) {
+          _scheduleSharedReceiptPoll(key, delivery);
         }
         return turn;
       } finally {
@@ -19808,6 +19816,18 @@ class ActiveChat {
       }
     });
   }
+
+  static bool _isTransientSharedReceiptFailure(Object error) =>
+      error is TimeoutException ||
+      error is SocketException ||
+      error is WebSocketChannelException ||
+      (error is TuiGatewayRpcError &&
+          (error.failureKind != null ||
+              (const {
+                    'prompt.receipt',
+                    'runtime.describe',
+                  }.contains(error.method) &&
+                  const {-32603, 5001}.contains(error.code))));
 
   void _scheduleSharedReceiptPoll(String key, ActiveTurnDelivery delivery) {
     final attempt = _sharedReceiptPollAttempts[key] ?? 0;
@@ -19872,6 +19892,13 @@ class ActiveChat {
         !isStreaming &&
         queuedEntries.isNotEmpty) {
       unawaited(_drainQueue());
+    }
+  }
+
+  void _resetSharedReceiptPollBudget() {
+    for (final key in _unresolvedSharedAdmissions.keys) {
+      _sharedReceiptPolls.remove(key)?.cancel();
+      _sharedReceiptPollAttempts.remove(key);
     }
   }
 
@@ -19977,6 +20004,9 @@ class ActiveChat {
     if (active != null && active.current.isUnsettledSharedDelivery) {
       _retainSharedDelivery(active);
       _failRun(_sharedDeliveryWarning);
+      if (_hasSharedStatusLookup(active)) {
+        _scheduleSharedReceiptPoll(active.current.storageId, active);
+      }
       return;
     }
     _deliveryUnresolved = true;
@@ -26573,7 +26603,10 @@ class ActiveChat {
       return;
     }
     // Avisa del problema si la app está en 2º plano (no molesta en primer plano).
-    if (_shouldNotifyReplies && _notifications != null) {
+    if (_shouldNotifyReplies &&
+        _notifications != null &&
+        error != _sharedDeliveryWarning &&
+        error != _sharedCreationWarning) {
       unawaited(
         _deliverTerminalNotification(
           () => _notifications.replyFailed(
@@ -28130,9 +28163,16 @@ class ActiveChat {
   /// `sessions.changed`. Incluso un tail assistant ya final puede haber quedado
   /// obsoleto por un turno creado en Desktop. Las llamadas concurrentes
   /// comparten una única lectura; un stream vivo conserva siempre la autoridad.
-  Future<bool> reconcileAfterResume() {
+  Future<bool> reconcileAfterResume() => _reconcileDurableState();
+
+  Future<bool> _reconcileDurableState({bool appResumed = false}) {
     requestImmediateTransportRecovery();
     if (_runtimeReleaseInFlight) return Future<bool>.value(false);
+    if (appResumed && !_disposed && !isStreaming) {
+      // Refresh the budget even if an explicit check is already in flight.
+      // Its exact-scope receipt read stays single-flight.
+      _resetSharedReceiptPollBudget();
+    }
     final existing = _resumeReconcileFlight;
     if (existing != null) return existing;
     late final Future<bool> flight;
@@ -28147,7 +28187,9 @@ class ActiveChat {
 
   Future<bool> _reconcileAfterResumeOnce() async {
     if (_disposed || isStreaming) return false;
-    if (hasUnconfirmedSharedDelivery) return _recoverSavedSharedAdmissions();
+    if (hasUnconfirmedSharedDelivery) {
+      return _recoverSavedSharedAdmissions();
+    }
     final expectedUsers = _messages.where(isRealUserTurn).length;
     Map<String, dynamic>? latestVisibleUser;
     for (final message in _messages) {
@@ -29682,7 +29724,7 @@ class ActiveChatService {
     try {
       for (final chat in chats) {
         try {
-          await chat.reconcileAfterResume();
+          await chat._reconcileDurableState(appResumed: true);
         } finally {
           chat._releaseResumeReconciliation();
           reserved.remove(chat);
@@ -29730,7 +29772,12 @@ class ActiveChatService {
       }
       match = chat;
     }
-    return match?.reconcileAfterResume() ?? Future<bool>.value(false);
+    // A transcript invalidation is not a receipt or a recovery signal. Leave
+    // an unresolved Shared admission to its own bounded receipt polling.
+    if (match == null || match.hasUnconfirmedSharedDelivery) {
+      return Future<bool>.value(false);
+    }
+    return match.reconcileAfterResume();
   }
 
   Future<void> suspendIdleConnections() async {

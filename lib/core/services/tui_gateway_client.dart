@@ -1568,11 +1568,14 @@ class TuiGatewayClient
     final proof = _sessionAuthorityProof ??= _describeSharedAuthority();
     try {
       await proof;
-    } catch (_) {
+    } catch (error) {
       if (identical(_sessionAuthorityProof, proof)) {
         _sessionAuthorityProof = null;
       }
-      return null;
+      // Missing capability is not retryable. A failed read is different:
+      // preserve its transport/RPC type for the caller's bounded recovery.
+      if (error is FormatException) return null;
+      rethrow;
     }
     if (generation != _socketGeneration || !usesSharedSessionAuthority) {
       return null;

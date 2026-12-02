@@ -17129,7 +17129,7 @@ void main() {
       }
 
       final checkStatus = find.widgetWithText(TextButton, 'Check status');
-      final warning = find.text('Delivery unconfirmed');
+      final warning = find.text('Waiting for Hermes to confirm the run ended');
       await pumpUntil(() => receipts.isNotEmpty, 'automatic receipt read');
       // Join the initial reconciliation to ensure the mismatched terminal has
       // been rejected before the user starts the next read.
@@ -17145,6 +17145,7 @@ void main() {
       expect(receipts, hasLength(1));
       expect(canonicalHistoryStarted, isTrue);
       expect(find.text(reply), findsOneWidget);
+      expect(find.textContaining('Delivery unconfirmed'), findsNothing);
       expect(warning, findsOneWidget);
       expect(checkStatus, findsOneWidget);
       expect(chat.deliveryBlocksDispatch, isTrue);
@@ -17250,10 +17251,7 @@ void main() {
       reason: 'stale status must not submit a second prompt',
     );
     expect(retry, findsNothing);
-    expect(
-      find.textContaining('No receipt is available to check.'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('Delivery unconfirmed'), findsNothing);
     expect(attempts, 0);
   });
 
@@ -18626,7 +18624,10 @@ void main() {
         tester.widget<TextField>(field).controller?.text,
         'A different draft',
       );
-      expect(find.text('Delivery unconfirmed'), findsOneWidget);
+      expect(
+        find.text('Couldn’t confirm Hermes received the message'),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('attachment-card-shared-follow-up-file')),
         findsOneWidget,
@@ -26050,7 +26051,7 @@ void main() {
       find.text(
         'Mensaje en cola: se enviará como siguiente turno cuando Hermes termine.',
       ),
-      findsOneWidget,
+      findsNothing,
     );
     final queueToggle = find.byKey(const ValueKey('chat-queue-toggle'));
     expect(queueToggle, findsOneWidget);
