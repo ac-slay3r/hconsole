@@ -8657,6 +8657,53 @@ class ActiveChat {
   final _sharedReceiptPolls = <String, Timer>{};
   final _sharedReceiptPollAttempts = <String, int>{};
 
+  static const _sharedDeliveryWarning =
+      'Delivery unconfirmed. Follow-ups stay on this device.';
+  static const _sharedCreationWarning =
+      'Shared Gateway session creation is unconfirmed. Follow-ups stay on this device.';
+
+  static bool isSharedDeliveryWarning(Map<String, dynamic> message) =>
+      message['role'] == 'assistant_error' &&
+      (message['content'] == _sharedDeliveryWarning ||
+          message['content'] == _sharedCreationWarning);
+
+  bool _hasSharedStatusLookup(ActiveTurnDelivery delivery) =>
+      delivery.current.sharedPrompt?.admissionId != null;
+
+  /// Binds a rendered warning to its original outbox entry without exposing
+  /// internal transcript identifiers through the public message projection.
+  Future<void> Function()? sharedWarningStatusAction(Map<String, dynamic> row) {
+    if (!isSharedDeliveryWarning(row)) return null;
+    for (final entry in _publicMessageByInternalIdentity.entries) {
+      if (!identical(entry.value, row)) continue;
+      final clientTurnId = entry.key['_clientTurnId'];
+      if (clientTurnId is! String || clientTurnId.isEmpty) return null;
+      final candidates = _unresolvedSharedAdmissions.values.where(
+        (delivery) => delivery.current.clientTurnId == clientTurnId,
+      );
+      if (candidates.length != 1) return null;
+      final delivery = candidates.single;
+      if (!_hasSharedStatusLookup(delivery)) return null;
+      return () async {
+        if (!identical(
+          _unresolvedSharedAdmissions[delivery.current.storageId],
+          delivery,
+        )) {
+          return;
+        }
+        await _recoverSavedSharedAdmission(delivery);
+      };
+    }
+    return null;
+  }
+
+  bool get canCheckUnconfirmedSharedDelivery =>
+      _unresolvedSharedAdmissions.values.any(_hasSharedStatusLookup);
+
+  Future<void> checkUnconfirmedSharedDelivery() async {
+    await _recoverSavedSharedAdmissions();
+  }
+
   bool get hasUnconfirmedSharedDelivery =>
       _unresolvedSharedAdmissions.isNotEmpty;
 
@@ -18197,7 +18244,7 @@ class ActiveChat {
         }
         _failRun(
           unresolvedDocumentCreate
-              ? 'Shared Gateway session creation is unconfirmed. Follow-ups stay on this device.'
+              ? _sharedCreationWarning
               : sharedDocumentGateway != null &&
                     error is TuiGatewayRpcError &&
                     error.method == 'file.attach'
@@ -19806,6 +19853,18 @@ class ActiveChat {
       if (_blockedPreparedTurnId == id) _blockedPreparedTurnId = null;
       _clearQueuedRetryState(id);
     }
+    final withoutWarning = _messages
+        .where(
+          (message) =>
+              !isSharedDeliveryWarning(message) ||
+              message['_clientTurnId'] != id,
+        )
+        .toList();
+    if (withoutWarning.length != _messages.length) {
+      _messages = withoutWarning;
+    }
+    // The warning is a local projection. A receipt is not a transcript load;
+    // publishing messagesHydrated here could replace a valid saved preview.
     _emit(ActiveChatEvent.queueChanged);
     // The observer releases only its own fence. The durable winner owns the
     // automatic FIFO wakeup for this settlement.
@@ -19917,7 +19976,7 @@ class ActiveChat {
     final active = _activeTurnDelivery;
     if (active != null && active.current.isUnsettledSharedDelivery) {
       _retainSharedDelivery(active);
-      _failRun('Delivery unconfirmed. Follow-ups stay on this device.');
+      _failRun(_sharedDeliveryWarning);
       return;
     }
     _deliveryUnresolved = true;

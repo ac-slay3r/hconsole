@@ -2045,6 +2045,21 @@ SavedConnection _remoteConn([
   dashboardUrl: 'http://127.0.0.1:9119',
 );
 
+class _SharedRecoveryDashboard extends DashboardClient {
+  _SharedRecoveryDashboard(int port)
+    : super(host: '127.0.0.1', port: port, manualToken: 'unused');
+
+  @override
+  Future<DashboardWebSocketAuth> webSocketAuth() async =>
+      const DashboardWebSocketAuth(
+        queryName: 'ticket',
+        credential: 'fixture-ticket',
+      );
+}
+
+// Use real dart:io only for the fixture's TuiGatewayClient handshake.
+class _SharedRecoverySocketOverrides extends HttpOverrides {}
+
 Session _session() => Session(
   id: 'sess-test',
   title: 'Conversación de prueba',
@@ -16932,6 +16947,314 @@ void main() {
     expect(find.text('respuesta durable final'), findsOneWidget);
     expect(find.byType(ErrorWidget), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Shared Gateway Check status preserves the reply and never resubmits',
+    (tester) async {
+      const sessionId = 'shared-recovery-session';
+      const submissionId = 'saved-submission';
+      const admissionId = 'saved-admission';
+      const reply = 'Recovered reply from the saved preview';
+      mockCompanionStorage();
+      final receipts = <Map<String, dynamic>>[];
+      final submits = <Map<String, dynamic>>[];
+      final releaseMismatchedReceipt = Completer<void>();
+      final releaseExactReceipt = Completer<void>();
+      final releaseTerminalWrite = Completer<void>();
+      final terminalWrite = Completer<void>();
+      final canonicalHistory = Completer<List<Map<String, dynamic>>>();
+      var canonicalHistoryStarted = false;
+      final sockets = <WebSocket>[];
+      final server = (await tester.runAsync(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) async {
+          final socket = await WebSocketTransformer.upgrade(request);
+          sockets.add(socket);
+          socket.add(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'method': 'event',
+              'params': {
+                'type': 'gateway.ready',
+                'payload': {
+                  'session_authority': true,
+                  'replay_epoch': 'fixture',
+                },
+              },
+            }),
+          );
+          // Do not send a live message.complete, even after the preview renders.
+          await for (final raw in socket) {
+            final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+            final method = frame['method'];
+            final params = frame['params'] as Map<String, dynamic>;
+            if (method == 'prompt.submit') submits.add(params);
+            final exact = method == 'prompt.receipt' && receipts.isNotEmpty;
+            if (method == 'prompt.receipt') {
+              receipts.add(params);
+              await (exact ? releaseExactReceipt : releaseMismatchedReceipt)
+                  .future;
+            }
+            socket.add(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': frame['id'],
+                'result': switch (method) {
+                  'runtime.describe' => {
+                    'profile_id': 'owner',
+                    'capabilities': ['durable-admission-v1'],
+                  },
+                  'prompt.receipt' => {
+                    'status': 'terminal',
+                    'outcome': 'completed',
+                    'admission_id': exact ? admissionId : 'different-admission',
+                    'submission_id': submissionId,
+                    'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                  },
+                  _ => <String, dynamic>{},
+                },
+              }),
+            );
+          }
+        });
+        return server;
+      }))!;
+      final base = 'http://127.0.0.1:${server.port}';
+      final connection = SavedConnection(
+        id: 'shared-recovery-widget',
+        label: 'Shared recovery fixture',
+        host: '127.0.0.1',
+        port: server.port,
+        apiKey: 'k',
+        dashboardUrl: base,
+        // Exercise the remote chat preview path without a remote endpoint.
+        kind: InstanceKind.homelab,
+      );
+      final client = TuiGatewayClient(
+        connection,
+        dashboard: _SharedRecoveryDashboard(server.port),
+        heartbeatInterval: Duration.zero,
+      );
+      addTearDown(() async {
+        afterOutboxWrite = null;
+        if (!releaseMismatchedReceipt.isCompleted) {
+          releaseMismatchedReceipt.complete();
+        }
+        if (!releaseExactReceipt.isCompleted) releaseExactReceipt.complete();
+        if (!releaseTerminalWrite.isCompleted) releaseTerminalWrite.complete();
+        await tester.runAsync(() async {
+          client.close();
+          await Future.wait(sockets.map((socket) => socket.close()));
+          await server.close(force: true);
+        });
+      });
+
+      final scope = ChatPreviewScope(
+        connectionId: connection.id,
+        profile: 'default',
+        sessionId: sessionId,
+      );
+      ChatPreviewStore.resetForTesting();
+      await ChatPreviewStore.save(scope, const [
+        {'message_id': 'saved-reply', 'role': 'assistant', 'content': reply},
+      ]);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final outbox = TurnOutboxStore();
+      await outbox.save(
+        PreparedTurn(
+          connectionId: connection.id,
+          sessionId: sessionId,
+          clientTurnId: submissionId,
+          createdAtMs: now,
+          updatedAtMs: now,
+          text: 'Original prompt',
+          attachments: const [],
+          model: '',
+          profile: 'default',
+          state: PreparedTurnState.accepted,
+          transport: PreparedTurnTransport.sharedDesktop,
+          sharedPrompt: PreparedSharedPrompt(
+            dashboardBase: base,
+            sessionId: sessionId,
+            profileId: 'owner',
+            profileSelector: 'default',
+            submissionId: submissionId,
+            admissionId: admissionId,
+          ),
+        ),
+      );
+      afterOutboxWrite = () async {
+        if (terminalWrite.isCompleted ||
+            !(secureStore[TurnOutboxStore.storageKeyForTesting]?.contains(
+                  '"state":"terminal"',
+                ) ??
+                false)) {
+          return;
+        }
+        terminalWrite.complete();
+        await releaseTerminalWrite.future;
+      };
+
+      await tester.runAsync(
+        () => HttpOverrides.runWithHttpOverrides(
+          client.connect,
+          _SharedRecoverySocketOverrides(),
+        ),
+      );
+      expect(client.usesSharedSessionAuthority, isTrue);
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        session: _session().copyWith(id: sessionId),
+        initialStoredSessionId: sessionId,
+        desktopGateway: client,
+        messagesLoaded: false,
+        attachDesktopRuntimeOnLoad: false,
+        allowUnownedDesktopSnapshotForTesting: false,
+        storedMessageLoader: (_, _) {
+          canonicalHistoryStarted = true;
+          return canonicalHistory.future;
+        },
+      );
+      Future<void> pumpUntil(bool Function() ready, String boundary) async {
+        for (var attempt = 0; attempt < 100; attempt++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+          if (ready()) return;
+        }
+        fail('Did not reach $boundary');
+      }
+
+      final checkStatus = find.widgetWithText(TextButton, 'Check status');
+      final warning = find.text('Delivery unconfirmed');
+      await pumpUntil(() => receipts.isNotEmpty, 'automatic receipt read');
+      // Join the initial reconciliation to ensure the mismatched terminal has
+      // been rejected before the user starts the next read.
+      var initialReadFinished = false;
+      unawaited(
+        chat.reconcileAfterResume().then((_) => initialReadFinished = true),
+      );
+      releaseMismatchedReceipt.complete();
+      await pumpUntil(
+        () => initialReadFinished,
+        'mismatched receipt rejection',
+      );
+      expect(receipts, hasLength(1));
+      expect(canonicalHistoryStarted, isTrue);
+      expect(find.text(reply), findsOneWidget);
+      expect(warning, findsOneWidget);
+      expect(checkStatus, findsOneWidget);
+      expect(chat.deliveryBlocksDispatch, isTrue);
+      await tester.tap(checkStatus);
+      await pumpUntil(
+        () => receipts.length == 2,
+        'receipt lookup from Check status',
+      );
+      expect(
+        receipts,
+        List.filled(2, {
+          'session_id': sessionId,
+          'admission_id': admissionId,
+          'include_result': true,
+          'profile': 'default',
+        }),
+      );
+      expect(terminalWrite.isCompleted, isFalse);
+      expect(find.text(reply), findsOneWidget);
+      expect(warning, findsOneWidget);
+      expect(submits, isEmpty);
+
+      releaseExactReceipt.complete();
+      await pumpUntil(
+        () => terminalWrite.isCompleted,
+        'terminal write awaiting acknowledgement',
+      );
+      expect(find.text(reply), findsOneWidget);
+      expect(warning, findsOneWidget);
+      expect(chat.deliveryBlocksDispatch, isTrue);
+      expect(submits, isEmpty);
+
+      releaseTerminalWrite.complete();
+      await pumpUntil(
+        () => warning.evaluate().isEmpty,
+        'terminal warning removal',
+      );
+      expect(checkStatus, findsNothing);
+      expect(chat.deliveryBlocksDispatch, isFalse);
+      expect(chat.messagesLoaded, isFalse);
+      expect(find.text(reply), findsOneWidget);
+      expect(
+        (await ChatPreviewStore.load(scope)).messages.single['content'],
+        reply,
+      );
+      expect(
+        await TurnOutboxStore().loadAllForChat(
+          connection.id,
+          sessionId,
+          profile: 'default',
+        ),
+        isEmpty,
+      );
+      expect(receipts, hasLength(2));
+      expect(
+        submits,
+        isEmpty,
+        reason: 'cold recovery begins after the saved ACK',
+      );
+      canonicalHistory.complete(const []);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('stale unconfirmed card cannot resend a completed turn', (
+    tester,
+  ) async {
+    const prompt = 'original prompt';
+    const reply = 'original final assistant reply';
+    final gateway = _SubmissionGateway();
+    var attempts = 0;
+    final chat = await pumpChat(
+      tester,
+      connection: _remoteConn('stale-shared-warning-probe'),
+      desktopGateway: gateway,
+      messagesLoaded: true,
+      messages: const [
+        {'role': 'assistant', 'content': reply},
+        {
+          'role': 'assistant_error',
+          'content': 'Delivery unconfirmed. Follow-ups stay on this device.',
+          '_prompt': prompt,
+          '_clientTurnId': 'original-client-turn',
+        },
+        {'role': 'user', 'content': prompt},
+      ],
+      chatState: ChatPipelineState.completed,
+      sendAttemptObserver: () => attempts++,
+    );
+    await tester.pump();
+    expect(chat.deliveryBlocksDispatch, isFalse);
+    expect(find.text(reply), findsOneWidget);
+    final retry = find.text('↺ reintentar');
+    if (retry.evaluate().isNotEmpty) {
+      await tester.ensureVisible(retry);
+      await tester.tap(retry);
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(
+      gateway.submissions,
+      isEmpty,
+      reason: 'stale status must not submit a second prompt',
+    );
+    expect(retry, findsNothing);
+    expect(
+      find.textContaining('No receipt is available to check.'),
+      findsOneWidget,
+    );
+    expect(attempts, 0);
   });
 
   testWidgets(

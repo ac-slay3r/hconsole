@@ -13388,9 +13388,21 @@ class _ChatScreenState extends State<ChatScreen>
           if (deliveryUnconfirmed)
             Align(
               alignment: Alignment.centerLeft,
-              child: Text(
-                'Delivery unconfirmed',
-                style: TextStyle(color: colors.textSecondary),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Delivery unconfirmed',
+                      style: TextStyle(color: colors.textSecondary),
+                    ),
+                  ),
+                  if (!_chat.conflictReadOnly &&
+                      _chat.canCheckUnconfirmedSharedDelivery)
+                    TextButton(
+                      onPressed: _chat.checkUnconfirmedSharedDelivery,
+                      child: const Text('Check status'),
+                    ),
+                ],
               ),
             ),
           if (queuedCount != 0)
@@ -14438,6 +14450,21 @@ class _ChatScreenState extends State<ChatScreen>
 
     // Error bubble with retry
     if (role == 'assistant_error') {
+      // Legacy/cache-restored delivery warnings must never use generic retry,
+      // even when the durable fence has already been cleared by another view.
+      if (ActiveChat.isSharedDeliveryWarning(msg)) {
+        final check = _chat.sharedWarningStatusAction(msg);
+        return _ErrorBubble(
+          error: check == null
+              ? '$content No receipt is available to check.'
+              : content,
+          prompt: '',
+          onRetry: check == null || _chat.conflictReadOnly
+              ? null
+              : () => unawaited(check()),
+          actionLabel: 'Check status',
+        );
+      }
       final prompt = (msg['_prompt'] as String?) ?? _lastPrompt;
       return _ErrorBubble(
         error: activeChatStoredErrorUiMessage(content),
@@ -15732,6 +15759,7 @@ class _ErrorBubble extends StatefulWidget {
   final String error;
   final String prompt;
   final VoidCallback? onRetry;
+  final String? actionLabel;
 
   /// Acción opcional para reiniciar el gateway (se ofrece en errores de
   /// "agente colgado"/conexión, donde el servidor puede estar atascado).
@@ -15745,6 +15773,7 @@ class _ErrorBubble extends StatefulWidget {
     required this.error,
     required this.prompt,
     required this.onRetry,
+    this.actionLabel,
     this.onRestartGateway,
     this.onNewSession,
   });
@@ -15874,7 +15903,8 @@ class _ErrorBubbleState extends State<_ErrorBubble> {
                       )
                     else if (widget.onRetry != null)
                       _ErrorBubbleAction(
-                        label: Strings.of(context).chaRetry,
+                        label:
+                            widget.actionLabel ?? Strings.of(context).chaRetry,
                         color: colors.error,
                         onTap: widget.onRetry!,
                       ),

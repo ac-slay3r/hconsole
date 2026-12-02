@@ -23,6 +23,8 @@ import 'support/in_memory_compression_restore_storage.dart';
 class _RecordingOutbox implements TurnOutboxPersistence {
   final writes = <PreparedTurn>[];
   final deletes = <PreparedTurn>[];
+  Completer<void>? enteredTerminal;
+  Completer<void>? releaseTerminal;
   bool failAcceptance = false;
   Completer<void>? enteredAcceptance;
   Completer<void>? releaseAcceptance;
@@ -48,6 +50,10 @@ class _RecordingOutbox implements TurnOutboxPersistence {
     }
     if (failAcceptance && turn.state == PreparedTurnState.accepted) {
       throw StateError('secure acceptance write failed');
+    }
+    if (turn.state == PreparedTurnState.terminal && enteredTerminal != null) {
+      enteredTerminal!.complete();
+      await releaseTerminal!.future;
     }
     writes.add(turn);
   }
@@ -1996,8 +2002,72 @@ void main() {
           expect(store.deletes.first.clientTurnId, 'outbox-id');
           return;
         }
+        const statusText =
+            'Delivery unconfirmed. Follow-ups stay on this device.';
+        chat.internalMessagesForTesting = [
+          {'role': 'assistant', 'content': 'Recovered original reply'},
+          {
+            'role': 'assistant_error',
+            'content': statusText,
+            '_clientTurnId': 'outbox-id',
+          },
+          {
+            'role': 'assistant_error',
+            'content': statusText,
+            '_clientTurnId': 'another-turn',
+          },
+          {
+            'role': 'assistant_error',
+            'content': 'Ordinary send error',
+            '_clientTurnId': 'outbox-id',
+          },
+        ];
+        final visible = chat.messages
+            .where(ActiveChat.isSharedDeliveryWarning)
+            .toList();
+        expect(visible, hasLength(2));
+        final check = chat.sharedWarningStatusAction(visible.first);
+        expect(check, isNotNull);
+        expect(chat.sharedWarningStatusAction(visible.last), isNull);
+        store.enteredTerminal = Completer<void>();
+        store.releaseTerminal = Completer<void>();
+        addTearDown(() {
+          if (!store.releaseTerminal!.isCompleted) {
+            store.releaseTerminal!.complete();
+          }
+        });
+        final published = <ActiveChatEvent>[];
+        final subscription = chat.changes.listen(published.add);
+        addTearDown(subscription.cancel);
         matchingReceipt = true;
-        await chat.reconcileAfterResume();
+        final checked = check!();
+        await store.enteredTerminal!.future.timeout(const Duration(seconds: 2));
+        final repeated = check();
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        expect(
+          chat.messages.where(ActiveChat.isSharedDeliveryWarning),
+          hasLength(2),
+        );
+        expect(sends, isEmpty);
+        store.releaseTerminal!.complete();
+        await Future.wait([checked, repeated]);
+        await check(); // A callback captured before settlement is a no-op.
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          published,
+          isNot(contains(ActiveChatEvent.messagesHydrated)),
+          reason: 'a receipt cannot replace a cached transcript preview',
+        );
+        expect(published, contains(ActiveChatEvent.queueChanged));
+        expect(chat.internalMessagesForTesting.map((row) => row['content']), [
+          'Recovered original reply',
+          statusText,
+          'Ordinary send error',
+        ]);
+        expect(
+          chat.internalMessagesForTesting[1]['_clientTurnId'],
+          'another-turn',
+        );
         expect(receiptReads, 2);
         expect(store.deletes.single.state, PreparedTurnState.terminal);
         expect(chat.awaitingDurableTurnRecovery, isFalse);
