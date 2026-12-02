@@ -6,6 +6,9 @@ import 'attachment_draft.dart';
 import 'bot_mention.dart';
 
 enum PreparedTurnState {
+  /// FIFO reservation persisted before the producer authorizes dispatch.
+  /// This row has never reserved a wire attempt and is not a receipt candidate.
+  pendingQueueAdmission,
   prepared,
   submitting,
   accepted,
@@ -290,6 +293,11 @@ class PreparedTurn {
   /// Server identity when it was already proven at local enqueue time.
   final String? queueProfileId;
 
+  /// The identity and phase of a pending attachment reservation. Neither phase
+  /// authorizes dispatch: only the store's matching live grant permits claiming
+  /// it. The durable state stays pending until the first claim.
+  final String? queuePromotionToken;
+
   /// Imported queue payload with no proof of its original backend. It can be
   /// recovered as text, but never submitted as this queued turn.
   final bool legacyQueueUnbound;
@@ -330,6 +338,7 @@ class PreparedTurn {
     this.queueOrder,
     this.queueDashboardBase,
     this.queueProfileId,
+    this.queuePromotionToken,
     this.legacyQueueUnbound = false,
     required this.text,
     String? fullText,
@@ -434,6 +443,8 @@ class PreparedTurn {
     int? queueOrder,
     String? queueDashboardBase,
     String? queueProfileId,
+    String? queuePromotionToken,
+    bool clearQueuePromotionToken = false,
     bool? legacyQueueUnbound,
     String? text,
     String? profile,
@@ -459,6 +470,9 @@ class PreparedTurn {
     queueOrder: queueOrder ?? this.queueOrder,
     queueDashboardBase: queueDashboardBase ?? this.queueDashboardBase,
     queueProfileId: queueProfileId ?? this.queueProfileId,
+    queuePromotionToken: clearQueuePromotionToken
+        ? null
+        : queuePromotionToken ?? this.queuePromotionToken,
     legacyQueueUnbound: legacyQueueUnbound ?? this.legacyQueueUnbound,
     text: text ?? this.text,
     fullText: fullText ?? this.fullText,
@@ -491,6 +505,8 @@ class PreparedTurn {
     if (queueOrder != null) 'queue_order': queueOrder,
     if (queueDashboardBase != null) 'queue_dashboard_base': queueDashboardBase,
     if (queueProfileId != null) 'queue_profile_id': queueProfileId,
+    if (queuePromotionToken != null)
+      'queue_promotion_token': queuePromotionToken,
     if (legacyQueueUnbound) 'legacy_queue_unbound': true,
     'text': text,
     'full_text': fullText,
@@ -530,6 +546,13 @@ class PreparedTurn {
       return value;
     }
 
+    final queuePromotionToken = json['queue_promotion_token'];
+    if (queuePromotionToken != null &&
+        (queuePromotionToken is! String ||
+            json['state'] != PreparedTurnState.pendingQueueAdmission.name ||
+            json['queued'] != true)) {
+      throw const FormatException('Invalid attachment queue reservation');
+    }
     final createdAtMs = (json['created_at_ms'] as num?)?.toInt() ?? 0;
     final updatedAtMs = (json['updated_at_ms'] as num?)?.toInt() ?? 0;
     if (createdAtMs <= 0 || updatedAtMs < createdAtMs) {
@@ -634,6 +657,7 @@ class PreparedTurn {
       retryBoundary: PreparedTurnRetryBoundary.fromJson(json['retry_boundary']),
       sharedPrompt: PreparedSharedPrompt.fromJson(json['shared_prompt']),
       sharedDocumentClaim: json['shared_document_claim'] as String?,
+      queuePromotionToken: queuePromotionToken as String?,
       restRunReceipt: persistedSchema == schemaVersion
           ? PreparedRestRunReceipt.fromJson(json['rest_run_receipt'])
           : null,

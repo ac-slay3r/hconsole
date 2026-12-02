@@ -3780,6 +3780,73 @@ class DashboardClient {
     return _decodeMapResponse(res);
   }
 
+  /// Stage native image bytes with the paired Dashboard. Never redirect an
+  /// authenticated upload or retry it after the staging attempt is revoked.
+  Future<Map<String, dynamic>> stageChatImage({
+    required String filename,
+    required String mime,
+    required List<int> bytes,
+    String? profile,
+    required bool Function() canDispatch,
+  }) async {
+    void ensureCurrent() {
+      _requireOpen();
+      if (!canDispatch()) throw StateError('Image upload was cancelled');
+    }
+
+    ensureCurrent();
+    final uri = Uri.parse(
+      '$_baseUrl/api/chat/image-upload',
+    ).replace(queryParameters: profile == null ? null : {'profile': profile});
+    final body = jsonEncode({
+      'filename': filename,
+      'data_url': 'data:$mime;base64,${base64Encode(bytes)}',
+    });
+    var retried = false;
+    while (true) {
+      ensureCurrent();
+      final headers = await _authHeaders();
+      final request = http.Request('POST', uri)
+        ..followRedirects = false
+        ..headers.addAll(headers)
+        ..body = body;
+      ensureCurrent();
+      const timeout = Duration(seconds: 45);
+      final response = await _http.send(request).timeout(timeout);
+      if (!hasCurrentAuthority || !canDispatch()) {
+        await _cancelResponseStream(response.stream);
+        ensureCurrent();
+      }
+      final cookie = headers['Cookie'];
+      _ingestSetCookie(
+        http.Response('', response.statusCode, headers: response.headers),
+        sentCookie: cookie,
+      );
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        await _cancelResponseStream(response.stream);
+        ensureCurrent();
+        if (response.statusCode == 401 &&
+            _unauthorizedRetry(sentCookie: cookie, retried: retried) != null) {
+          retried = true;
+          continue;
+        }
+        throw DashboardHttpException(response.statusCode);
+      }
+      final responseBytes = await _readResponseStream(
+        response.stream,
+        maxBytes: 256 * 1024,
+      ).timeout(timeout);
+      ensureCurrent();
+      return _decodeMapResponse(
+        http.Response.bytes(
+          responseBytes,
+          response.statusCode,
+          headers: response.headers,
+        ),
+      );
+    }
+  }
+
   Future<Map<String, String>> stageChatDocument({
     required String filePath,
     required String filename,

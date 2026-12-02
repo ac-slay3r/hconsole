@@ -1716,6 +1716,7 @@ class _ChatScreenState extends State<ChatScreen>
   // Cubre el intervalo previo a ActiveChat.send (aprobación + subida + copia
   // local). Sin este estado, varios taps podían iniciar la misma subida.
   bool _attachmentSubmitting = false;
+  SharedAttachmentEnqueueCancellation? _attachmentEnqueueCancellation;
   Future<void> _attachmentMutationTail = Future<void>.value();
   int _attachmentMutationsPending = 0;
   bool get _attachmentMutationInFlight => _attachmentMutationsPending > 0;
@@ -2619,6 +2620,7 @@ class _ChatScreenState extends State<ChatScreen>
             PreparedTurnState.submitting ||
             PreparedTurnState.ambiguous ||
             PreparedTurnState.failedBeforeAcceptance => true,
+            PreparedTurnState.pendingQueueAdmission ||
             PreparedTurnState.accepted ||
             PreparedTurnState.running ||
             PreparedTurnState.terminal => false,
@@ -6283,7 +6285,12 @@ class _ChatScreenState extends State<ChatScreen>
     _draftTimer?.cancel();
     _keyboardScrollTimer?.cancel();
     _streamingRevealTimer?.cancel();
-    if (!_composerSubmissionInFlight && _failedTurnDiscardInFlightId == null) {
+    // A cancelled local reservation cannot consume the composer draft.
+    // Flush it on exit even if the outbox has not returned from saving yet.
+    final cancelledAttachmentSave =
+        _attachmentEnqueueCancellation?.cancelled == true;
+    if ((!_composerSubmissionInFlight || cancelledAttachmentSave) &&
+        _failedTurnDiscardInFlightId == null) {
       final finalDraftSave = _saveDraftSnapshot(
         _textController.text,
         List<AttachmentDraft>.of(_pendingAttachments),
@@ -7189,6 +7196,7 @@ class _ChatScreenState extends State<ChatScreen>
       return await _sendMessageOnce(
         textOverride: initialText,
         queueOnly: queueOnly,
+        allowAttachmentEnqueueCancel: initialText == null,
       );
     } finally {
       if (mounted) {
@@ -7209,6 +7217,7 @@ class _ChatScreenState extends State<ChatScreen>
     String? textOverride,
     bool includeComposerAttachments = true,
     bool queueOnly = false,
+    bool allowAttachmentEnqueueCancel = false,
   }) async {
     await _profileReady;
     final outboxRecoveryAvailable = await _initialOutboxRead.future;
@@ -7345,13 +7354,20 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return true;
     }
-    if (attachments.isNotEmpty &&
-        !await _chat.canPrepareAttachmentBatch(attachments: attachments)) {
+    final attachmentChat = _chat;
+    final attachmentRoute = attachments.isEmpty
+        ? null
+        : await attachmentChat.prepareAttachmentBatch(attachments);
+    if (attachments.isNotEmpty && attachmentRoute == null) {
       if (mounted) _showAttachmentDeliveryUnavailable();
       return false;
     }
+    final sharedAttachments = attachmentRoute?.isShared == true;
     if (attachments.isNotEmpty &&
-        !await AttachmentUploader.validateBatch(attachments)) {
+        !await AttachmentUploader.validateBatch(
+          attachments,
+          forSharedGateway: sharedAttachments,
+        )) {
       if (mounted) {
         HermesNotice.of(context).showSnackBar(
           SnackBar(content: Text(str.chaAttachmentValidationFailed)),
@@ -7382,7 +7398,8 @@ class _ChatScreenState extends State<ChatScreen>
       // Valida y lee todos los textos antes de escribir nada en el servidor.
       // Si uno falla, el lote completo permanece en el composer para revisar.
       for (final attachment in attachments) {
-        if (!AttachmentUploader.isTextEmbeddable(attachment)) {
+        if (sharedAttachments ||
+            !AttachmentUploader.isTextEmbeddable(attachment)) {
           binaries.add(attachment);
           continue;
         }
@@ -7436,6 +7453,7 @@ class _ChatScreenState extends State<ChatScreen>
         final reference = await AttachmentUploader.persistForHistory(
           attachments[index],
           index: index,
+          forSharedGateway: sharedAttachments,
         );
         if (reference == null) {
           if (mounted) {
@@ -7469,9 +7487,7 @@ class _ChatScreenState extends State<ChatScreen>
         nativeBuf.write('\n$marker');
       }
       fullText = buf.toString().trimRight();
-      // En `/api/ws` los bytes viajan por image.attach_bytes/file.attach. El
-      // texto conserva únicamente la presentación visible; las referencias de
-      // archivo devueltas por Hermes se añaden justo antes de prompt.submit.
+      // Attachment references are added at dispatch, not persisted in the draft.
       desktopText = nativeBuf.toString().trimRight();
     } else {
       fullText = text;
@@ -7488,12 +7504,25 @@ class _ChatScreenState extends State<ChatScreen>
     // Every queued composer turn is written to the encrypted outbox before the
     // composer is cleared. This preserves FIFO across process death and keeps a
     // rejected head visible for explicit retry instead of dropping it.
+    bool attachmentAttemptCurrent() =>
+        mounted &&
+        identical(attachmentChat, _chat) &&
+        attachmentRoute?.isCurrent == true &&
+        (!usesComposerState ||
+            _sameAttachmentDrafts(_pendingAttachments, attachments));
+    if (attachments.isNotEmpty && !attachmentAttemptCurrent()) {
+      if (mounted && attachmentRoute?.isCurrent == false) {
+        _showAttachmentDeliveryUnavailable();
+      }
+      return false;
+    }
     final waitsForDelivery = _chat.deliveryBlocksDispatch;
     if (queueOnly ||
         _sending ||
         waitsForExternalOwner ||
         waitsForDelivery ||
         _chat.hasSharedQueueBacklog ||
+        sharedAttachments ||
         _chat.usesSharedQueueForComposer) {
       // Normal sends are next turns, never implicit steering: redirecting can
       // interrupt the live parent and its children. Steer stays a queue action.
@@ -7518,15 +7547,51 @@ class _ChatScreenState extends State<ChatScreen>
         restoresComposer: usesComposerState,
         queued: true,
       );
+      final store = await _outboxStore();
+      if (attachments.isNotEmpty && !attachmentAttemptCurrent()) {
+        if (mounted && attachmentRoute?.isCurrent == false) {
+          _showAttachmentDeliveryUnavailable();
+        }
+        return false;
+      }
       final delivery = ActiveTurnDelivery(
         prepared: prepared,
-        store: await _outboxStore(),
+        store: store,
+        attachmentRoute: attachmentRoute,
       );
-      if (!await _chat.enqueuePreparedTurn(delivery)) {
+      final cancellation = sharedAttachments && allowAttachmentEnqueueCancel
+          ? SharedAttachmentEnqueueCancellation()
+          : null;
+      if (cancellation != null) {
+        setState(() => _attachmentEnqueueCancellation = cancellation);
+      }
+      final bool enqueued;
+      try {
+        enqueued = await attachmentChat.enqueuePreparedTurn(
+          delivery,
+          attachmentCancellation: cancellation,
+        );
+      } finally {
+        if (cancellation != null && mounted) {
+          setState(() => _attachmentEnqueueCancellation = null);
+        }
+      }
+      if (cancellation?.cancelled == true) {
+        if (mounted && identical(attachmentChat, _chat)) _scheduleDraftSave();
+        return false;
+      }
+      if (!enqueued) {
+        if (attachmentRoute?.isCurrent == false) {
+          if (mounted && identical(attachmentChat, _chat)) {
+            _showAttachmentDeliveryUnavailable();
+            if (usesComposerState) _scheduleDraftSave();
+          }
+          return false;
+        }
         if (usesComposerState) await _saveDraftSnapshot(text, attachments);
         if (mounted &&
             attachments.isNotEmpty &&
-            _chat.sharedAttachmentsUnsupported) {
+            (sharedAttachments || _chat.sharedAttachmentsUnsupported)) {
           _showAttachmentDeliveryUnavailable();
         } else {
           _showOutboxUnavailable();
@@ -7663,7 +7728,11 @@ class _ChatScreenState extends State<ChatScreen>
     // ActiveChat inserta los mensajes optimistas, acumula tokens/trace, refresca
     // al terminar y notifica si la app está en 2º plano. La UI reacciona vía
     // _onChatEvent. Registramos la sesión como activa para el indicador de lista.
-    final delivery = ActiveTurnDelivery(prepared: prepared, store: outbox);
+    final delivery = ActiveTurnDelivery(
+      prepared: prepared,
+      store: outbox,
+      attachmentRoute: attachmentRoute,
+    );
     final linksDraft = textOverride == null && _chat.mayUseSharedDashboard;
     if (linksDraft) {
       _draftTimer?.cancel();
@@ -7837,7 +7906,7 @@ class _ChatScreenState extends State<ChatScreen>
       SnackBar(
         content: Text(
           _chat.sharedAttachmentsUnsupported
-              ? 'Attachments are not supported for Shared Gateway. Your draft is unchanged.'
+              ? 'Shared Gateway attachment staging is unavailable. Your draft is unchanged.'
               : 'Attachment support could not be verified. Your draft is unchanged.',
         ),
       ),
@@ -10000,11 +10069,17 @@ class _ChatScreenState extends State<ChatScreen>
     return digests;
   }
 
-  Future<AttachmentDraft?> _materializeAttachment(AttachmentDraft attachment) {
+  Future<AttachmentDraft?> _materializeAttachment(
+    AttachmentDraft attachment, {
+    bool asRegularFile = false,
+  }) {
     final materializer = widget.attachmentMaterializer;
     return materializer != null
         ? materializer(attachment)
-        : AttachmentUploader.materializeForDraft(attachment);
+        : AttachmentUploader.materializeForDraft(
+            attachment,
+            asRegularFile: asRegularFile,
+          );
   }
 
   Future<bool> _deletePrivateAttachmentCopy(AttachmentDraft attachment) {
@@ -10309,13 +10384,22 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
     _documentPickerOpen = true;
+    final pickerChat = _chat;
     final drafts = <AttachmentDraft>[];
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.any,
         allowMultiple: true,
       );
-      if (result == null || result.files.isEmpty || !mounted) return;
+      if (result == null ||
+          result.files.isEmpty ||
+          !mounted ||
+          !identical(pickerChat, _chat)) {
+        return;
+      }
+      final legacyRules = await pickerChat
+          .shouldApplyLegacyDocumentPickerRules();
+      if (!mounted || !identical(pickerChat, _chat)) return;
       final knownDigests = await _knownAttachmentDigests();
       var batchBytes = _pendingAttachments.fold<int>(
         0,
@@ -10325,7 +10409,8 @@ class _ChatScreenState extends State<ChatScreen>
       var rejectedForBatchLimit = false;
       var rejectedForPersistence = false;
       for (final file in result.files) {
-        if (!AttachmentUploader.isAllowedDocumentName(file.name)) {
+        if (legacyRules &&
+            !AttachmentUploader.isAllowedDocumentName(file.name)) {
           rejectedForPersistence = true;
           continue;
         }
@@ -10345,9 +10430,8 @@ class _ChatScreenState extends State<ChatScreen>
           sizeBytes: sizeBytes,
           localPath: path,
         );
-        // A-011 (spec 028): validar al seleccionar según el destino real
-        // (256 KB si se incrusta como texto, 8 MB si se sube al agente).
-        final limit = AttachmentUploader.isTextEmbeddable(selected)
+        final limit =
+            legacyRules && AttachmentUploader.isTextEmbeddable(selected)
             ? AttachmentUploader.maxTextBytes
             : AttachmentUploader.maxBytes;
         switch (pendingAttachmentLimitViolation(
@@ -10373,7 +10457,10 @@ class _ChatScreenState extends State<ChatScreen>
           continue;
         }
         if (knownDigests.contains(digest)) continue;
-        final persisted = await _materializeAttachment(selected);
+        final persisted = await _materializeAttachment(
+          selected,
+          asRegularFile: !legacyRules,
+        );
         if (persisted == null) {
           rejectedForPersistence = true;
           continue;
@@ -10382,7 +10469,7 @@ class _ChatScreenState extends State<ChatScreen>
         knownDigests.add(digest);
         batchBytes += persisted.sizeBytes;
       }
-      if (!mounted) {
+      if (!mounted || !identical(pickerChat, _chat)) {
         await _deleteUncommittedAttachmentCopies(drafts);
         return;
       }
@@ -10426,7 +10513,7 @@ class _ChatScreenState extends State<ChatScreen>
       }
     } catch (error) {
       await _deleteUncommittedAttachmentCopies(drafts);
-      if (!mounted) return;
+      if (!mounted || !identical(pickerChat, _chat)) return;
       debugPrint('[attachment] document picker failed (${error.runtimeType})');
       HermesNotice.of(context).showSnackBar(
         SnackBar(content: Text(Strings.of(context).chaFilesError)),
@@ -13648,6 +13735,7 @@ class _ChatScreenState extends State<ChatScreen>
                 profile: _effectiveSessionProfile,
               ));
     final showStop = _chat.canStopSessionWork && _nothingToSend;
+    final attachmentCancellation = _attachmentEnqueueCancellation;
     // Composer premium compartido (ConsoleComposer): contenedor con borde
     // sutil, campo sin marco y fila de acciones con send cuadrado.
     return ConsoleComposer(
@@ -13685,6 +13773,9 @@ class _ChatScreenState extends State<ChatScreen>
           (!_compressingSession || _compressionDraftFocusRetained),
       voiceModeAction: _composerVoiceModeAction(colors, showStop),
       showStop: showStop,
+      onCancelAttachmentSend: attachmentCancellation?.canCancel == true
+          ? () => setState(attachmentCancellation!.cancel)
+          : null,
       // Sin lanzadera mientras compacta: la barra de compactación sobre el
       // compositor es la única señal viva.
       busy:
@@ -18237,14 +18328,21 @@ class _QueuedRow extends StatelessWidget {
         : entry.text;
     final isEditing = editingId == entry.id;
     final accepted = entry.kind == QueuedEntryKind.desktopAccepted;
-    final editEnabled = !accepted && (editingId == null || isEditing);
+    final editEnabled =
+        !accepted &&
+        !entry.pendingAdmission &&
+        (editingId == null || isEditing);
     final canSteer =
         busy &&
         transportCanSteer &&
         entry.isSteerable &&
         !isEditing &&
         !accepted;
-    final sendLabel = busy ? strings.chaQueueSendNext : strings.chaQueueSend;
+    final sendLabel = entry.pendingAdmission
+        ? 'Check queue'
+        : busy
+        ? strings.chaQueueSendNext
+        : strings.chaQueueSend;
     Widget action({
       required String keyName,
       required String label,
@@ -18291,9 +18389,13 @@ class _QueuedRow extends StatelessWidget {
                       color: colors.textSecondary,
                     ),
                   ),
-                if (entry.legacyUnbound || entry.blocked)
+                if (entry.legacyUnbound ||
+                    entry.pendingAdmission ||
+                    entry.blocked)
                   Text(
-                    entry.legacyUnbound
+                    entry.pendingAdmission
+                        ? 'Held: attachment approval not finalized'
+                        : entry.legacyUnbound
                         ? 'Held: original connection unverified'
                         : Strings.of(context).chatQueueBlockedRetry,
                     key: ValueKey('chat-queue-blocked-${entry.id}'),
@@ -18336,7 +18438,9 @@ class _QueuedRow extends StatelessWidget {
           action(
             keyName: 'chat-queue-send-now-${entry.id}',
             label: sendLabel,
-            icon: Icons.keyboard_return_rounded,
+            icon: entry.pendingAdmission
+                ? Icons.refresh
+                : Icons.keyboard_return_rounded,
             onPressed: isEditing || accepted || entry.legacyUnbound
                 ? null
                 : onSendNow,

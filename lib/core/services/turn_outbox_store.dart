@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -154,6 +155,20 @@ final class _SharedDraftBinding {
 }
 
 const _outboxChannel = MethodChannel('hconsole/transactional_turn_outbox');
+
+/// Cancels a single composer reservation, not an active Hermes turn.
+/// The outbox closes this window when the reservation becomes claimable.
+final class SharedAttachmentEnqueueCancellation {
+  bool _authorized = false;
+  bool _cancelled = false;
+
+  bool get canCancel => !_authorized && !_cancelled;
+  bool get cancelled => _cancelled;
+
+  void cancel() {
+    if (canCancel) _cancelled = true;
+  }
+}
 
 Future<({int revision, String payload})?> _readNativeOutbox() async {
   final data = await _outboxChannel.invokeMapMethod<String, Object>('read');
@@ -393,6 +408,14 @@ class AttachmentOwnershipCoordinator {
   }
 }
 
+typedef _QueuePromotion = ({
+  String id,
+  String base,
+  String? profileId,
+  int order,
+  String token,
+});
+
 /// Android commits an encrypted, revisioned outbox snapshot to SQLite. The
 /// local coordinator also serializes attachment ownership with composer drafts;
 /// it is not the durable claim or commit boundary.
@@ -416,6 +439,51 @@ class TurnOutboxStore
     int
   >
   _mutationGenerations = {};
+
+  // All local readers share this grant set. A different isolate/process cannot
+  // infer a grant from disk. Only an exact first claim can consume the marker.
+  static final Set<_QueuePromotion> _approvedPromotions = {};
+  static const _reservedPromotionPrefix = 'reserved:';
+  static const _committingPromotionPrefix = 'promoting:';
+
+  static String _newQueueReservation() {
+    final random = Random.secure();
+    final nonce = base64UrlEncode(
+      List<int>.generate(16, (_) => random.nextInt(256)),
+    );
+    return '$_reservedPromotionPrefix$nonce';
+  }
+
+  static _QueuePromotion? _promotionOf(PreparedTurn turn) {
+    final token = turn.queuePromotionToken;
+    final base = turn.queueDashboardBase;
+    final order = turn.queueOrder;
+    if (token == null ||
+        !token.startsWith(_committingPromotionPrefix) ||
+        base == null ||
+        order == null ||
+        !turn.queued ||
+        turn.state != PreparedTurnState.pendingQueueAdmission) {
+      return null;
+    }
+    return (
+      id: turn.storageId,
+      base: base,
+      profileId: turn.queueProfileId,
+      order: order,
+      token: token,
+    );
+  }
+
+  static bool holdsQueueAdmission(PreparedTurn turn) =>
+      turn.state == PreparedTurnState.pendingQueueAdmission &&
+      !_approvedPromotions.contains(_promotionOf(turn));
+
+  static bool isQueueReadyForClaim(PreparedTurn turn) =>
+      turn.state == PreparedTurnState.prepared ||
+      turn.state == PreparedTurnState.failedBeforeAcceptance ||
+      (turn.state == PreparedTurnState.pendingQueueAdmission &&
+          !holdsQueueAdmission(turn));
 
   static String _profileOwner(String value) {
     final owner = value.trim();
@@ -492,6 +560,7 @@ class TurnOutboxStore
   static void resetSerializationForTesting() {
     AttachmentOwnershipCoordinator.resetForTesting();
     _mutationGenerations.clear();
+    _approvedPromotions.clear();
   }
 
   Future<T> _serialized<T>(Future<T> Function() operation) =>
@@ -723,6 +792,7 @@ class TurnOutboxStore
         state.discards.isEmpty &&
         state.bindings.isEmpty) {
       await _secure.delete(key: _storageKey);
+      _approvedPromotions.clear();
       return;
     }
     final payload = jsonEncode({
@@ -744,6 +814,10 @@ class TurnOutboxStore
     } else {
       await _secure.write(key: _storageKey, value: payload);
     }
+    _approvedPromotions.removeWhere((approval) {
+      final row = state.turns[approval.id];
+      return row == null || _promotionOf(row) != approval;
+    });
     state.dirty = false;
   }
 
@@ -754,6 +828,45 @@ class TurnOutboxStore
     PreparedTurn? committed;
     await _save(turn, append: (row) => committed = row);
     return committed ?? (throw StateError('Shared enqueue did not commit'));
+  }
+
+  Future<PreparedTurn> promotePendingSharedQueue(
+    PreparedTurn pending, {
+    required bool Function() canPromote,
+    SharedAttachmentEnqueueCancellation? cancellation,
+  }) async {
+    final reservation = pending.queuePromotionToken;
+    if (reservation == null ||
+        !reservation.startsWith(_reservedPromotionPrefix)) {
+      throw StateError('Shared queue reservation cannot be promoted');
+    }
+    final nonce = reservation.substring(_reservedPromotionPrefix.length);
+    final promoting = pending.copyWith(
+      queuePromotionToken: '$_committingPromotionPrefix$nonce',
+    );
+    try {
+      await _save(
+        promoting,
+        expected: pending,
+        promote: () => cancellation?.cancelled != true && canPromote(),
+        attachmentEnqueueCancellation: cancellation,
+      );
+      return promoting;
+    } catch (_) {
+      // A failed platform response can follow a successful commit. Delete
+      // only this attempt's exact gated row. The caller can separately remove
+      // the original reservation if promotion never changed it.
+      try {
+        await _delete(
+          promoting,
+          cleanupAttachments: false,
+          requireUnapprovedPromotion: true,
+        );
+      } catch (_) {
+        // A failed rollback is still a durable, non-dispatchable FIFO fence.
+      }
+      rethrow;
+    }
   }
 
   Future<void> claimSharedHead(
@@ -878,6 +991,8 @@ class TurnOutboxStore
     bool handoff = false,
     bool acceptShared = false,
     bool reserveDocumentCreate = false,
+    bool Function()? promote,
+    SharedAttachmentEnqueueCancellation? attachmentEnqueueCancellation,
   }) {
     final normalized = _normalizedTurn(turn);
     final binding = _bindingForTerminal(normalized);
@@ -918,9 +1033,14 @@ class TurnOutboxStore
     } catch (error, stackTrace) {
       return Future<void>.error(error, stackTrace);
     }
-    final pendingOwner = AttachmentOwnershipCoordinator.reservePendingOwner(
-      normalized.attachments,
-    );
+    // Promotion only changes the token on an existing exact reservation; the
+    // previous durable row already owns the files. Do not run deferred cleanup
+    // after granting permission and turn a successful promotion into a failure.
+    final pendingOwner = promote == null
+        ? AttachmentOwnershipCoordinator.reservePendingOwner(
+            normalized.attachments,
+          )
+        : null;
     final saving = LocalConversationCleanupFence.write(
       connectionId: normalized.connectionId,
       profile: normalized.profile,
@@ -989,6 +1109,43 @@ class TurnOutboxStore
           );
         }
         final scopedQueue = normalized.queueDashboardBase != null;
+        final previousPending =
+            previous?.state == PreparedTurnState.pendingQueueAdmission;
+        final nextPending =
+            normalized.state == PreparedTurnState.pendingQueueAdmission;
+        final promotion = _promotionOf(normalized);
+        final previousPromotion = previous == null
+            ? null
+            : _promotionOf(previous);
+        final approvedPromotion = _approvedPromotions.contains(
+          previousPromotion,
+        );
+        if (promote != null
+            ? (!previousPending ||
+                  previous!.queuePromotionToken?.startsWith(
+                        _reservedPromotionPrefix,
+                      ) !=
+                      true ||
+                  promotion == null ||
+                  jsonEncode(previous.toJson()) !=
+                      jsonEncode(
+                        normalized
+                            .copyWith(
+                              queuePromotionToken: previous.queuePromotionToken,
+                            )
+                            .toJson(),
+                      ))
+            : previousPending
+            ? (!approvedPromotion ||
+                  (claim != null
+                      ? nextPending || normalized.queuePromotionToken != null
+                      : expected == null || promotion != previousPromotion))
+            : (normalized.queuePromotionToken != null ||
+                  (nextPending && append == null))) {
+          throw StateError(
+            'Shared queue reservation requires exact promotion or rollback',
+          );
+        }
         final sameDocumentClaim =
             previous?.sharedDocumentClaim != null &&
             previous!.sharedDocumentClaim == normalized.sharedDocumentClaim;
@@ -1079,7 +1236,8 @@ class TurnOutboxStore
               !normalized.queued ||
               normalized.queueOrder != null ||
               previous != null ||
-              normalized.state != PreparedTurnState.prepared) {
+              (normalized.state != PreparedTurnState.prepared &&
+                  !nextPending)) {
             throw StateError('Invalid Shared queue append');
           }
           var order = 0;
@@ -1106,6 +1264,7 @@ class TurnOutboxStore
           toSave = normalized.copyWith(
             queueOrder: order,
             queueProfileId: knownProfiles.firstOrNull,
+            queuePromotionToken: nextPending ? _newQueueReservation() : null,
           );
         } else if (claim != null || reserveDocumentCreate) {
           final claiming = claim ?? expected!;
@@ -1113,8 +1272,7 @@ class TurnOutboxStore
               previous == null ||
               !previous.queued ||
               previous.queueOrder == null ||
-              (previous.state != PreparedTurnState.prepared &&
-                  previous.state != PreparedTurnState.failedBeforeAcceptance) ||
+              !isQueueReadyForClaim(previous) ||
               (normalized.state != PreparedTurnState.submitting &&
                   !normalized.isSharedDocumentStaging) ||
               previous.retryBoundary?.createdSessionId !=
@@ -1222,13 +1380,37 @@ class TurnOutboxStore
         final committed = await LocalConversationCleanupFence.commitEffect(
           operation: journalOperation,
           resource: resource,
-          mutation: () => _writeState(state),
+          mutation: () {
+            // This write is deliberately not dispatch authorization. Even a
+            // reader that sees the committed bytes still sees a pending row.
+            if (promote != null && !promote()) {
+              throw StateError(
+                'Shared attachment owner changed before promotion',
+              );
+            }
+            return _writeState(state);
+          },
         );
         if (!committed) {
           rejectSkippedWrite();
         } else {
-          append?.call(toSave);
-          if (previous != null) await _cleanupUnowned(previous.attachments);
+          if (promote != null) {
+            // Authorize synchronously only after storage acknowledges the
+            // pending marker. Stop/socket replacement during that await wins.
+            if (!promote()) {
+              throw StateError(
+                'Shared attachment owner changed during promotion',
+              );
+            }
+            LocalConversationCleanupFence.ensureOperationAllowed(
+              journalOperation,
+            );
+            _approvedPromotions.add(promotion!);
+            attachmentEnqueueCancellation?._authorized = true;
+          } else {
+            append?.call(toSave);
+            if (previous != null) await _cleanupUnowned(previous.attachments);
+          }
         }
       }),
     );
@@ -1324,6 +1506,12 @@ class TurnOutboxStore
           _profileOwner(turn.profile) != _profileOwner(profile)) {
         continue;
       }
+      // A pending reservation is a FIFO fence, not a dispatch or composer
+      // recovery candidate. Preserve its exact snapshot for promotion/removal.
+      if (holdsQueueAdmission(turn)) {
+        restored.add(turn);
+        continue;
+      }
       final validAttachments = <AttachmentDraft>[];
       var attachmentsChanged = false;
       for (final item in turn.attachments) {
@@ -1412,6 +1600,7 @@ class TurnOutboxStore
     for (var index = 0; index < restored.length; index++) {
       final turn = restored[index];
       final order = turn.queueOrder;
+      if (turn.state == PreparedTurnState.pendingQueueAdmission) continue;
       // An unbound import is already held. An order collision is not evidence
       // that a prepared import started delivery, and must not prevent removal.
       if (turn.legacyQueueUnbound &&
@@ -1477,7 +1666,8 @@ class TurnOutboxStore
         changed = true;
         continue;
       }
-      if (turn.connectionId != connectionId ||
+      if (turn.state == PreparedTurnState.pendingQueueAdmission ||
+          turn.connectionId != connectionId ||
           turn.sessionId != sessionId ||
           (profile != null &&
               _profileOwner(turn.profile) != _profileOwner(profile))) {
@@ -1570,7 +1760,18 @@ class TurnOutboxStore
   });
 
   @override
-  Future<void> delete(PreparedTurn turn) {
+  Future<void> delete(PreparedTurn turn) =>
+      _delete(turn, cleanupAttachments: true);
+
+  /// Roll back a pre-wire enqueue without deleting the composer's private files.
+  Future<void> deleteReturningAttachmentsToComposer(PreparedTurn turn) =>
+      _delete(turn, cleanupAttachments: false);
+
+  Future<void> _delete(
+    PreparedTurn turn, {
+    required bool cleanupAttachments,
+    bool requireUnapprovedPromotion = false,
+  }) {
     if (turn.requiresReceiptToSettle) {
       return Future<void>.error(StateError('Previous delivery is unresolved'));
     }
@@ -1583,9 +1784,16 @@ class TurnOutboxStore
       if (existing?.requiresReceiptToSettle == true) {
         throw StateError('Previous delivery is unresolved');
       }
-      if ((existing?.queueDashboardBase != null ||
-              existing?.legacyQueueUnbound == true) &&
-          jsonEncode(existing!.toJson()) != jsonEncode(normalized.toJson())) {
+      if (requireUnapprovedPromotion &&
+          (existing == null || !holdsQueueAdmission(existing))) {
+        throw StateError('Shared queue promotion is no longer held');
+      }
+      if (existing != null &&
+          (requireUnapprovedPromotion ||
+              normalized.queueDashboardBase != null ||
+              existing.queueDashboardBase != null ||
+              existing.legacyQueueUnbound) &&
+          jsonEncode(existing.toJson()) != jsonEncode(normalized.toJson())) {
         throw StateError('Shared queue snapshot changed');
       }
       _advanceMutationGeneration(
@@ -1599,7 +1807,7 @@ class TurnOutboxStore
       final removed = state.turns.remove(normalized.storageId);
       if (removed != null) {
         await _writeState(state);
-        await _cleanupUnowned(removed.attachments);
+        if (cleanupAttachments) await _cleanupUnowned(removed.attachments);
       } else if (state.dirty) {
         await _writeState(state);
       }

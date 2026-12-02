@@ -146,6 +146,7 @@ class AttachmentUploader {
   /// Límite conservador para no llenar el disco del agente ni reventar el
   /// timeout HTTP con base64 enorme.
   static const int maxBytes = 8 * 1024 * 1024;
+  static const int maxNativeImages = 10;
   static const int maxBatchBytes = 24 * 1024 * 1024;
   static const int maxSentImageCacheBytes = 100 * 1024 * 1024;
   static const Duration maxSentImageCacheAge = Duration(days: 30);
@@ -177,13 +178,16 @@ class AttachmentUploader {
   static Future<AttachmentDraft?> materializeForDraft(
     AttachmentDraft attachment, {
     Directory? baseDir,
+    bool asRegularFile = false,
   }) async {
     if (attachment.localId.isEmpty || attachment.localPath.isEmpty) return null;
     final source = File(attachment.localPath);
     if (!await source.exists()) return null;
     try {
       final length = await source.length();
-      final limit = isTextEmbeddable(attachment) ? maxTextBytes : maxBytes;
+      final limit = !asRegularFile && isTextEmbeddable(attachment)
+          ? maxTextBytes
+          : maxBytes;
       if (length <= 0 || length > limit) return null;
       final base = baseDir ?? await getApplicationSupportDirectory();
       final dir = Directory('${base.path}/attachment_drafts');
@@ -293,10 +297,16 @@ class AttachmentUploader {
   /// Revalida el lote justo antes de enviarlo. No confía en el tamaño guardado
   /// por el picker ni en un borrador restaurado: el archivo pudo cambiar entre
   /// selección y envío.
-  static Future<bool> validateBatch(List<AttachmentDraft> attachments) async {
+  static Future<bool> validateBatch(
+    List<AttachmentDraft> attachments, {
+    bool forSharedGateway = false,
+  }) async {
     var total = 0;
+    var nativeImages = 0;
     for (final attachment in attachments) {
-      if (_hasBlockedExtension(attachment.name)) return false;
+      if (!forSharedGateway && _hasBlockedExtension(attachment.name)) {
+        return false;
+      }
       if (attachment.localPath.isEmpty) return false;
       final file = File(attachment.localPath);
       if (!await file.exists()) return false;
@@ -306,11 +316,25 @@ class AttachmentUploader {
       } catch (_) {
         return false;
       }
-      final limit = isTextEmbeddable(attachment) ? maxTextBytes : maxBytes;
+      final limit = !forSharedGateway && isTextEmbeddable(attachment)
+          ? maxTextBytes
+          : maxBytes;
       if (length <= 0 || length > limit) return false;
       total += length;
       if (total > maxBatchBytes) return false;
-      if (attachment.isImage && !await _hasSupportedImageMagic(file)) {
+      if (forSharedGateway) {
+        try {
+          if (await readNativeImageMime(file) != null &&
+              ++nativeImages > maxNativeImages) {
+            return false;
+          }
+        } catch (_) {
+          return false;
+        }
+      }
+      if (!forSharedGateway &&
+          attachment.isImage &&
+          !await _hasSupportedImageMagic(file)) {
         return false;
       }
     }
@@ -326,51 +350,45 @@ class AttachmentUploader {
   /// a materializarse como borrador. La misma frontera se revalida al enviar.
   static bool isAllowedDocumentName(String name) => !_hasBlockedExtension(name);
 
+  /// Native Shared Gateway admission supports these four byte signatures.
+  /// Other inputs are regular files, regardless of their name or picker.
+  static String? nativeImageMime(List<int> bytes) {
+    bool at(int offset, List<int> magic) {
+      if (bytes.length < offset + magic.length) return false;
+      for (var i = 0; i < magic.length; i++) {
+        if (bytes[offset + i] != magic[i]) return false;
+      }
+      return true;
+    }
+
+    if (at(0, const [137, 80, 78, 71, 13, 10, 26, 10])) return 'image/png';
+    if (at(0, const [255, 216, 255])) return 'image/jpeg';
+    if (at(0, const [71, 73, 70, 56, 55, 97]) ||
+        at(0, const [71, 73, 70, 56, 57, 97])) {
+      return 'image/gif';
+    }
+    if (at(0, const [82, 73, 70, 70]) && at(8, const [87, 69, 66, 80])) {
+      return 'image/webp';
+    }
+    return null;
+  }
+
+  static Future<String?> readNativeImageMime(File file) async {
+    final handle = await file.open();
+    try {
+      return nativeImageMime(await handle.read(12));
+    } finally {
+      await handle.close();
+    }
+  }
+
   static Future<bool> _hasSupportedImageMagic(File file) async {
     RandomAccessFile? handle;
     try {
       handle = await file.open();
       final bytes = await handle.read(16);
-      if (bytes.length >= 8 &&
-          bytes[0] == 0x89 &&
-          bytes[1] == 0x50 &&
-          bytes[2] == 0x4e &&
-          bytes[3] == 0x47 &&
-          bytes[4] == 0x0d &&
-          bytes[5] == 0x0a &&
-          bytes[6] == 0x1a &&
-          bytes[7] == 0x0a) {
-        return true;
-      }
-      if (bytes.length >= 3 &&
-          bytes[0] == 0xff &&
-          bytes[1] == 0xd8 &&
-          bytes[2] == 0xff) {
-        return true;
-      }
-      if (bytes.length >= 6 &&
-          bytes[0] == 0x47 &&
-          bytes[1] == 0x49 &&
-          bytes[2] == 0x46 &&
-          bytes[3] == 0x38 &&
-          (bytes[4] == 0x37 || bytes[4] == 0x39) &&
-          bytes[5] == 0x61) {
-        return true;
-      }
-      if (bytes.length >= 12 &&
-          bytes[0] == 0x52 &&
-          bytes[1] == 0x49 &&
-          bytes[2] == 0x46 &&
-          bytes[3] == 0x46 &&
-          bytes[8] == 0x57 &&
-          bytes[9] == 0x45 &&
-          bytes[10] == 0x42 &&
-          bytes[11] == 0x50) {
-        return true;
-      }
-      // HEIF/HEIC/AVIF usan contenedor ISO-BMFF (`ftyp`). El decoder final del
-      // servidor decidirá la marca concreta; aquí solo impedimos texto/HTML o
-      // ejecutables renombrados como imagen.
+      if (nativeImageMime(bytes) != null) return true;
+      // HEIF/HEIC/AVIF may be decoded by legacy transports.
       return bytes.length >= 12 &&
           bytes[4] == 0x66 &&
           bytes[5] == 0x74 &&
@@ -519,17 +537,22 @@ class AttachmentUploader {
   static Future<AttachmentHistoryReference?> persistForHistory(
     AttachmentDraft attachment, {
     required int index,
+    bool forSharedGateway = false,
     Directory? baseDir,
   }) async {
     if (index < 0 || index > 99 || attachment.localPath.isEmpty) return null;
-    if (_hasBlockedExtension(attachment.name)) return null;
+    if (!forSharedGateway && _hasBlockedExtension(attachment.name)) return null;
     final source = File(attachment.localPath);
     if (!await source.exists()) return null;
     try {
       final length = await source.length();
-      final limit = isTextEmbeddable(attachment) ? maxTextBytes : maxBytes;
+      final limit = !forSharedGateway && isTextEmbeddable(attachment)
+          ? maxTextBytes
+          : maxBytes;
       if (length <= 0 || length > limit) return null;
-      if (attachment.isImage && !await _hasSupportedImageMagic(source)) {
+      if (!forSharedGateway &&
+          attachment.isImage &&
+          !await _hasSupportedImageMagic(source)) {
         return null;
       }
       final digest = (await sha256.bind(source.openRead()).first).toString();

@@ -68,6 +68,7 @@ class ConsoleComposer extends StatelessWidget {
     this.onRetryAttachment,
     this.dictation,
     this.onStop,
+    this.onCancelAttachmentSend,
     this.showStop = false,
     this.sendEnabled = true,
     this.stopEnabled = true,
@@ -105,6 +106,7 @@ class ConsoleComposer extends StatelessWidget {
 
   /// Detener el turno en curso (visible con [showStop]).
   final VoidCallback? onStop;
+  final VoidCallback? onCancelAttachmentSend;
   final bool showStop;
   final bool sendEnabled;
   final bool stopEnabled;
@@ -266,8 +268,9 @@ class ConsoleComposer extends StatelessWidget {
     );
   }
 
-  Widget _primaryAction() {
+  Widget _primaryAction(BuildContext context) {
     final voice = showBotModeToggle ? voiceModeAction : null;
+    final colors = Theme.of(context).hermes;
     return AnimatedSwitcher(
       key: const ValueKey('composer-primary-action-switcher'),
       duration: reduceMotion
@@ -285,7 +288,17 @@ class ConsoleComposer extends StatelessWidget {
           ),
         ),
       ),
-      child: voice != null
+      child: onCancelAttachmentSend != null
+          ? HermesTactileAction(
+              key: const ValueKey('cancel-attachment-send'),
+              icon: Icons.close_rounded,
+              semanticLabel: Strings.of(context).chaCancel,
+              onPressed: onCancelAttachmentSend,
+              backgroundColor: colors.surfaceVariant,
+              foregroundColor: colors.textPrimary,
+              size: 42,
+            )
+          : voice != null
           ? KeyedSubtree(key: const ValueKey('voice'), child: voice)
           : KeyedSubtree(
               key: ValueKey(showStop ? 'stop' : 'send'),
@@ -434,7 +447,7 @@ class ConsoleComposer extends StatelessWidget {
                               const SizedBox(width: 2),
                               SizedBox.square(
                                 dimension: 48,
-                                child: Center(child: _primaryAction()),
+                                child: Center(child: _primaryAction(context)),
                               ),
                             ],
                           ],

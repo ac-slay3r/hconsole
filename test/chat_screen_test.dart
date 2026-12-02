@@ -44,6 +44,7 @@ import 'package:hermes_android/main.dart';
 import 'package:hermes_android/core/companion/models/companion_presence_level.dart';
 import 'package:hermes_android/core/companion/render/companion_status_indicator.dart';
 import 'package:hermes_android/core/companion/render/companion_view.dart';
+import 'package:hermes_android/core/companion/state/companion_controller.dart';
 import 'package:hermes_android/core/config/flavor.dart';
 import 'package:hermes_android/core/widgets/hermes_spark_mascot.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
@@ -1832,6 +1833,94 @@ class _PreviewAuthorityGateway extends _UiRewindGateway {
   }
 }
 
+class _PickerOwnerGateway extends _RecordingBotModeGateway {
+  _PickerOwnerGateway(
+    super.connection, {
+    required this.shared,
+    this.offline = false,
+    this.replaceAfterPreflight = false,
+  });
+
+  final bool shared;
+  final bool offline;
+  final bool replaceAfterPreflight;
+  bool replaceOnConnect = false;
+  bool replaced = false;
+  final legacyFiles = <String>[];
+  final sharedFiles = <String>[];
+  final interrupts = <String>[];
+
+  @override
+  Future<void> interrupt(String runtimeSessionId) async {
+    interrupts.add(runtimeSessionId);
+  }
+
+  @override
+  Future<void> submitSharedAttachmentPrompt(
+    String runtimeSessionId,
+    String text,
+    List<Map<String, String>> images,
+  ) async {
+    submissions.add(text);
+  }
+
+  @override
+  Future<bool> canSubmitSharedDocuments() async {
+    if (replaceAfterPreflight) replaceOnConnect = true;
+    return usesSharedSessionAuthority;
+  }
+
+  @override
+  bool Function()? captureSharedDocumentDispatchGuard(String? session) =>
+      () => usesSharedSessionAuthority;
+
+  @override
+  Future<DesktopAttachmentResult> attachSharedDocument(
+    String session,
+    AttachmentDraft attachment, {
+    required bool Function() canDispatch,
+  }) async {
+    sharedFiles.add(attachment.name);
+    return DesktopAttachmentResult(refText: '@file:${attachment.name}');
+  }
+
+  @override
+  Future<DesktopAttachmentResult> attachFileBytes(
+    String session, {
+    required String filename,
+    required String mimeType,
+    required String contentBase64,
+  }) async {
+    legacyFiles.add(filename);
+    return DesktopAttachmentResult(refText: '@file:$filename');
+  }
+
+  @override
+  Future<void> submitQueuedPrompt(String session, String text) async {
+    submissions.add(text);
+  }
+
+  final ready = Completer<void>();
+  int connectCalls = 0;
+  bool _connected = false;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  bool get usesSharedSessionAuthority => _connected && shared && !replaced;
+
+  @override
+  Future<void> connect() async {
+    connectCalls++;
+    final replace = replaceOnConnect;
+    await ready.future;
+    if (offline) throw StateError('Picker owner offline');
+    if (replace) replaced = true;
+    _connected = true;
+  }
+}
+
 class _RecordingBotModeGateway extends TuiGatewayClient {
   _RecordingBotModeGateway(super.connection);
 
@@ -1935,8 +2024,8 @@ class _RecordingBotModeGateway extends TuiGatewayClient {
 
 /// Conexión sintética. Host 127.0.0.1 → cualquier red real (p.ej. el badge de
 /// modelo del Dashboard) falla de inmediato con «connection refused», sin colgar.
-SavedConnection _conn() => SavedConnection(
-  id: 'conn-test',
+SavedConnection _conn([String id = 'conn-test']) => SavedConnection(
+  id: id,
   label: 'Test',
   host: '127.0.0.1',
   port: 8642,
@@ -2040,6 +2129,7 @@ void main() {
   var compressionRestoreStoreNamespace = 0;
   var failOutboxWrites = false;
   var outboxWriteCalls = 0;
+  Future<void> Function()? afterOutboxWrite;
   Completer<String?>? delayedOutboxRead;
   Completer<void>? heldPreviewPrivacyRead;
   Completer<void>? previewPrivacyReadStarted;
@@ -2285,6 +2375,10 @@ void main() {
                   outboxWriteCalls++;
                 }
                 secureStore[args['key'] as String] = args['value'] as String;
+                final hook = afterOutboxWrite;
+                if (args['key'] == 'chat_turn_outbox_v1' && hook != null) {
+                  await hook();
+                }
                 return null;
               case 'read':
                 final key = args['key'] as String;
@@ -3675,7 +3769,7 @@ void main() {
     });
   }
 
-  Future<void> enableFullCompanion(WidgetTester tester) async {
+  Future<CompanionController> awaitCompanionInit(WidgetTester tester) async {
     final companion = tester
         .state<HermesAppState>(find.byType(HermesApp))
         .companion;
@@ -3690,6 +3784,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 10));
     }
     expect(companion.isInitialized, isTrue);
+    return companion;
+  }
+
+  Future<void> enableFullCompanion(WidgetTester tester) async {
+    final companion = await awaitCompanionInit(tester);
     await companion.setPresenceLevel(CompanionPresenceLevel.full);
     await tester.pump();
   }
@@ -12523,115 +12622,226 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Archivos admite lote, deduplica, aplica límite y limpia al quitar',
-    (tester) async {
-      tester.view.physicalSize = const Size(800, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      final temp = Directory.systemTemp.createTempSync(
-        'chat-attachment-picker-',
-      );
-      addTearDown(() {
-        if (temp.existsSync()) temp.deleteSync(recursive: true);
-      });
-      File pdf(String name, int marker) =>
-          File('${temp.path}/$name')
-            ..writeAsBytesSync([0x25, 0x50, 0x44, 0x46, marker]);
-      final first = pdf('primero.pdf', 1);
-      final duplicate = pdf('duplicado.pdf', 1);
-      final second = pdf('segundo.pdf', 2);
-      final source = File('${temp.path}/tarea.py')
-        ..writeAsStringSync('print("archivo visible")');
-      final blocked = File('${temp.path}/payload.apk')
-        ..writeAsBytesSync([0x50, 0x4b, 0x03, 0x04]);
-      final oversized = File('${temp.path}/grande.pdf');
-      final oversizedHandle = oversized.openSync(mode: FileMode.write);
-      oversizedHandle
-        ..setPositionSync(8 * 1024 * 1024)
-        ..writeByteSync(0)
-        ..closeSync();
-
-      PlatformFile platformFile(File file) => PlatformFile(
-        name: file.uri.pathSegments.last,
-        path: file.path,
-        size: file.lengthSync(),
-      );
-      final picker = _FakeFilePicker(
-        FilePickerResult([
-          platformFile(first),
-          platformFile(duplicate),
-          platformFile(second),
-          platformFile(source),
-          platformFile(blocked),
-          platformFile(oversized),
-        ]),
-      );
-      FilePicker.platform = picker;
-      addTearDown(() => FilePicker.platform = _FakeFilePicker(null));
-
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(pathProvider, (call) async => temp.path);
-      addTearDown(
-        () => TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathProvider, null),
-      );
-
-      await pumpChat(tester);
-      await tester.tap(find.byKey(const ValueKey('composer-add')));
-      await tester.pump();
-      tester
-          .widget<MenuItemButton>(find.byType(MenuItemButton).last)
-          .onPressed!();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)),
-      );
-      for (
-        var frame = 0;
-        frame < 240 && find.byType(AttachmentCard).evaluate().length < 3;
-        frame++
-      ) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+  for (final route in [
+    'legacy',
+    'cold legacy',
+    'cold shared',
+    'offline',
+    'cross-owner draft',
+  ]) {
+    testWidgets(
+      'Archivos admite lote, deduplica, aplica límite y limpia al quitar ($route)',
+      (tester) async {
+        final replacesOwner = route == 'cross-owner draft';
+        final sharedOwner = route == 'cold shared' || replacesOwner;
+        final allowsArbitraryFiles = sharedOwner || route == 'offline';
+        final expectedCards = allowsArbitraryFiles ? 5 : 3;
+        // The draft mutation fence is process-wide; don't leave test-owned
+        // writes queued in a fake clock zone for the next widget fixture.
+        addTearDown(LocalConversationCleanupFence.resetForTesting);
+        tester.view.physicalSize = const Size(800, 1000);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final temp = Directory.systemTemp.createTempSync(
+          'chat-attachment-picker-',
         );
-        await tester.pump(const Duration(milliseconds: 10));
-      }
+        addTearDown(() {
+          if (temp.existsSync()) temp.deleteSync(recursive: true);
+        });
+        File pdf(String name, int marker) =>
+            File('${temp.path}/$name')
+              ..writeAsBytesSync([0x25, 0x50, 0x44, 0x46, marker]);
+        final first = pdf('primero.pdf', 1);
+        final duplicate = pdf('duplicado.pdf', 1);
+        final second = pdf('segundo.pdf', 2);
+        final source = File('${temp.path}/tarea.py')
+          ..writeAsStringSync('print("archivo visible")');
+        final blocked = File('${temp.path}/payload.apk')
+          ..writeAsBytesSync([0x50, 0x4b, 0x03, 0x04]);
+        final longSource = File('${temp.path}/long.txt')
+          ..writeAsStringSync('a' * (AttachmentUploader.maxTextBytes + 1));
+        final oversized = File('${temp.path}/grande.pdf');
+        final oversizedHandle = oversized.openSync(mode: FileMode.write);
+        oversizedHandle
+          ..setPositionSync(8 * 1024 * 1024)
+          ..writeByteSync(0)
+          ..closeSync();
 
-      expect(picker.requestedAllowMultiple, isTrue);
-      expect(picker.requestedType, FileType.any);
-      expect(picker.requestedExtensions, isNull);
-      expect(find.byType(AttachmentCard), findsNWidgets(3));
-      expect(find.text('primero.pdf'), findsOneWidget);
-      expect(find.text('duplicado.pdf'), findsNothing);
-      expect(find.text('segundo.pdf'), findsOneWidget);
-      expect(find.text('tarea.py'), findsOneWidget);
-      expect(find.text('payload.apk'), findsNothing);
-      expect(find.textContaining('8 MB'), findsOneWidget);
-      final draftsDir = Directory('${temp.path}/attachment_drafts');
-      expect(draftsDir.listSync().whereType<File>(), hasLength(3));
-
-      final firstCard = find.byType(AttachmentCard).first;
-      await tester.tap(
-        find.descendant(of: firstCard, matching: find.byIcon(Icons.close)),
-      );
-      await tester.pump();
-      for (
-        var frame = 0;
-        frame < 40 && draftsDir.listSync().whereType<File>().length > 1;
-        frame++
-      ) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        PlatformFile platformFile(File file) => PlatformFile(
+          name: file.uri.pathSegments.last,
+          path: file.path,
+          size: file.lengthSync(),
         );
-        await tester.pump(const Duration(milliseconds: 10));
-      }
-      expect(find.byType(AttachmentCard), findsNWidgets(2));
-      expect(draftsDir.listSync().whereType<File>(), hasLength(2));
-      expect(tester.takeException(), isNull);
-    },
-  );
+        final picker = _FakeFilePicker(
+          FilePickerResult([
+            platformFile(first),
+            platformFile(duplicate),
+            platformFile(second),
+            platformFile(source),
+            platformFile(blocked),
+            platformFile(longSource),
+            platformFile(oversized),
+          ]),
+        );
+        FilePicker.platform = picker;
+        addTearDown(() => FilePicker.platform = _FakeFilePicker(null));
+
+        const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+        TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProvider, (call) async => temp.path);
+        addTearDown(
+          () => TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathProvider, null),
+        );
+
+        final connection = route == 'legacy'
+            ? _conn('picker-legacy')
+            : _remoteConn('picker-$route');
+        final gateway = route == 'legacy'
+            ? null
+            : _PickerOwnerGateway(
+                connection,
+                shared: sharedOwner,
+                offline: route == 'offline',
+                replaceAfterPreflight: replacesOwner,
+              );
+        final chat = await pumpChat(
+          tester,
+          connection: connection,
+          desktopGateway: gateway,
+          attachDesktopRuntimeOnLoad: false,
+          initialPreferences: {
+            if (replacesOwner) 'approval_global_mode': 'yolo',
+          },
+        );
+        if (route == 'offline' || replacesOwner) {
+          await tester.enterText(find.byType(TextField), 'Editable draft');
+        }
+        await tester.tap(find.byKey(const ValueKey('composer-add')));
+        await tester.pump();
+        final connectsBeforePick = gateway?.connectCalls ?? 0;
+        tester
+            .widget<MenuItemButton>(find.byType(MenuItemButton).last)
+            .onPressed!();
+        var negotiated = false;
+        if (gateway != null) {
+          await tester.pump();
+          expect(gateway.isConnected, isFalse);
+          expect(chat.usesSharedQueueForComposer, isFalse);
+          negotiated = gateway.connectCalls > connectsBeforePick;
+          gateway.ready.complete();
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        for (
+          var frame = 0;
+          frame < 240 &&
+              find.byType(AttachmentCard).evaluate().length < expectedCards;
+          frame++
+        ) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+
+        expect(picker.requestedAllowMultiple, isTrue);
+        expect(picker.requestedType, FileType.any);
+        expect(picker.requestedExtensions, isNull);
+        expect(find.byType(AttachmentCard), findsNWidgets(expectedCards));
+        expect(find.text('primero.pdf'), findsOneWidget);
+        expect(find.text('duplicado.pdf'), findsNothing);
+        expect(find.text('segundo.pdf'), findsOneWidget);
+        expect(find.text('tarea.py'), findsOneWidget);
+        expect(
+          find.text('payload.apk'),
+          allowsArbitraryFiles ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.text('long.txt'),
+          allowsArbitraryFiles ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.textContaining(allowsArbitraryFiles ? '8 MB' : '256 KB'),
+          findsOneWidget,
+        );
+        if (gateway != null) expect(negotiated, isTrue);
+        expect(chat.usesSharedQueueForComposer, sharedOwner);
+        if (replacesOwner) {
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.runAsync(() async {
+            await tester.tap(find.byKey(const ValueKey('send')));
+            await Future<void>.delayed(const Duration(milliseconds: 150));
+          });
+          for (var frame = 0; frame < 100 && !gateway!.replaced; frame++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+          }
+          expect(gateway!.replaced, isTrue);
+          await tester.pump(const Duration(milliseconds: 600));
+          expect(chat.queuedEntries, isEmpty);
+          expect(gateway.legacyFiles, isEmpty);
+          expect(gateway.sharedFiles, isEmpty);
+          expect(gateway.submissions, isEmpty);
+          expect(outboxWriteCalls, 0);
+          expect(find.text('Editable draft'), findsOneWidget);
+          expect(find.byType(AttachmentCard), findsNWidgets(expectedCards));
+          await tester.enterText(find.byType(TextField), 'Still editable');
+          expect(find.text('Still editable'), findsOneWidget);
+        }
+        if (route == 'offline') {
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.tap(find.byKey(const ValueKey('send')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 600));
+          expect(chat.queuedEntries, isEmpty);
+          expect(gateway!.submissions, isEmpty);
+          expect(find.text('Editable draft'), findsOneWidget);
+          expect(find.byType(AttachmentCard), findsNWidgets(expectedCards));
+          expect(
+            find.textContaining('Your draft is unchanged'),
+            findsOneWidget,
+          );
+        }
+        final draftsDir = Directory('${temp.path}/attachment_drafts');
+        expect(
+          draftsDir.listSync().whereType<File>(),
+          hasLength(expectedCards),
+        );
+
+        final firstCard = find.byType(AttachmentCard).first;
+        await tester.tap(
+          find.descendant(of: firstCard, matching: find.byIcon(Icons.close)),
+        );
+        await tester.pump();
+        for (
+          var frame = 0;
+          frame < 40 &&
+              draftsDir.listSync().whereType<File>().length >= expectedCards;
+          frame++
+        ) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(find.byType(AttachmentCard), findsNWidgets(expectedCards - 1));
+        expect(
+          draftsDir.listSync().whereType<File>(),
+          hasLength(expectedCards - 1),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('el límite total de adjuntos usa copy de lote, no de archivo', (
     tester,
@@ -18110,7 +18320,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.textContaining('Attachments are not supported for Shared Gateway'),
+        find.textContaining('Shared Gateway attachment staging is unavailable'),
         findsOneWidget,
       );
       expect(
@@ -18122,6 +18332,172 @@ void main() {
       expect(stored.keys, [previous.storageId]);
     },
   );
+
+  for (final (holdWrite, leaveImmediately) in [
+    (1, false),
+    (2, false),
+    (1, true),
+    (2, true),
+  ]) {
+    testWidgets('composer cancels Shared attachment enqueue at write $holdWrite'
+        '${leaveImmediately ? ' and leaves immediately' : ''}', (tester) async {
+      mockCompanionStorage();
+      final directory = Directory.systemTemp.createTempSync('shared-cancel-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/fixture.txt')
+        ..writeAsStringSync('local fixture');
+      final attachment = AttachmentDraft(
+        localId: 'shared-cancel-file',
+        type: AttachmentType.document,
+        name: 'fixture.txt',
+        mimeType: 'text/plain',
+        sizeBytes: file.lengthSync(),
+        localPath: file.path,
+      );
+      final connection = _remoteConn('conn-shared-cancel-$holdWrite');
+      final gateway = _PickerOwnerGateway(connection, shared: true);
+      gateway.ready.complete();
+      const draftText = 'Keep this draft';
+      secureStore[ChatDraftStore.keyForTesting(
+        connection.id,
+        'sess-test',
+        profile: 'default',
+      )] = jsonEncode({
+        'savedAt': DateTime.now().millisecondsSinceEpoch,
+        'text': draftText,
+        'attachments': [attachment.toJson()],
+      });
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: gateway,
+        chatState: holdWrite == 2
+            ? ChatPipelineState.streaming
+            : ChatPipelineState.idle,
+        attachDesktopRuntimeOnLoad: false,
+        initialPreferences: {'approval_global_mode': 'yolo'},
+      );
+      // The test may dispose the whole app mid-write. Finish unrelated
+      // companion startup before arming the outbox and draft timing checks.
+      await awaitCompanionInit(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      final field = find.byType(TextField);
+      final chip = find.byKey(
+        const ValueKey('attachment-card-shared-cancel-file'),
+      );
+      expect(tester.widget<TextField>(field).controller?.text, draftText);
+      expect(chip, findsOneWidget);
+
+      const latestText = 'Latest text before cancelling';
+      if (leaveImmediately) await tester.enterText(field, latestText);
+      // Hold the reply after the platform has written the reservation bytes.
+      const outboxKey = 'chat_turn_outbox_v1';
+      final held = Completer<void>();
+      final release = Completer<void>();
+      final cancel = find.byKey(const ValueKey('cancel-attachment-send'));
+      var cancelWasTappable = false;
+      var writes = 0;
+      afterOutboxWrite = () async {
+        if (++writes != holdWrite) return;
+        held.complete();
+        await release.future;
+      };
+      try {
+        final send = find.byKey(const ValueKey('send'));
+        expect(send.hitTestable(), findsOneWidget);
+        await tester.runAsync(() => tester.tap(send));
+        for (var frame = 0; frame < 100 && !held.isCompleted; frame++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
+        expect(held.isCompleted, isTrue, reason: 'outbox writes: $writes');
+        final stored = jsonDecode(secureStore[outboxKey]!) as Map;
+        final reservation = stored.values.single as Map;
+        expect(
+          reservation['queue_promotion_token'],
+          startsWith(holdWrite == 1 ? 'reserved:' : 'promoting:'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 230));
+        expect(gateway.sharedFiles, isEmpty);
+        expect(gateway.submissions, isEmpty);
+        expect(find.byKey(const ValueKey('stop')).hitTestable(), findsNothing);
+        cancelWasTappable = cancel.hitTestable().evaluate().length == 1;
+        if (cancelWasTappable) await tester.tap(cancel);
+        if (leaveImmediately) {
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+      } finally {
+        release.complete();
+        afterOutboxWrite = null;
+      }
+
+      for (var frame = 0; frame < 50; frame++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (!leaveImmediately &&
+            tester.widget<TextField>(field).enabled == true) {
+          break;
+        }
+      }
+      expect(
+        cancelWasTappable,
+        isTrue,
+        reason: 'composer must offer local cancel',
+      );
+      expect(cancel.hitTestable(), findsNothing);
+      expect(chat.queuedEntries, isEmpty);
+      expect(gateway.sharedFiles, isEmpty);
+      expect(gateway.legacyFiles, isEmpty);
+      expect(gateway.submissions, isEmpty);
+      expect(gateway.interrupts, isEmpty);
+      if (holdWrite == 2) expect(chat.state, ChatPipelineState.streaming);
+      // A recovery read hides unapproved reservations, so inspect raw bytes too.
+      expect(jsonDecode(secureStore[outboxKey] ?? '{}'), isEmpty);
+      const editedText = 'Edited after cancelling';
+      if (!leaveImmediately) {
+        expect(tester.widget<TextField>(field).controller?.text, draftText);
+        expect(chip, findsOneWidget);
+        expect(tester.widget<TextField>(field).enabled, isTrue);
+        await tester.enterText(field, editedText);
+        expect(find.text(editedText), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 650));
+      }
+      expect(
+        await TurnOutboxStore().loadAllForChat(
+          connection.id,
+          'sess-test',
+          profile: 'default',
+        ),
+        isEmpty,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final reopenedGateway = _PickerOwnerGateway(connection, shared: true);
+      reopenedGateway.ready.complete();
+      final reopenedChat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: reopenedGateway,
+        attachDesktopRuntimeOnLoad: false,
+      );
+      await awaitCompanionInit(tester);
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(
+        tester.widget<TextField>(field).controller?.text,
+        leaveImmediately ? latestText : editedText,
+      );
+      expect(chip, findsOneWidget);
+      expect(tester.widget<TextField>(field).enabled, isTrue);
+      expect(reopenedChat.queuedEntries, isEmpty);
+      expect(reopenedGateway.sharedFiles, isEmpty);
+      expect(reopenedGateway.submissions, isEmpty);
+    });
+  }
 
   testWidgets(
     'unconfirmed predecessor queues a follow-up only after durable save',

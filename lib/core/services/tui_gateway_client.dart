@@ -12,6 +12,7 @@ import 'bot_profile_client.dart';
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File;
 import 'dart:math' show Random, min;
 
 import 'package:crypto/crypto.dart';
@@ -40,6 +41,7 @@ import '../models/prepared_turn.dart';
 import '../models/profile_pet.dart';
 import '../models/session_activity_history.dart';
 import 'capability_payload_sanitizer.dart';
+import 'attachment_uploader.dart';
 import 'connection_manager.dart';
 import 'desktop_control_gateway.dart';
 import 'desktop_gateway_capabilities.dart';
@@ -102,6 +104,7 @@ abstract final class SanitizedRpcFailureFactory {
     'sudo.respond',
     'secret.respond',
     'file.attach',
+    'prompt.submit',
   };
 
   static TuiGatewayRpcError remote(String method, {int? safeCode}) {
@@ -2968,6 +2971,13 @@ class TuiGatewayClient
         timeout: timeout,
       );
     }
+    if (method == 'prompt.submit' && params.containsKey('attachments')) {
+      throw const TuiGatewayRpcError(
+        'prompt.submit',
+        'Shared Gateway connection changed before dispatch',
+        origin: CompressionFailureOrigin.localPreflight,
+      );
+    }
     if (method == 'prompt.submit') {
       final language = Zone.current[_replyLanguageZoneKey];
       if (_replyLanguageCapabilityAllowed == true &&
@@ -3053,7 +3063,12 @@ class TuiGatewayClient
     } else {
       // Never turn a legacy rewind, interrupted or strict send into a plain queue send.
       if (wire.keys.any(
-        (key) => !const {'session_id', 'text', 'queued'}.contains(key),
+        (key) => !const {
+          'session_id',
+          'text',
+          'queued',
+          'attachments',
+        }.contains(key),
       )) {
         throw preflight(
           'Shared Gateway does not support this prompt submission mode',
@@ -3114,6 +3129,7 @@ class TuiGatewayClient
           method,
           wire,
           timeout: timeout,
+          redactRemoteError: wire.containsKey('attachments'),
           onWireAttempt: persistence?.onWireAttempt,
         );
       } on TuiGatewayRpcError {
@@ -6525,6 +6541,28 @@ class TuiGatewayClient
     _markWatchdogRuntimeBusy(runtimeSessionId);
   }
 
+  Future<void> submitSharedAttachmentPrompt(
+    String runtimeSessionId,
+    String text,
+    List<Map<String, String>> images,
+  ) async {
+    if (!usesSharedSessionAuthority ||
+        images.isEmpty ||
+        Zone.current[_sharedSubmissionZoneKey] == null) {
+      throw const TuiGatewayRpcError(
+        'prompt.submit',
+        'Shared Gateway image submission is unavailable',
+        origin: CompressionFailureOrigin.localPreflight,
+      );
+    }
+    await _requestPromptSubmit({
+      'session_id': runtimeSessionId,
+      'text': text,
+      'attachments': images,
+    });
+    _markWatchdogRuntimeBusy(runtimeSessionId);
+  }
+
   @override
   Future<void> submitInterruptedPrompt(
     String runtimeSessionId,
@@ -6762,6 +6800,17 @@ class TuiGatewayClient
     }
   }
 
+  /// Snapshot the negotiated legacy socket without reconnecting or upgrading.
+  bool Function() captureLegacyAttachmentOwner() {
+    final generation = _socketGeneration;
+    final channel = _channel;
+    return () =>
+        isConnected &&
+        !usesSharedSessionAuthority &&
+        generation == _socketGeneration &&
+        identical(channel, _channel);
+  }
+
   /// Keep upload, session binding and admission on the same owner. Before a
   /// session is bound, the guard permits creation only on this socket.
   bool Function()? captureSharedDocumentDispatchGuard(
@@ -6788,6 +6837,69 @@ class TuiGatewayClient
             _sharedSessions[runtimeSessionId] == session);
   }
 
+  Future<Map<String, String>> stageSharedImage(
+    String runtimeSessionId,
+    AttachmentDraft attachment, {
+    required String mime,
+    required bool Function() canDispatch,
+  }) async {
+    const refused = TuiGatewayRpcError(
+      'file.attach',
+      'Could not stage an image for this Shared Gateway chat.',
+      origin: CompressionFailureOrigin.localPreflight,
+    );
+    final session = _sharedSessions[runtimeSessionId];
+    final sameOwner = captureSharedDocumentDispatchGuard(runtimeSessionId);
+    bool current() => sameOwner?.call() == true && canDispatch();
+    if (session == null || !current()) throw refused;
+    final home = session.profileId
+        .replaceAll('\\', '/')
+        .replaceFirst(RegExp(r'/+$'), '');
+    if (!home.startsWith('/') && !RegExp(r'^[A-Za-z]:/').hasMatch(home)) {
+      throw refused;
+    }
+    try {
+      final file = File(attachment.localPath);
+      final handle = await file.open();
+      final List<int> bytes;
+      try {
+        bytes = await handle.read(AttachmentUploader.maxBytes + 1);
+      } finally {
+        await handle.close();
+      }
+      if (bytes.length > AttachmentUploader.maxBytes ||
+          AttachmentUploader.nativeImageMime(bytes) != mime ||
+          !current()) {
+        throw refused;
+      }
+      final stage = await _dashboard.stageChatImage(
+        filename: attachment.name,
+        mime: mime,
+        bytes: bytes,
+        profile: session.selector,
+        canDispatch: current,
+      );
+      final path = stage['path'];
+      final name = stage['name'];
+      if (!current() ||
+          stage['ok'] != true ||
+          path is! String ||
+          name is! String ||
+          !RegExp(r'^dashboard_[A-Za-z0-9_.-]+$').hasMatch(name) ||
+          stage['bytes'] != bytes.length ||
+          stage['mime_type'] != mime ||
+          !{
+            '$home/cache/images/$name',
+            '$home/image_cache/$name',
+          }.contains(path.replaceAll('\\', '/'))) {
+        throw refused;
+      }
+      return {'path': path, 'mime': mime};
+    } catch (_) {
+      throw refused;
+    }
+  }
+
   /// Webapp document staging is separate from image admission. Only the
   /// server-issued receipt goes to file.attach; only its reference goes in
   /// the prompt. Never follow a replacement socket or upload endpoint here.
@@ -6804,10 +6916,7 @@ class TuiGatewayClient
     final session = _sharedSessions[runtimeSessionId];
     final sameOwner = captureSharedDocumentDispatchGuard(runtimeSessionId);
     bool current() => sameOwner?.call() == true && canDispatch();
-    if (attachment.isImage ||
-        !current() ||
-        !await canSubmitSharedDocuments() ||
-        !current()) {
+    if (!current() || !await canSubmitSharedDocuments() || !current()) {
       throw refused;
     }
     final receipt = await _dashboard.stageChatDocument(

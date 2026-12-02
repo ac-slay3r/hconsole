@@ -110,6 +110,74 @@ void main() {
       ActiveTurnDelivery(prepared: snapshot, store: store ?? TurnOutboxStore());
 
   test(
+    'A stale attachment promotion cannot authorize a replacement slot',
+    () async {
+      final producer = TurnOutboxStore();
+      final reader = TurnOutboxStore();
+      final input = turn(
+        session: 'canonical',
+        profile: 'default',
+        queued: true,
+        state: PreparedTurnState.pendingQueueAdmission,
+      ).copyWith(queueDashboardBase: bindingBase);
+      final original = await producer.appendSharedQueue(input);
+      await reader.deleteReturningAttachmentsToComposer(original);
+      final replacement = await reader.appendSharedQueue(input);
+      expect(replacement.storageId, original.storageId);
+      expect(replacement.queueOrder, original.queueOrder);
+      await expectLater(
+        producer.promotePendingSharedQueue(original, canPromote: () => true),
+        throwsStateError,
+      );
+      expect(
+        (await reader.readQueueIdentity(replacement))?.toJson(),
+        replacement.toJson(),
+      );
+    },
+  );
+
+  test(
+    'Attachment rollback cannot erase a second reader staging claim',
+    () async {
+      final producer = TurnOutboxStore();
+      final reader = TurnOutboxStore();
+      final pending = await producer.appendSharedQueue(
+        turn(
+          session: 'canonical',
+          profile: 'default',
+          queued: true,
+          state: PreparedTurnState.pendingQueueAdmission,
+        ).copyWith(queueDashboardBase: bindingBase),
+      );
+      final promoted = await producer.promotePendingSharedQueue(
+        pending,
+        canPromote: () => true,
+      );
+      final delivery = queueReader(
+        (await reader.readQueueIdentity(promoted))!,
+        reader,
+      );
+      expect(
+        await delivery.beginTransport(
+          PreparedTurnTransport.desktop,
+          stageSharedDocuments: true,
+        ),
+        isTrue,
+      );
+      expect(delivery.current.isSharedDocumentStaging, isTrue);
+      expect(delivery.current.queuePromotionToken, isNull);
+      await expectLater(
+        producer.deleteReturningAttachmentsToComposer(promoted),
+        throwsStateError,
+      );
+      expect(
+        (await reader.readQueueIdentity(delivery.current))?.toJson(),
+        delivery.current.toJson(),
+      );
+    },
+  );
+
+  test(
     'Shared FIFO simultaneous readers cannot both acquire the transport head',
     () async {
       final head = queuedHead();

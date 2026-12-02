@@ -178,6 +178,13 @@ void main() {
       AttachmentUploader.maxTextBytes + 1,
     );
 
+    expect(
+      await AttachmentUploader.validateBatch([
+        textDraft(oversized),
+      ], forSharedGateway: true),
+      isTrue,
+      reason: 'Shared sends unmodified bytes, not inline text',
+    );
     expect(await AttachmentUploader.validateBatch([textDraft(exact)]), isTrue);
     expect(
       await AttachmentUploader.validateBatch([textDraft(oversized)]),
