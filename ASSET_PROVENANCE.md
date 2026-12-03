@@ -23,9 +23,11 @@ repository. It makes no broader trademark claim and grants no trademark rights.
 | `assets/branding/hermes_console_hero.svg` | Editable repository hero | Project-authored vector composition using the owner-selected Hermes Console identity | GPL-3.0-only | `455f918d7fe75605831cf0e692848bf261d08ba57dafb838e9443ef6afa3e9e0` |
 | `assets/branding/hermes_console_hero.png` | Raster repository hero | PNG render of `hermes_console_hero.svg` | GPL-3.0-only | `456f6743ca3bc463009bc822c06c5c042f383ad075a70e39d2d4294834659883` |
 
-The launcher, adaptive-icon and splash PNGs below are raster derivatives of
-this identity generated for Android densities and flavors. Their complete
-file-by-file digest manifest is
+The Android launcher, adaptive-icon and splash PNGs use the project-authored
+hconsole Beacon: two diagonal blocks from Conway's Game of Life, rendered in
+the app's existing Amber palette. The assets are distributed under
+`GPL-3.0-only`. Regenerate them with `python3 tool/generate_beacon_branding.py`.
+Their file-by-file digest manifest is
 [`assets/branding/android-launcher-splash.sha256`](assets/branding/android-launcher-splash.sha256).
 
 The geometric Spark symbol is project-native artwork authored for Hermes

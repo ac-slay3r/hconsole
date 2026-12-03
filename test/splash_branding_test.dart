@@ -6,6 +6,7 @@ import 'package:hermes_android/core/screens/splash_screen.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/core/theme/theme_contrast.dart';
 import 'package:hermes_android/core/widgets/animated_hermes_logo.dart';
+import 'package:hermes_android/core/widgets/startup_snark.dart';
 
 void main() {
   ColorFilter expectedTint(Color accent) {
@@ -154,7 +155,7 @@ void main() {
     expect(decoration.gradient, isNull);
   });
 
-  testWidgets('splash tints the complete brand with the active theme', (
+  testWidgets('splash uses the active theme for Snark and real progress', (
     tester,
   ) async {
     final theme = AppTheme.fromId('crimson');
@@ -163,47 +164,43 @@ void main() {
         ThemeContrast.meets(colors.accent, colors.background, minimum: 3)
         ? colors.accent
         : colors.accentText;
-    var completed = false;
-
+    final progress = ValueNotifier<double>(0.34);
+    addTearDown(progress.dispose);
     await tester.pumpWidget(
       MaterialApp(
         theme: theme,
-        home: SplashScreen(onDone: () => completed = true),
+        home: SplashScreen(
+          ready: false,
+          progress: progress,
+          onDone: () => fail('not ready'),
+        ),
       ),
     );
+    final painter =
+        tester
+                .widget<CustomPaint>(find.byKey(const ValueKey('splash-snark')))
+                .painter!
+            as StartupSnarkPainter;
+    expect(painter.accent, expected);
+    expect(
+      tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
+      colors.background,
+    );
+    expect(
+      tester
+          .widget<Container>(find.byKey(const ValueKey('splash-progress-fill')))
+          .color,
+      expected,
+    );
+    expect(find.text('34%'), findsOneWidget);
     await tester.pump();
-
-    final logo = tester.widget<AnimatedHermesLogo>(
-      find.byType(AnimatedHermesLogo),
-    );
-    expect(logo.color, expected);
-    expect(find.byType(LinearProgressIndicator), findsNothing);
-    expect(find.byKey(const ValueKey('splash-progress-bar')), findsOneWidget);
-    final fill = tester.widget<Container>(
-      find.byKey(const ValueKey('splash-progress-fill')),
-    );
-    expect(fill.color, expected);
-    expect(find.byKey(const Key('animated_hermes_logo_tint')), findsOneWidget);
-
-    final beforePercent = tester
-        .widget<Text>(find.byKey(const ValueKey('splash-progress-percent')))
-        .data;
     await tester.pump(const Duration(milliseconds: 450));
-    final midwayPercent = tester
-        .widget<Text>(find.byKey(const ValueKey('splash-progress-percent')))
-        .data;
-    expect(midwayPercent, isNot(beforePercent));
-
-    await tester.pump(const Duration(milliseconds: 2550));
-    expect(completed, isFalse);
-    final leaving = tester.widget<AnimatedOpacity>(
-      find.byKey(const Key('splash-content-opacity')),
-    );
-    expect(leaving.opacity, 0);
-    final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
-    expect(scaffold.backgroundColor, colors.background);
-    await tester.pump(const Duration(milliseconds: 460));
-    expect(completed, isTrue);
+    final next =
+        tester
+                .widget<CustomPaint>(find.byKey(const ValueKey('splash-snark')))
+                .painter!
+            as StartupSnarkPainter;
+    expect(next.generation, greaterThan(painter.generation));
   });
 
   testWidgets('splash projects real startup milestones as a percentage', (
@@ -281,41 +278,21 @@ void main() {
     },
   );
 
-  testWidgets('splash waits for Home readiness after its minimum duration', (
+  testWidgets('splash waits for Home readiness, not for motion', (
     tester,
   ) async {
-    var completed = false;
+    var completed = 0;
     var ready = false;
-
     Widget app() => MaterialApp(
-      home: SplashScreen(ready: ready, onDone: () => completed = true),
+      home: SplashScreen(ready: ready, onDone: () => completed++),
     );
-
     await tester.pumpWidget(app());
-    await tester.pump(const Duration(milliseconds: 3360));
-
-    expect(completed, isFalse);
-    expect(
-      tester
-          .widget<AnimatedOpacity>(
-            find.byKey(const Key('splash-content-opacity')),
-          )
-          .opacity,
-      1,
-    );
-
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(completed, 0);
     ready = true;
     await tester.pumpWidget(app());
-    await tester.pump();
-    expect(
-      tester
-          .widget<AnimatedOpacity>(
-            find.byKey(const Key('splash-content-opacity')),
-          )
-          .opacity,
-      0,
-    );
-    await tester.pump(const Duration(milliseconds: 460));
-    expect(completed, isTrue);
+    expect(completed, 1);
+    await tester.pumpWidget(app());
+    expect(completed, 1);
   });
 }
