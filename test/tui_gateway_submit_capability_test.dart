@@ -198,10 +198,109 @@ class _ReconnectDuringAttachmentAdmission extends TuiGatewayClient {
   }
 }
 
+class _ScheduledReceiptGateway extends TuiGatewayClient {
+  _ScheduledReceiptGateway(super.connection)
+    : super(dashboard: _CapabilityDashboardClient());
+
+  final reads = <PreparedSharedPrompt>[];
+  Completer<void>? holdRead;
+
+  @override
+  Future<({String status, String? outcome, String? output})?>
+  readPersistedSharedPromptReceipt(PreparedSharedPrompt scope) async {
+    reads.add(scope);
+    await holdRead?.future;
+    return (status: 'started', outcome: null, output: null);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
   SharedPreferences.setMockInitialValues({});
+  testWidgets('passive session invalidation leaves the receipt budget alone', (
+    tester,
+  ) async {
+    final connection = _connectionFor(1);
+    final gateway = _ScheduledReceiptGateway(connection);
+    final service = ActiveChatService(
+      compressionRestoreStore: testCompressionRestoreStore(),
+    );
+    addTearDown(service.dispose);
+    final chat = service.attach(
+      connection: connection,
+      sessionId: 'fixture-session',
+      sessionTitle: 'Fixture',
+      desktopGateway: gateway,
+      storedMessageLoader: (_, _) async => const [],
+      disableForegroundKeepAlive: true,
+    );
+    final scope = PreparedSharedPrompt(
+      dashboardBase: gateway.sharedDashboardBase!,
+      sessionId: 'fixture-session',
+      profileId: 'owner',
+      submissionId: 'saved-turn',
+      admissionId: 'saved-admission',
+    );
+    final store = _RecordingOutbox();
+    await chat.reconcileAmbiguousTurn(
+      PreparedTurn(
+        connectionId: connection.id,
+        sessionId: scope.sessionId,
+        clientTurnId: scope.submissionId,
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        text: 'saved turn',
+        attachments: const [],
+        model: '',
+        profile: '',
+        transport: PreparedTurnTransport.sharedDesktop,
+        state: PreparedTurnState.accepted,
+        sharedPrompt: scope,
+      ),
+      store,
+    );
+    Future<bool> invalidate() => service.invalidateDurableSession(
+      connectionId: connection.id,
+      profile: '',
+      sessionId: scope.sessionId,
+    );
+
+    expect(gateway.reads, [scope]);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(await invalidate(), isFalse);
+    expect(gateway.reads, hasLength(1));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(gateway.reads, hasLength(2), reason: 'original timer still fires');
+
+    for (final seconds in [1, 2, 4, 8, 8, 8]) {
+      await tester.pump(Duration(seconds: seconds));
+    }
+    expect(gateway.reads, hasLength(8));
+    expect(await invalidate(), isFalse);
+    await tester.pump(const Duration(minutes: 1));
+    expect(gateway.reads, hasLength(8), reason: 'budget stays exhausted');
+
+    final read = gateway.holdRead = Completer<void>();
+    final resume = service.reconcileAfterResume();
+    await tester.pump();
+    expect(gateway.reads, hasLength(9), reason: 'app resume starts a new read');
+    final concurrentCheck = chat.checkUnconfirmedSharedDelivery();
+    expect(await invalidate(), isFalse);
+    await tester.pump();
+    expect(gateway.reads, hasLength(9), reason: 'only one read is in flight');
+    read.complete();
+    await resume;
+    await concurrentCheck;
+
+    await tester.pump(const Duration(milliseconds: 499));
+    expect(gateway.reads, hasLength(9));
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(gateway.reads, List.filled(10, scope));
+    expect(chat.deliveryBlocksDispatch, isTrue);
+    expect(store.deletes, isEmpty);
+    service.dispose();
+  });
   for (final scenario in [
     'new',
     'existing',
@@ -1293,6 +1392,9 @@ void main() {
     'durable Shared receipt is saved before early terminal cleanup',
     'cold recovery requires exact terminal receipt without resubmitting',
     'cold recovery drains FIFO only after a nonterminal receipt becomes terminal',
+    'cold recovery drains FIFO after one transient receipt RPC error',
+    'cold recovery drains FIFO after the receipt socket drops',
+    'cold recovery drains FIFO after one transient authority probe error',
     'cold recovery binds a provisional route and drains FIFO from its canonical outbox',
     'cold recovery reopens the provisional route after predecessor retirement before FIFO dispatch',
     'cold recovery stale reader settles the exact compacted admission without draining twice',
@@ -1334,13 +1436,21 @@ void main() {
       final retiresBeforeDrain =
           staleReader || scenario.contains('retirement before FIFO');
       final fifo = retiresBeforeDrain || scenario.contains('drains FIFO');
+      final transientReceipt = scenario.contains('transient receipt RPC error');
+      final receiptSocketDrops = scenario.contains('receipt socket drops');
+      final transientAuthority = scenario.contains(
+        'transient authority probe error',
+      );
+      var authorityReads = 0;
       var matchingReceipt = fifo;
       final drained = Completer<void>();
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
       final sends = <Map<String, dynamic>>[];
+      var socketsOpened = 0;
       server.listen((request) async {
         final socket = await WebSocketTransformer.upgrade(request);
+        socketsOpened++;
         void event(String type, Map<String, dynamic> payload, [int? seq]) {
           socket.add(
             jsonEncode({
@@ -1364,6 +1474,7 @@ void main() {
           final frame = jsonDecode(raw as String) as Map<String, dynamic>;
           final params = frame['params'] as Map<String, dynamic>;
           final method = frame['method'];
+          if (method == 'runtime.describe') authorityReads++;
           final supportedCreate = scenario == 'accepted'
               ? const {
                   'source': 'gui',
@@ -1391,6 +1502,10 @@ void main() {
               'include_result': true,
               'profile': 'default',
             });
+            if (receiptSocketDrops && receiptReads == 1) {
+              await socket.close();
+              break;
+            }
           }
           if (method == 'prompt.submit') {
             sends.add(params);
@@ -1463,6 +1578,14 @@ void main() {
               if ((stopDuringSave || stopAfterWire) &&
                   method == 'session.interrupt')
                 'error': {'code': 4007, 'message': 'not running'}
+              else if (transientReceipt &&
+                  method == 'prompt.receipt' &&
+                  receiptReads == 1)
+                'error': {'code': -32603, 'message': 'temporary fixture error'}
+              else if (transientAuthority &&
+                  method == 'runtime.describe' &&
+                  authorityReads == 1)
+                'error': {'code': -32603, 'message': 'temporary fixture error'}
               else if (invalidCreateFields.isNotEmpty ||
                   (method == 'prompt.submit' && scenario == 'shared 4001'))
                 'error': {
@@ -1958,7 +2081,7 @@ void main() {
           expect(sends, isEmpty);
           return;
         }
-        expect(receiptReads, 1);
+        expect(receiptReads, transientAuthority ? 0 : 1);
         if (provisional) expect(chat.serverSessionId, 'fixture-session');
         expect(store.deletes, isEmpty);
         expect(chat.awaitingDurableTurnRecovery, isTrue);
@@ -1994,7 +2117,12 @@ void main() {
                 .map((turn) => turn.toJson()['queue_dashboard_base']),
             everyElement('http://127.0.0.1:${server.port}'),
           );
-          await drained.future.timeout(const Duration(seconds: 3));
+          await drained.future.timeout(
+            Duration(seconds: receiptSocketDrops ? 8 : 3),
+          );
+          if (transientReceipt || receiptSocketDrops) expect(receiptReads, 2);
+          if (transientAuthority) expect(authorityReads, 2);
+          if (receiptSocketDrops) expect(socketsOpened, 2);
           expect(sends.map((wire) => wire['submission_id']), [
             'first-follow-up',
             'second-follow-up',
