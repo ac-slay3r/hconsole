@@ -8701,8 +8701,43 @@ class ActiveChat {
   bool get canCheckUnconfirmedSharedDelivery =>
       _unresolvedSharedAdmissions.values.any(_hasSharedStatusLookup);
 
+  bool _checkingUnconfirmedSharedDelivery = false;
+  final _inconclusiveSharedStatusChecks = <ActiveTurnDelivery>{};
+
+  bool get checkingUnconfirmedSharedDelivery =>
+      _checkingUnconfirmedSharedDelivery;
+  bool get sharedStatusCheckInconclusive => _inconclusiveSharedStatusChecks.any(
+    (delivery) => identical(
+      _unresolvedSharedAdmissions[delivery.current.storageId],
+      delivery,
+    ),
+  );
+
   Future<void> checkUnconfirmedSharedDelivery() async {
-    await _recoverSavedSharedAdmissions();
+    if (_disposed || _checkingUnconfirmedSharedDelivery) return;
+    final pending = _unresolvedSharedAdmissions.values
+        .where(_hasSharedStatusLookup)
+        .toList(growable: false);
+    if (pending.isEmpty) return;
+    _checkingUnconfirmedSharedDelivery = true;
+    _inconclusiveSharedStatusChecks.clear();
+    _emit(ActiveChatEvent.queueChanged);
+    try {
+      await Future.wait(pending.map(_recoverSavedSharedAdmission));
+    } finally {
+      _checkingUnconfirmedSharedDelivery = false;
+      if (!_disposed) {
+        _inconclusiveSharedStatusChecks.addAll(
+          pending.where(
+            (delivery) => identical(
+              _unresolvedSharedAdmissions[delivery.current.storageId],
+              delivery,
+            ),
+          ),
+        );
+        _emit(ActiveChatEvent.queueChanged);
+      }
+    }
   }
 
   bool get hasUnconfirmedSharedDelivery =>
@@ -13936,9 +13971,18 @@ class ActiveChat {
 
   Future<void> _settleLiveSharedTerminal(ActiveTurnDelivery delivery) async {
     _retainSharedDelivery(delivery);
-    if (delivery._sharedAcceptanceNeedsSave) return;
     final key = delivery.current.storageId;
-    if (!await delivery._retireAfterProof()) return;
+    if (delivery._sharedAcceptanceNeedsSave ||
+        !await delivery._retireAfterProof()) {
+      // A visible reply can outlive a failed local ACK or terminal write.
+      // Retry through the exact saved admission instead of leaving recovery
+      // to the next foreground event or a manual tap.
+      if (identical(_unresolvedSharedAdmissions[key], delivery) &&
+          _hasSharedStatusLookup(delivery)) {
+        _scheduleSharedReceiptPoll(key, delivery);
+      }
+      return;
+    }
     _releaseSharedDeliveryFence(key, delivery);
   }
 
@@ -19827,7 +19871,9 @@ class ActiveChat {
                     'prompt.receipt',
                     'runtime.describe',
                   }.contains(error.method) &&
-                  const {-32603, 5001}.contains(error.code))));
+                  (const {-32603, 5001}.contains(error.code) ||
+                      (error.code == 4001 &&
+                          error.reason == 'runtime_draining')))));
 
   void _scheduleSharedReceiptPoll(String key, ActiveTurnDelivery delivery) {
     final attempt = _sharedReceiptPollAttempts[key] ?? 0;
@@ -19852,6 +19898,7 @@ class ActiveChat {
       return;
     }
     _unresolvedSharedAdmissions.remove(key);
+    _inconclusiveSharedStatusChecks.remove(delivery);
     _sharedReceiptPolls.remove(key)?.cancel();
     _sharedReceiptPollAttempts.remove(key);
     final scope = delivery.current.sharedPrompt;

@@ -1393,6 +1393,7 @@ void main() {
     'cold recovery requires exact terminal receipt without resubmitting',
     'cold recovery drains FIFO only after a nonterminal receipt becomes terminal',
     'cold recovery drains FIFO after one transient receipt RPC error',
+    'cold recovery drains FIFO after the receipt owner finishes starting',
     'cold recovery drains FIFO after the receipt socket drops',
     'cold recovery drains FIFO after one transient authority probe error',
     'cold recovery binds a provisional route and drains FIFO from its canonical outbox',
@@ -1437,6 +1438,7 @@ void main() {
           staleReader || scenario.contains('retirement before FIFO');
       final fifo = retiresBeforeDrain || scenario.contains('drains FIFO');
       final transientReceipt = scenario.contains('transient receipt RPC error');
+      final startingReceiptOwner = scenario.contains('owner finishes starting');
       final receiptSocketDrops = scenario.contains('receipt socket drops');
       final transientAuthority = scenario.contains(
         'transient authority probe error',
@@ -1582,6 +1584,14 @@ void main() {
                   method == 'prompt.receipt' &&
                   receiptReads == 1)
                 'error': {'code': -32603, 'message': 'temporary fixture error'}
+              else if (startingReceiptOwner &&
+                  method == 'prompt.receipt' &&
+                  receiptReads == 1)
+                'error': {
+                  'code': 4001,
+                  'message': 'runtime_draining',
+                  'data': {'reason': 'runtime_draining', 'field': 'profile'},
+                }
               else if (transientAuthority &&
                   method == 'runtime.describe' &&
                   authorityReads == 1)
@@ -2120,7 +2130,9 @@ void main() {
           await drained.future.timeout(
             Duration(seconds: receiptSocketDrops ? 8 : 3),
           );
-          if (transientReceipt || receiptSocketDrops) expect(receiptReads, 2);
+          if (transientReceipt || startingReceiptOwner || receiptSocketDrops) {
+            expect(receiptReads, 2);
+          }
           if (transientAuthority) expect(authorityReads, 2);
           if (receiptSocketDrops) expect(socketsOpened, 2);
           expect(sends.map((wire) => wire['submission_id']), [
@@ -2317,7 +2329,18 @@ void main() {
           expect(sends, hasLength(1));
           store.failAcceptance = false;
           matchingReceipt = true;
-          await chat.reconcileAfterResume();
+          // The app is still open: do not require resume or a status tap to
+          // recover a transient receipt write failure after the reply arrives.
+          for (
+            var attempt = 0;
+            attempt < 200 && chat.deliveryBlocksDispatch;
+            attempt++
+          ) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(chat.deliveryBlocksDispatch, isFalse);
+          expect(receiptReads, 1);
+          expect(sends, hasLength(1));
           expect(
             store.writes.where(
               (turn) => turn.state == PreparedTurnState.accepted,

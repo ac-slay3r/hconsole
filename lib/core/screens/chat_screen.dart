@@ -1062,6 +1062,7 @@ String friendlyModelName(String id) {
 /// histórico. Solo se inyecta desde widget tests; en producción permanece null.
 @visibleForTesting
 class ChatPerformanceProbe {
+  int streamingRevealTicks = 0;
   int publicTranscriptReads = 0;
   int screenBuilds = 0;
   int composerBuilds = 0;
@@ -1080,6 +1081,7 @@ class ChatPerformanceProbe {
   int assistantRenderPlanComputations = 0;
 
   void reset() {
+    streamingRevealTicks = 0;
     publicTranscriptReads = 0;
     screenBuilds = 0;
     composerBuilds = 0;
@@ -2075,7 +2077,10 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return;
     }
-    if (_revealedChars >= content.length) return;
+    if (_revealedChars >= content.length) {
+      _streamingRevealTimer?.cancel();
+      return;
+    }
     final pendingUnits = content.length - _revealedChars;
     // Mínimo ~6 grafemas por tick (33 ms, ritmo de lectura cómodo); una
     // ráfaga grande se drena en ~8 ticks para que el texto no se quede atrás.
@@ -2088,7 +2093,12 @@ class _ChatScreenState extends State<ChatScreen>
       if (++graphemes >= target) break;
     }
     _revealedChars += units;
-    if (_revealedChars < content.length) _ensureStreamingRevealTimer();
+    if (_revealedChars < content.length) {
+      _ensureStreamingRevealTimer();
+    } else {
+      // The next token event starts the timer again if there is more to reveal.
+      _streamingRevealTimer?.cancel();
+    }
   }
 
   void _ensureStreamingRevealTimer() {
@@ -2096,6 +2106,7 @@ class _ChatScreenState extends State<ChatScreen>
     _streamingRevealTimer = Timer.periodic(const Duration(milliseconds: 33), (
       _,
     ) {
+      widget.performanceProbe?.streamingRevealTicks++;
       if (_disposed || !mounted) {
         _streamingRevealTimer?.cancel();
         return;
@@ -13387,17 +13398,25 @@ class _ChatScreenState extends State<ChatScreen>
                 children: [
                   Expanded(
                     child: Text(
-                      _chat.canCheckUnconfirmedSharedDelivery
-                          ? 'Waiting for Hermes to confirm the run ended'
-                          : 'Couldn’t confirm Hermes received the message',
+                      !_chat.canCheckUnconfirmedSharedDelivery
+                          ? 'Couldn’t confirm Hermes received the message'
+                          : _chat.sharedStatusCheckInconclusive
+                          ? 'Couldn’t confirm the run ended'
+                          : 'Waiting for Hermes to confirm the run ended',
                       style: TextStyle(color: colors.textSecondary),
                     ),
                   ),
                   if (!_chat.conflictReadOnly &&
                       _chat.canCheckUnconfirmedSharedDelivery)
                     TextButton(
-                      onPressed: _chat.checkUnconfirmedSharedDelivery,
-                      child: const Text('Check status'),
+                      onPressed: _chat.checkingUnconfirmedSharedDelivery
+                          ? null
+                          : _chat.checkUnconfirmedSharedDelivery,
+                      child: Text(
+                        _chat.checkingUnconfirmedSharedDelivery
+                            ? 'Checking status…'
+                            : 'Check status',
+                      ),
                     ),
                 ],
               ),

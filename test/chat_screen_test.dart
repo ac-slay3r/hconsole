@@ -16990,7 +16990,7 @@ void main() {
             final method = frame['method'];
             final params = frame['params'] as Map<String, dynamic>;
             if (method == 'prompt.submit') submits.add(params);
-            final exact = method == 'prompt.receipt' && receipts.isNotEmpty;
+            final exact = method == 'prompt.receipt' && receipts.length >= 2;
             if (method == 'prompt.receipt') {
               receipts.add(params);
               await (exact ? releaseExactReceipt : releaseMismatchedReceipt)
@@ -17150,13 +17150,24 @@ void main() {
       expect(checkStatus, findsOneWidget);
       expect(chat.deliveryBlocksDispatch, isTrue);
       await tester.tap(checkStatus);
+      final inconclusive = find.text('Couldn’t confirm the run ended');
       await pumpUntil(
-        () => receipts.length == 2,
+        () => inconclusive.evaluate().isNotEmpty,
+        'inconclusive check',
+      );
+      expect(receipts, hasLength(2));
+      expect(chat.deliveryBlocksDispatch, isTrue);
+      expect(find.text(reply), findsOneWidget);
+      expect(submits, isEmpty);
+      await tester.tap(checkStatus);
+      await pumpUntil(
+        () => receipts.length == 3,
         'receipt lookup from Check status',
       );
+      expect(inconclusive, findsNothing);
       expect(
         receipts,
-        List.filled(2, {
+        List.filled(3, {
           'session_id': sessionId,
           'admission_id': admissionId,
           'include_result': true,
@@ -17165,6 +17176,12 @@ void main() {
       );
       expect(terminalWrite.isCompleted, isFalse);
       expect(find.text(reply), findsOneWidget);
+      final checkingStatus = find.widgetWithText(
+        TextButton,
+        'Checking status…',
+      );
+      expect(checkingStatus, findsOneWidget);
+      expect(tester.widget<TextButton>(checkingStatus).onPressed, isNull);
       expect(warning, findsOneWidget);
       expect(submits, isEmpty);
 
@@ -17199,7 +17216,9 @@ void main() {
         ),
         isEmpty,
       );
-      expect(receipts, hasLength(2));
+      expect(receipts, hasLength(3));
+      expect(inconclusive, findsNothing);
+      expect(checkingStatus, findsNothing);
       expect(
         submits,
         isEmpty,
@@ -24251,6 +24270,58 @@ void main() {
       chat.dispose();
     });
   }
+
+  testWidgets('stream reveal sleeps while caught up and resumes on new text', (
+    tester,
+  ) async {
+    final gateway = _UiRewindGateway();
+    final probe = ChatPerformanceProbe();
+    final chat = await pumpChat(
+      tester,
+      connection: _remoteConn('conn-stream-reveal-idle'),
+      desktopGateway: gateway,
+      performanceProbe: probe,
+    );
+    addTearDown(chat.dispose);
+    await chat.send(fullText: 'test', model: 'hermes-agent', history: const []);
+    gateway.emit('message.start');
+    const first = 'The first part is now visible.';
+    const second = ' More text arrived after the pause.';
+    await pumpDesktopDelta(
+      tester,
+      gateway,
+      chat,
+      first,
+      expectedFragment: first,
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.textContaining(first), findsOneWidget);
+    expect(chat.isStreaming, isTrue);
+    final caughtUpTicks = probe.streamingRevealTicks;
+    expect(caughtUpTicks, greaterThan(0));
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(probe.streamingRevealTicks - caughtUpTicks, 0);
+
+    await pumpDesktopDelta(
+      tester,
+      gateway,
+      chat,
+      second,
+      expectedFragment: second,
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(probe.streamingRevealTicks, greaterThan(caughtUpTicks));
+    expect(find.textContaining('$first$second'), findsOneWidget);
+
+    gateway.emit('message.complete', const {'text': '$first$second'});
+    for (var frame = 0; frame < 60 && chat.isStreaming; frame++) {
+      await tester.pump(const Duration(milliseconds: 33));
+    }
+    await tester.pump();
+    expect(chat.isStreaming, isFalse);
+    expect(find.textContaining('$first$second'), findsOneWidget);
+  });
 
   testWidgets('scroll durante streaming conserva todo el texto ya recibido', (
     tester,
