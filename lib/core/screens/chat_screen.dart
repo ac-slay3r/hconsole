@@ -6044,7 +6044,10 @@ class _ChatScreenState extends State<ChatScreen>
 
   /// Resuelve la aprobación pendiente del agente desde el chat
   /// (once|session|always|deny). Respeta solo-lectura y App Lock como en runs.
-  Future<void> _resolveChatApproval(String choice) async {
+  Future<void> _resolveChatApproval(
+    String choice,
+    Map<String, dynamic> approval,
+  ) async {
     if (_resolvingApproval) return;
     final app = context.findAncestorStateOfType<HermesAppState>();
     final policy = app?.approvalPolicy;
@@ -6066,20 +6069,21 @@ class _ChatScreenState extends State<ChatScreen>
         if (!verified) return;
       }
     }
-    if (!mounted) return;
-    final approval = _chat.pendingApproval;
+    if (!mounted || !identical(approval, _chat.pendingApproval)) return;
     setState(() => _resolvingApproval = true);
     try {
       await _chat.resolveApproval(choice);
       // "Permitir siempre" persiste una regla local para auto-aprobar en el
       // futuro (mismo comportamiento que RunsScreen; el Gateway no guarda reglas).
-      if (choice == 'always' && (policy?.allowAlways ?? true)) {
-        final command = (approval?['command'] ?? '').toString();
-        final patternKey = approval?['pattern_key']?.toString();
+      if (choice == 'always' &&
+          approval['prompt_id'] == null &&
+          (policy?.allowAlways ?? true)) {
+        final command = (approval['command'] ?? '').toString();
+        final patternKey = approval['pattern_key']?.toString();
         await policy?.saveRule(
           ApprovalRule(
             id: patternKey ?? command,
-            description: (approval?['description'] ?? command).toString(),
+            description: (approval['description'] ?? command).toString(),
             instanceId: widget.connection.id,
             scope: ApprovalScope.always,
             risk: assessCommandRisk(command.isEmpty ? null : command),
@@ -11150,11 +11154,12 @@ class _ChatScreenState extends State<ChatScreen>
                                       : _buildRuntimeOwnershipCompactIndicator(),
                                 // Aprobación inline: aparece justo encima del composer cuando el
                                 // agente pide permiso (motor /v1/runs).
-                                if (_chat.pendingApproval != null)
+                                if (_chat.pendingApproval case final approval?)
                                   ChatApprovalCard(
-                                    approval: _chat.pendingApproval!,
+                                    approval: approval,
                                     busy: _resolvingApproval,
-                                    onChoice: _resolveChatApproval,
+                                    onChoice: (choice) =>
+                                        _resolveChatApproval(choice, approval),
                                     companion: context
                                         .findAncestorStateOfType<
                                           HermesAppState

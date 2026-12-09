@@ -898,7 +898,11 @@ class ChatApprovalCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (what.isNotEmpty) ...[
+            if (hasUninspectableApprovalEdit(approval)) ...[
+              const SizedBox(height: 11),
+              const Text('This app can’t show the proposed edit.'),
+            ],
+            if (what.isNotEmpty && !hasUninspectableApprovalEdit(approval)) ...[
               const SizedBox(height: 11),
               ApprovalCommandBox(command: what, oneLine: oneLine),
             ],

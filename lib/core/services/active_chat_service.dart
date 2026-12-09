@@ -18334,6 +18334,11 @@ class ActiveChat {
         final disconnectedRuntimeId = _desktopRuntimeSessionId;
         _expireInteractivePromptsForRuntime(disconnectedRuntimeId);
         _usingDesktopGateway = false;
+        final staleApproval = pendingApproval;
+        if (staleApproval?['prompt_id'] != null) {
+          _cancelApprovalNotification(staleApproval!, terminal: false);
+          pendingApproval = null;
+        }
         _retireDesktopRuntime(reason: _RuntimeRetirement.transportLoss);
         if (viewerRecoveryClosed) _closeViewerRecovery(gateway);
         if (interruptedActiveTurn && clientSubmittedTurn) {
@@ -19031,11 +19036,14 @@ class ActiveChat {
     Object originalError,
   ) async {
     final invalidated = _turnEpochInvalidated.future;
-    for (
-      var attempt = 0;
-      attempt < 8 && _canRecoverTurn(turnEpoch);
-      attempt++
-    ) {
+    final profile = _storedSessionProfile;
+    bool sameScope() =>
+        _canRecoverTurn(turnEpoch) &&
+        identical(gateway, _desktopGateway) &&
+        _storedSessionProfile == profile &&
+        (_desktopStoredSessionId ?? serverSessionId) == sessionId &&
+        _activeTurnDelivery?.current.clientTurnId == submissionId;
+    for (var attempt = 0; attempt < 8 && sameScope(); attempt++) {
       final delay = _atLeastGatewayBackoff(
         gateway,
         _desktopRecoveryDelayForAttempt(attempt),
@@ -19044,14 +19052,53 @@ class ActiveChat {
           !await _waitForDesktopRecoveryDelay(delay, invalidated)) {
         return;
       }
+      if (!sameScope()) return;
       try {
         final receipt = await _desktopRecoveryOperationBeforeDeadline(
           gateway.readSharedPromptReceipt(sessionId, submissionId),
           invalidated,
         );
-        if (!_canRecoverTurn(turnEpoch)) return;
+        if (!sameScope()) return;
         if (receipt == null || receipt.status == 'unknown') break;
-        if (receipt.status != 'terminal') continue;
+        if (receipt.status != 'terminal') {
+          if (_desktopRuntimeSessionId == null) {
+            final bindEpoch = _desktopBindEpoch;
+            final sessionEpoch = _desktopSessionEpoch;
+            bool canAttach() =>
+                sameScope() &&
+                _desktopRuntimeSessionId == null &&
+                _desktopBindEpoch == bindEpoch &&
+                _desktopSessionEpoch == sessionEpoch;
+            final snapshot = await _desktopRecoveryOperationBeforeDeadline(
+              gateway.resumeSharedPromptForRecovery(
+                sessionId,
+                submissionId,
+                profile: profile,
+                stillCurrent: canAttach,
+              ),
+              invalidated,
+            );
+            if (!canAttach()) continue;
+            if (snapshot == null ||
+                snapshot.created ||
+                !snapshot.identityAliasesConsistent ||
+                !snapshot.storedSessionIdentityExplicit ||
+                snapshot.storedSessionId != sessionId ||
+                snapshot.runtimeSessionId != sessionId) {
+              continue;
+            }
+            _desktopStoredSessionId = sessionId;
+            _adoptDesktopRuntime(sessionId, info: snapshot.info);
+            _usingDesktopGateway = true;
+            state = ChatPipelineState.waiting;
+            _publishDashboardAuthRequired(false);
+            _publishTransportState(ChatTransportState.connected);
+            _restorePendingApproval(snapshot);
+            _armActivityWatchdog();
+            _emit(ActiveChatEvent.waiting);
+          }
+          continue;
+        }
         _recordTurnActivityEnded(turnEpoch);
         _sharedTerminalProofEpoch = turnEpoch;
         if (receipt.outcome == 'completed') {
@@ -19069,7 +19116,7 @@ class ActiveChat {
         }
       }
     }
-    if (_canRecoverTurn(turnEpoch)) {
+    if (sameScope() && _desktopRuntimeSessionId == null) {
       debugPrint(activeChatDesktopRecoveryDiagnostic(originalError));
       _reportUnresolvedDelivery();
     }
@@ -20460,6 +20507,17 @@ class ActiveChat {
     }
     _observeDesktopOwnershipTransport(event);
     final payload = event.payload;
+    if (event.type == 'approval.settled') {
+      final pending = pendingApproval;
+      if (pending != null &&
+          pending['prompt_id'] is String &&
+          pending['prompt_id'] == payload['prompt_id'] &&
+          payload['execution_generation'] is int &&
+          pending['execution_generation'] == payload['execution_generation']) {
+        _finishSharedApproval(pending, runtimeId);
+      }
+      return;
+    }
     if (_usingDesktopGateway &&
         event.type != 'gateway.ping' &&
         event.type != 'gateway.pong') {
@@ -20798,7 +20856,16 @@ class ActiveChat {
         _emit(ActiveChatEvent.toolProgress);
       case 'approval.request':
         _flushTokenBuffer();
-        _handleApprovalRequest(payload);
+        final gateway = _desktopGateway;
+        if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
+          final next = gateway.currentSharedApproval(
+            runtimeId,
+            profile: _storedSessionProfile,
+          );
+          if (next != null) _handleApprovalRequest(next);
+        } else {
+          _handleApprovalRequest(payload);
+        }
       case 'message.complete':
         _clearDesktopCompactingIndicator();
         final completeText = payload['text'] ?? payload['rendered'];
@@ -21193,8 +21260,19 @@ class ActiveChat {
             expectedGeneration != _approvalGeneration)) {
       return;
     }
-    final pending = snapshot.pendingApproval;
+    final gateway = _desktopGateway;
+    final pending =
+        gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority
+        ? gateway.currentSharedApproval(
+            snapshot.runtimeSessionId,
+            profile: _storedSessionProfile,
+          )
+        : snapshot.pendingApproval;
     if (pending == null || pending.isEmpty) {
+      final old = pendingApproval;
+      if (old != null && old['prompt_id'] != null) {
+        _cancelApprovalNotification(old, terminal: false);
+      }
       pendingApproval = null;
       return;
     }
@@ -24694,6 +24772,12 @@ class ActiveChat {
   ///   blocked     → deniega solo (instancia/sesión solo-lectura).
   ///   ask / sin política → muestra la tarjeta y notifica si está en 2º plano.
   void _handleApprovalRequest(Map<String, dynamic> event) {
+    final current = pendingApproval;
+    if (event['prompt_id'] != null &&
+        current?['prompt_id'] == event['prompt_id'] &&
+        current?['execution_generation'] == event['execution_generation']) {
+      return;
+    }
     // User input may legitimately take longer than the transport watchdog.
     // Resume the inactivity budget only after the approval is answered.
     _activityWatchdogTimer?.cancel();
@@ -24767,7 +24851,11 @@ class ActiveChat {
       surface: notificationSurface,
       profile: sessionProfile,
       roomId: notificationRoomId,
-      approvalChoices: permittedApprovalChoices(event).toList(),
+      // Notification action payloads for chat do not carry a generation.
+      // Shared approvals can be opened in chat, but not answered from the alert.
+      approvalChoices: event['prompt_id'] != null
+          ? const []
+          : permittedApprovalChoices(event).toList(),
     );
   }
 
@@ -24816,6 +24904,24 @@ class ActiveChat {
     }
   }
 
+  void _finishSharedApproval(Map<String, dynamic> approval, String runtimeId) {
+    _cancelApprovalNotification(approval, terminal: false);
+    pendingApproval = null;
+    final gateway = _desktopGateway;
+    final next = gateway is TuiGatewayClient
+        ? gateway.currentSharedApproval(
+            runtimeId,
+            profile: _storedSessionProfile,
+          )
+        : null;
+    if (next != null) {
+      _handleApprovalRequest(next);
+    } else {
+      if (_usingDesktopGateway && !_runTerminal) _armActivityWatchdog();
+      _emit(ActiveChatEvent.toolProgress);
+    }
+  }
+
   Future<void> _resolveApprovalRequest(
     String choice,
     Map<String, dynamic> approval,
@@ -24835,7 +24941,37 @@ class ActiveChat {
       final requestBindEpoch = _desktopBindEpoch;
       final requestSessionEpoch = _desktopSessionEpoch;
       var resolved = 1;
-      if (desktop is HermesDesktopApprovalResultGateway) {
+      final promptId = approval['prompt_id'];
+      final executionGeneration = approval['execution_generation'];
+      final shared =
+          promptId != null ||
+          (desktop is TuiGatewayClient && desktop.usesSharedSessionAuthority);
+      if (shared) {
+        if (desktop is! TuiGatewayClient ||
+            promptId is! String ||
+            executionGeneration is! int) {
+          throw StateError('Approval binding is no longer current');
+        }
+        final result = await desktop.resolveSharedApproval(
+          runtimeId,
+          choice,
+          promptId: promptId,
+          executionGeneration: executionGeneration,
+          profile: _storedSessionProfile,
+        );
+        // The socket event may already have advanced the card. Apply the ACK
+        // synchronously only if this exact card still owns the attachment.
+        if (requestStillCurrent() &&
+            _desktopRuntimeSessionId == runtimeId &&
+            _desktopBindEpoch == requestBindEpoch &&
+            _desktopSessionEpoch == requestSessionEpoch) {
+          _finishSharedApproval(approval, runtimeId);
+        }
+        if (result.resolved <= 0) {
+          throw StateError('Approval is no longer pending');
+        }
+        return;
+      } else if (desktop is HermesDesktopApprovalResultGateway) {
         final result = await (desktop as HermesDesktopApprovalResultGateway)
             .resolveApprovalChecked(runtimeId, choice, requestId: approvalId);
         resolved = result.resolved;

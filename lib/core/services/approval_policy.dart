@@ -56,6 +56,10 @@ extension ApprovalScopeWire on ApprovalScope {
   String get wire => name; // once|session|always|deny
 }
 
+/// hconsole cannot display the exact proposed edit for review.
+bool hasUninspectableApprovalEdit(Map<String, dynamic> approval) =>
+    approval.containsKey('edit') || approval.containsKey('proposal');
+
 /// Scopes the exact Desktop request authorizes this client to submit.
 /// An explicit choices list is authoritative; capability flags may only remove.
 Set<String> permittedApprovalChoices(Map<String, dynamic> approval) {
@@ -78,6 +82,9 @@ Set<String> permittedApprovalChoices(Map<String, dynamic> approval) {
             .where(const {'once', 'session', 'always', 'deny'}.contains)
             .toSet()
       : <String>{'once', 'session', 'always', 'deny'};
+  if (hasUninspectableApprovalEdit(approval)) {
+    choices.removeWhere((choice) => choice != 'deny');
+  }
   if (approval['allow_session'] == false) choices.remove('session');
   if (approval['allow_permanent'] == false ||
       approval['allow_always'] == false) {

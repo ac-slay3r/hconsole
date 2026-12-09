@@ -40,6 +40,7 @@ import '../models/hosted_groups.dart';
 import '../models/prepared_turn.dart';
 import '../models/profile_pet.dart';
 import '../models/session_activity_history.dart';
+import 'approval_policy.dart';
 import 'capability_payload_sanitizer.dart';
 import 'attachment_uploader.dart';
 import 'connection_manager.dart';
@@ -253,6 +254,41 @@ class _SharedPromptAttempt {
   String? admissionId;
   bool terminal = false;
   final earlyTerminals = <TuiGatewayEvent>[];
+}
+
+typedef _SharedApprovalKey = ({String promptId, int generation});
+
+_SharedApprovalKey? _sharedApprovalKey(Map<String, dynamic> payload) {
+  final promptId = payload['prompt_id'];
+  final generation = payload['execution_generation'];
+  if (promptId is! String ||
+      promptId.isEmpty ||
+      promptId != promptId.trim() ||
+      generation is! int ||
+      generation < 1) {
+    return null;
+  }
+  return (promptId: promptId, generation: generation);
+}
+
+class _SharedResumePin {
+  _SharedResumePin(this.selector);
+
+  final String? selector;
+  int inFlight = 0;
+  bool outcomeUnknown = false;
+  bool approvalGap = false;
+  int approvalRefreshFloor = 0;
+  Future<void>? approvalRefresh;
+}
+
+class _SharedApprovalQueue {
+  final pending =
+      <_SharedApprovalKey, ({Map<String, dynamic> payload, int? sequence})>{};
+  final settled = <_SharedApprovalKey>{};
+  int snapshotSequence = -1;
+
+  Map<String, dynamic>? get first => pending.values.firstOrNull?.payload;
 }
 
 int? _protocolInteger(Object? value, {bool positive = false}) {
@@ -1480,6 +1516,10 @@ class TuiGatewayClient
   Future<({String profileId, bool gui})>? _sessionAuthorityProof;
   final _sharedSessions = <String, ({String? selector, String profileId})>{};
   final _sharedPromptBySession = <String, _SharedPromptAttempt>{};
+  final _sharedApprovals = <String, _SharedApprovalQueue>{};
+  final _sharedResumePins = <String, _SharedResumePin>{};
+  final _sharedApprovalRefreshes = <String, _SharedResumePin>{};
+  final _sharedUnprovenApprovalRoutes = <String>{};
   static final _sharedSubmissionZoneKey = Object();
   static final _sharedPersistenceZoneKey = Object();
 
@@ -1622,6 +1662,59 @@ class TuiGatewayClient
         attempt.admissionId == scope.admissionId) {
       attempt.terminal = true;
     }
+  }
+
+  /// Reattach the session of the matching nonterminal admission, without
+  /// issuing a submit or falling through to the standalone resume handler.
+  Future<DesktopSessionSnapshot?> resumeSharedPromptForRecovery(
+    String sessionId,
+    String submissionId, {
+    required String profile,
+    required bool Function() stillCurrent,
+  }) async {
+    final attempt = _sharedPromptBySession[sessionId];
+    if (!stillCurrent() ||
+        !usesSharedSessionAuthority ||
+        attempt == null ||
+        attempt.submissionId != submissionId ||
+        attempt.admissionId == null ||
+        attempt.terminal ||
+        (profile.isNotEmpty &&
+            profile != (attempt.selector ?? attempt.profileId))) {
+      return null;
+    }
+    final generation = _socketGeneration;
+    bool authorized() =>
+        stillCurrent() &&
+        generation == _socketGeneration &&
+        usesSharedSessionAuthority &&
+        !attempt.terminal &&
+        identical(attempt, _sharedPromptBySession[sessionId]);
+    final result = await withCompressionAuthorization(
+      authorized,
+      () => _requestSharedSessionMutation(
+        'session.resume',
+        {
+          'session_id': sessionId,
+          'omit_messages': true,
+          if (attempt.selector != null) 'profile': attempt.selector,
+        },
+        generation: generation,
+        timeout: const Duration(seconds: 10),
+      ),
+    );
+    if (!authorized() ||
+        _sharedSessions[sessionId]?.profileId != attempt.profileId ||
+        _sharedSessions[sessionId]?.selector != attempt.selector) {
+      return null;
+    }
+    return _parseSessionSnapshot(
+      result,
+      requestedStoredSessionId: sessionId,
+      created: false,
+      method: 'session.resume',
+      rememberLegacyRuntime: false,
+    );
   }
 
   /// Shared Gateway admissions do not implement Desktop `turn.status`.
@@ -1796,6 +1889,10 @@ class TuiGatewayClient
     _connectionSessionAuthority = false;
     _sessionAuthorityProof = null;
     _sharedSessions.clear();
+    _sharedApprovals.clear();
+    _sharedResumePins.clear();
+    _sharedApprovalRefreshes.clear();
+    _sharedUnprovenApprovalRoutes.clear();
     final gatewayReady = Completer<void>();
     // Socket callbacks may fail readiness before channel.ready settles. Attach a
     // handler immediately so the original upgrade error remains the connect
@@ -2036,7 +2133,7 @@ class TuiGatewayClient
       );
       if (sessionEvent.sequence == null) {
         _observeWatchdogEvent(sessionEvent, _now());
-        if (!_events.isClosed) _events.add(_translateRequestCancel(event));
+        _dispatchApprovalAwareEvent(event);
         return;
       }
       final disposition = _replayCoordinator.acceptLive(
@@ -2073,7 +2170,83 @@ class TuiGatewayClient
       if (event.payload['admission_id'] != attempt.admissionId) return;
       attempt.terminal = true;
     }
+    _dispatchApprovalAwareEvent(event);
+  }
+
+  void _dispatchApprovalAwareEvent(TuiGatewayEvent event) {
+    if (_events.isClosed) return;
+    if (_connectionSessionAuthority &&
+        (event.type == 'approval.request' ||
+            event.type == 'approval.settled')) {
+      final key = _sharedApprovalKey(event.payload);
+      if (key == null) return;
+      if (_sharedUnprovenApprovalRoutes.contains(event.sessionId)) {
+        // The frame carries no profile; neither requests nor settlements from
+        // this gap are authoritative. Remember only that a read is needed.
+        _sharedResumePins[event.sessionId]?.approvalGap = true;
+        return;
+      }
+      final queue = _sharedApprovals.putIfAbsent(
+        event.sessionId,
+        _SharedApprovalQueue.new,
+      );
+      final sequence = event.sequence;
+      final previous = queue.pending[key]?.sequence;
+      if (sequence != null &&
+          (sequence <= queue.snapshotSequence ||
+              (previous != null && sequence < previous))) {
+        return;
+      }
+      if (event.type == 'approval.request') {
+        final pending = _normalizeSharedApproval(event.payload);
+        if (pending == null || queue.settled.contains(key)) return;
+        queue.pending.putIfAbsent(
+          key,
+          () => (payload: pending, sequence: sequence),
+        );
+        _events.add(
+          TuiGatewayEvent(
+            type: event.type,
+            sessionId: event.sessionId,
+            sequence: sequence,
+            transportGeneration: event.transportGeneration,
+            producerChannel: event.producerChannel,
+            payload: pending,
+          ),
+        );
+        return;
+      }
+      if (!queue.settled.add(key)) return;
+      queue.pending.remove(key);
+    }
     _events.add(_translateRequestCancel(event));
+  }
+
+  Map<String, dynamic>? _normalizeSharedApproval(Map<String, dynamic> payload) {
+    final prompt = payload['prompt_id'];
+    final generation = payload['execution_generation'];
+    final choices = payload['choices'];
+    if (payload['kind'] != 'approval' ||
+        prompt is! String ||
+        prompt.isEmpty ||
+        prompt != prompt.trim() ||
+        generation is! int ||
+        generation < 1 ||
+        choices is! List) {
+      return null;
+    }
+    final offered = choices
+        .whereType<String>()
+        .where(const {'once', 'session', 'always', 'deny'}.contains)
+        .toList(growable: false);
+    if (offered.isEmpty && !hasUninspectableApprovalEdit(payload)) return null;
+    return Map<String, dynamic>.unmodifiable({
+      ...payload,
+      'request_id': prompt,
+      'choices': List<String>.unmodifiable(
+        permittedApprovalChoices({...payload, 'choices': offered}),
+      ),
+    });
   }
 
   /// Legacy event type each server request kind used to arrive as. The chat
@@ -3168,24 +3341,326 @@ class TuiGatewayClient
       attempt.earlyTerminals.clear();
       return result;
     }
-    final result = await _requestConnected(method, wire, timeout: timeout);
-    if (generation == _socketGeneration && usesSharedSessionAuthority) {
+    final selector = wire['profile'] as String?;
+    final requestedId = wire['session_id'];
+    final resumeId = method == 'session.resume' && requestedId is String
+        ? requestedId
+        : null;
+    _SharedResumePin? pin;
+    if (resumeId != null) {
+      final bound = _sharedSessions[resumeId];
+      final tentative = _sharedResumePins[resumeId];
+      if ((bound != null && bound.selector != selector) ||
+          (tentative != null && tentative.selector != selector)) {
+        throw preflight(
+          'Shared Gateway session already has a different profile',
+        );
+      }
+      if (bound == null || _sharedUnprovenApprovalRoutes.contains(resumeId)) {
+        if (bound == null && tentative == null && selector != null) {
+          _sharedApprovals.remove(resumeId);
+          _sharedUnprovenApprovalRoutes.add(resumeId);
+        }
+        pin = _sharedResumePins[resumeId] =
+            tentative ?? _SharedResumePin(selector);
+        pin.inFlight++;
+      }
+    }
+    var definitivelyRejected = false;
+    bool connectionCurrent() =>
+        generation == _socketGeneration &&
+        usesSharedSessionAuthority &&
+        (Zone.current[_compressionAuthorization] as bool Function()?)?.call() !=
+            false;
+    try {
+      late final Map<String, dynamic> result;
+      try {
+        result = await _requestConnected(method, wire, timeout: timeout);
+      } on TuiGatewayRpcError catch (error) {
+        definitivelyRejected =
+            error.origin == CompressionFailureOrigin.remoteRpc &&
+            error.code == 4001 &&
+            error.data['reason'] == 'profile_mismatch';
+        rethrow;
+      }
+      if (!connectionCurrent()) {
+        if (method == 'session.resume') {
+          throw preflight(
+            'Shared Gateway connection changed before verification',
+          );
+        }
+        return result;
+      }
       final sid = result['session_id'];
       final info = result['info'];
-      final selector = wire['profile'] as String?;
       final profileId = info is Map ? info['profile_id'] : null;
+      final profileName = info is Map ? info['profile_name'] : null;
+      // The authenticated local owner stamps both fields from its authority.
+      // A selector chooses a route; receipts bind to the opaque owner ID.
+      final profileMatches = selector == null
+          ? profileId == null || profileId == proof.profileId
+          : profileId is String &&
+                profileId.isNotEmpty &&
+                (profileName == null
+                    ? profileId == selector
+                    : profileName == selector);
+      // Older default owners can prove the opaque identity used for the
+      // release's admission and receipt flow without echoing the selector.
+      // That identifies the receipt owner, but does not authorize approval.
+      final defaultAdmissionOnly =
+          !profileMatches &&
+          selector == 'default' &&
+          profileName == null &&
+          profileId == proof.profileId;
       if (sid is String &&
           sid.isNotEmpty &&
           result['stored_session_id'] == sid &&
-          (profileId is String && profileId.isNotEmpty || selector == null)) {
-        _sharedSessions[sid] = (
-          selector: selector,
-          profileId: profileId is String ? profileId : proof.profileId,
+          (method != 'session.resume' || sid == requestedId) &&
+          (method == 'session.resume' || !_sharedResumePins.containsKey(sid)) &&
+          (profileMatches || defaultAdmissionOnly) &&
+          (_sharedSessions[sid] == null ||
+              _sharedSessions[sid]!.profileId ==
+                  (profileId ?? proof.profileId))) {
+        _sharedSessions.putIfAbsent(
+          sid,
+          () => (
+            selector: selector,
+            profileId: profileId is String ? profileId : proof.profileId,
+          ),
+        );
+        if (defaultAdmissionOnly) {
+          _sharedUnprovenApprovalRoutes.add(sid);
+          _sharedApprovals[sid]?.pending.clear();
+        }
+        if (method == 'session.resume') {
+          if (defaultAdmissionOnly) {
+            if (pin?.approvalGap == true ||
+                _sharedApprovalRefreshes.containsKey(sid)) {
+              throw preflight('Shared Gateway approval route is not verified');
+            }
+            _sharedResumePins.remove(sid);
+            return {...result}..remove('pending_approval');
+          }
+          _sharedResumePins.remove(sid);
+          _sharedUnprovenApprovalRoutes.remove(sid);
+          if (pin != null && pin.approvalGap) {
+            // The owner may have already subscribed this socket when it took
+            // the first snapshot. Never replay unscoped frames from that gap.
+            // Share one bounded, approval-only flight across overlapping resumes.
+            final route = _sharedSessions[sid]!;
+            bool routeCurrent() =>
+                connectionCurrent() &&
+                _sharedSessions[sid] == route &&
+                !_sharedUnprovenApprovalRoutes.contains(sid);
+            if (pin.approvalRefresh == null) {
+              final sequence = result['last_sequence'];
+              if (sequence is int && sequence >= 0) {
+                pin.approvalRefreshFloor = sequence;
+              }
+              _sharedApprovalRefreshes[sid] = pin;
+              pin.approvalRefresh = _refreshSharedApprovalAfterProof(
+                sid,
+                route: route,
+                timeout: timeout,
+                refreshCurrent: () =>
+                    routeCurrent() &&
+                    identical(_sharedApprovalRefreshes[sid], pin),
+              );
+            }
+            await pin.approvalRefresh;
+            if (!routeCurrent() ||
+                identical(_sharedApprovalRefreshes[sid], pin)) {
+              throw preflight(
+                'Shared Gateway approval refresh did not complete',
+              );
+            }
+            return {
+              ...result,
+              'pending_approval': _sharedApprovals[sid]?.first,
+            };
+          }
+          final refresh = _sharedApprovalRefreshes[sid];
+          if (refresh != null) {
+            if (profileId != _sharedSessions[sid]!.profileId ||
+                !_isFreshSharedApprovalSnapshot(sid, result, refresh)) {
+              throw preflight('Shared Gateway approval snapshot is unverified');
+            }
+            // A newer verified attachment owns approval state. Fence the old
+            // response and any reads it was about to dispatch after backoff.
+            _sharedApprovalRefreshes.remove(sid);
+          }
+          return _projectSharedApprovalSnapshot(sid, result);
+        }
+      } else if (method == 'session.resume') {
+        throw preflight(
+          'Shared Gateway did not verify the exact session and profile',
         );
       }
+      return result;
+    } finally {
+      if (pin != null &&
+          resumeId != null &&
+          generation == _socketGeneration &&
+          identical(_sharedResumePins[resumeId], pin)) {
+        pin.inFlight--;
+        if (!definitivelyRejected) {
+          pin.outcomeUnknown = true;
+          if (_sharedUnprovenApprovalRoutes.add(resumeId)) {
+            _sharedApprovals.remove(resumeId);
+          }
+        }
+        if (pin.inFlight == 0 && !pin.outcomeUnknown) {
+          _sharedResumePins.remove(resumeId);
+          // A different selector may now retry, but only a verified resume
+          // can make approvals visible again for this session.
+          _sharedApprovals.remove(resumeId);
+          _sharedUnprovenApprovalRoutes.add(resumeId);
+        }
+      }
     }
-    return result;
   }
+
+  Future<void> _refreshSharedApprovalAfterProof(
+    String sid, {
+    required ({String? selector, String profileId}) route,
+    required Duration timeout,
+    required bool Function() refreshCurrent,
+  }) async {
+    const backoff = [Duration(milliseconds: 150), Duration(milliseconds: 400)];
+    const readLimit = Duration(seconds: 2);
+    for (var attempt = 0; refreshCurrent(); attempt++) {
+      final Map<String, dynamic> refreshed;
+      try {
+        refreshed = await _requestConnected('session.resume', {
+          'session_id': sid,
+          'omit_messages': true,
+          if (route.selector != null) 'profile': route.selector,
+        }, timeout: timeout < readLimit ? timeout : readLimit);
+      } on TuiGatewayRpcError catch (error) {
+        if (!refreshCurrent()) return;
+        final transient =
+            error.failureKind == TuiGatewayRpcFailureKind.timeout ||
+            (error.origin == CompressionFailureOrigin.remoteRpc &&
+                const {5001, -32603}.contains(error.code));
+        // An unknown approval is not an empty snapshot. On exhaustion, leave
+        // the attachment uncommitted so receipt recovery can recheck it.
+        if (!transient || attempt == backoff.length) rethrow;
+        await Future<void>.delayed(backoff[attempt]);
+        continue;
+      } on StateError {
+        if (refreshCurrent()) rethrow;
+        return;
+      }
+      if (!refreshCurrent()) return;
+      final info = refreshed['info'];
+      if (refreshed['session_id'] != sid ||
+          refreshed['stored_session_id'] != sid ||
+          info is! Map ||
+          info['profile_id'] != route.profileId ||
+          (route.selector != null &&
+              (info['profile_name'] ?? route.profileId) != route.selector) ||
+          !_isFreshSharedApprovalSnapshot(
+            sid,
+            refreshed,
+            _sharedApprovalRefreshes[sid]!,
+          )) {
+        throw const TuiGatewayRpcError(
+          'session.resume',
+          'Shared Gateway approval snapshot is unverified',
+          origin: CompressionFailureOrigin.localPreflight,
+        );
+      }
+      _projectSharedApprovalSnapshot(sid, refreshed);
+      _sharedApprovalRefreshes.remove(sid);
+      return;
+    }
+  }
+
+  bool _isFreshSharedApprovalSnapshot(
+    String sid,
+    Map<String, dynamic> snapshot,
+    _SharedResumePin refresh,
+  ) {
+    final sequence = snapshot['last_sequence'];
+    return sequence is int &&
+        sequence >= refresh.approvalRefreshFloor &&
+        sequence >= (_sharedApprovals[sid]?.snapshotSequence ?? 0) &&
+        snapshot['execution_generation'] is int &&
+        snapshot['running'] is bool &&
+        snapshot['prompts'] is List;
+  }
+
+  Map<String, dynamic> _projectSharedApprovalSnapshot(
+    String sessionId,
+    Map<String, dynamic> result,
+  ) {
+    final projected = {...result}..remove('pending_approval');
+    final prompts = result['prompts'];
+    final generation = result['execution_generation'];
+    final sequence = result['last_sequence'];
+    if (prompts is! List ||
+        generation is! int ||
+        sequence is! int ||
+        sequence < 0) {
+      return projected;
+    }
+    final queue = _sharedApprovals.putIfAbsent(
+      sessionId,
+      _SharedApprovalQueue.new,
+    );
+    if (sequence < queue.snapshotSequence) {
+      return projected..['pending_approval'] = queue.first;
+    }
+    queue.snapshotSequence = sequence;
+    final fromSnapshot = <_SharedApprovalKey, Map<String, dynamic>>{};
+    if (result['running'] == true) {
+      for (final prompt in prompts.whereType<Map<String, dynamic>>()) {
+        final key = _sharedApprovalKey(prompt);
+        if (key == null ||
+            key.generation != generation ||
+            queue.settled.contains(key)) {
+          continue;
+        }
+        final pending = _normalizeSharedApproval(prompt);
+        if (pending != null) fromSnapshot[key] = pending;
+      }
+    }
+    queue.pending.removeWhere(
+      (key, entry) =>
+          !fromSnapshot.containsKey(key) &&
+          entry.sequence != null &&
+          entry.sequence! <= sequence,
+    );
+    for (final entry in fromSnapshot.entries) {
+      queue.pending.putIfAbsent(
+        entry.key,
+        () => (payload: entry.value, sequence: sequence),
+      );
+    }
+    return projected..['pending_approval'] = queue.first;
+  }
+
+  Map<String, dynamic>? currentSharedApproval(
+    String sessionId, {
+    required String profile,
+  }) {
+    final route = _sharedSessions[sessionId];
+    if (!usesSharedSessionAuthority ||
+        !_sharedApprovalProfileMatches(route, profile) ||
+        _sharedUnprovenApprovalRoutes.contains(sessionId)) {
+      return null;
+    }
+    return _sharedApprovals[sessionId]?.first;
+  }
+
+  bool _sharedApprovalProfileMatches(
+    ({String? selector, String profileId})? route,
+    String profile,
+  ) => profile.isEmpty
+      ? route?.selector == null
+      : (route == null
+            ? profile == 'default'
+            : profile == (route.selector ?? route.profileId));
 
   Future<Map<String, dynamic>> _requestPromptSubmit(
     Map<String, dynamic> params,
@@ -7284,6 +7759,66 @@ class TuiGatewayClient
     return DesktopPromptResponse.fromJson(result, method: method);
   }
 
+  /// Respond only on the socket that currently witnesses the exact prompt.
+  Future<DesktopApprovalResult> resolveSharedApproval(
+    String sessionId,
+    String choice, {
+    required String promptId,
+    required int executionGeneration,
+    String profile = '',
+  }) async {
+    const method = 'approval.respond';
+    final pending = currentSharedApproval(sessionId, profile: profile);
+    if (pending == null ||
+        pending['prompt_id'] != promptId ||
+        pending['execution_generation'] != executionGeneration ||
+        !permittedApprovalChoices(pending).contains(choice)) {
+      throw const TuiGatewayRpcError(
+        method,
+        'Approval binding is no longer current',
+      );
+    }
+    final socketGeneration = _socketGeneration;
+    final selector = _sharedSessions[sessionId]?.selector;
+    final result = await _requestConnected(method, {
+      'session_id': _validatedRuntimeId(method, sessionId),
+      'prompt_id': promptId,
+      'execution_generation': executionGeneration,
+      'choice': choice,
+      'profile': ?selector,
+    });
+    final status = result['status'];
+    if (result['prompt_id'] != promptId ||
+        (status != 'resolved' && status != 'already_resolved')) {
+      throw const TuiGatewayRpcError(method, 'Invalid approval response');
+    }
+    if (socketGeneration == _socketGeneration && usesSharedSessionAuthority) {
+      _dispatchApprovalAwareEvent(
+        TuiGatewayEvent(
+          type: 'approval.settled',
+          sessionId: sessionId,
+          transportGeneration: socketGeneration,
+          producerChannel: _channel,
+          payload: {
+            'prompt_id': promptId,
+            'execution_generation': executionGeneration,
+          },
+        ),
+      );
+    }
+    return DesktopApprovalResult(resolved: status == 'resolved' ? 1 : 0);
+  }
+
+  void _requireLegacyApprovalTransport() {
+    const method = 'approval.respond';
+    if (!_connected || _connectionSessionAuthority) {
+      throw const TuiGatewayRpcError(
+        method,
+        'Approval requires a current Shared Gateway binding',
+      );
+    }
+  }
+
   @override
   Future<void> resolveApproval(
     String runtimeSessionId,
@@ -7291,6 +7826,8 @@ class TuiGatewayClient
     bool resolveAll = false,
     String? requestId,
   }) async {
+    await _connectForRequest('approval.respond');
+    _requireLegacyApprovalTransport();
     if (requestId != null && requestId.isNotEmpty) {
       final serverRequestId = _approvalServerRequestIds[requestId];
       if (serverRequestId != null &&
@@ -7314,7 +7851,7 @@ class TuiGatewayClient
       }
     }
     if (resolveAll || requestId == null) {
-      await _request('approval.respond', {
+      await _requestConnected('approval.respond', {
         'session_id': _validatedRuntimeId('approval.respond', runtimeSessionId),
         'choice': choice,
         if (resolveAll) 'all': true,
@@ -7341,6 +7878,8 @@ class TuiGatewayClient
         !const {'once', 'session', 'always', 'deny'}.contains(choice)) {
       throw const TuiGatewayRpcError(method, 'Invalid approval response');
     }
+    await _connectForRequest(method);
+    _requireLegacyApprovalTransport();
     final serverRequestId = _approvalServerRequestIds[request];
     if (serverRequestId != null &&
         _respondServerRequest(serverRequestId, {'choice': choice})) {
@@ -7349,7 +7888,7 @@ class TuiGatewayClient
       _approvalServerRequestIds.remove(request);
       return const DesktopApprovalResult(resolved: 1);
     }
-    final result = await _request(method, {
+    final result = await _requestConnected(method, {
       'session_id': _validatedRuntimeId(method, runtimeSessionId),
       'choice': choice,
       'request_id': request,

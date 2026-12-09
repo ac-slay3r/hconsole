@@ -64,7 +64,9 @@ class UiNotificationActionHandler {
     final requestId = (pending?['request_id'] ?? pending?['approval_id'])
         ?.toString()
         .trim();
-    if (pending == null || requestId != p.requestId) {
+    if (pending == null ||
+        pending['prompt_id'] != null ||
+        requestId != p.requestId) {
       throw StateError('approval no longer pending');
     }
     if (!permittedApprovalChoices(pending).contains(choice)) {

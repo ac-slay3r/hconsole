@@ -1,7 +1,7 @@
 name: hermes_android
 description: "Daeroh — a private Android client for self-hosted Hermes Agent, based on Hermes Console."
 publish_to: 'none'
-version: 0.1.32+4037
+version: 0.1.33+4038
 
 environment:
   sdk: ^3.12.0
