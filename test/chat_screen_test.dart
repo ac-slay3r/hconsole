@@ -16973,7 +16973,7 @@ void main() {
   });
 
   testWidgets(
-    'Shared Gateway Check status preserves the reply and never resubmits',
+    'Shared queue waits for exact durable completion and then sends in order',
     (tester) async {
       const sessionId = 'shared-recovery-session';
       const submissionId = 'saved-submission';
@@ -16982,10 +16982,12 @@ void main() {
       mockCompanionStorage();
       final receipts = <Map<String, dynamic>>[];
       final submits = <Map<String, dynamic>>[];
+      final interrupts = <Map<String, dynamic>>[];
       final releaseMismatchedReceipt = Completer<void>();
       final releaseExactReceipt = Completer<void>();
       final releaseTerminalWrite = Completer<void>();
       final terminalWrite = Completer<void>();
+      final finishFirstFollower = Completer<void>();
       final canonicalHistory = Completer<List<Map<String, dynamic>>>();
       var canonicalHistoryStarted = false;
       final sockets = <WebSocket>[];
@@ -17007,32 +17009,82 @@ void main() {
               },
             }),
           );
-          // Do not send a live message.complete, even after the preview renders.
+          // Only the followers receive live completion events. The original
+          // admission must settle through its saved receipt.
           await for (final raw in socket) {
             final frame = jsonDecode(raw as String) as Map<String, dynamic>;
             final method = frame['method'];
             final params = frame['params'] as Map<String, dynamic>;
             if (method == 'prompt.submit') submits.add(params);
-            final exact = method == 'prompt.receipt' && receipts.length >= 2;
-            if (method == 'prompt.receipt') {
+            if (method == 'session.interrupt') interrupts.add(params);
+            final originalReceipt =
+                method == 'prompt.receipt' &&
+                params['admission_id'] == admissionId;
+            final exact = originalReceipt && receipts.length >= 2;
+            if (originalReceipt) {
               receipts.add(params);
               await (exact ? releaseExactReceipt : releaseMismatchedReceipt)
                   .future;
+            }
+            if (method == 'prompt.submit') {
+              final sequence = submits.length;
+              void completeFollower() => socket.add(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'method': 'event',
+                  'params': {
+                    'type': 'message.complete',
+                    'session_id': sessionId,
+                    'seq': sequence,
+                    'payload': {
+                      'admission_id': 'admission-${params['submission_id']}',
+                      'text': 'Follower complete',
+                    },
+                  },
+                }),
+              );
+              if (sequence == 1) {
+                unawaited(
+                  finishFirstFollower.future.then((_) => completeFollower()),
+                );
+              } else {
+                completeFollower();
+              }
             }
             socket.add(
               jsonEncode({
                 'jsonrpc': '2.0',
                 'id': frame['id'],
                 'result': switch (method) {
+                  'gateway.capabilities' => {
+                    'per_session_exclusive_submit': true,
+                  },
                   'runtime.describe' => {
                     'profile_id': 'owner',
                     'capabilities': ['durable-admission-v1'],
                   },
-                  'prompt.receipt' => {
+                  'session.resume' => {
+                    'session_id': sessionId,
+                    'stored_session_id': sessionId,
+                    'info': {'profile_id': 'owner'},
+                    'messages': [],
+                  },
+                  'prompt.submit' => {
+                    'status': 'queued',
+                    'admission_id': 'admission-${params['submission_id']}',
+                    'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                  },
+                  'prompt.receipt' when originalReceipt => {
                     'status': 'terminal',
                     'outcome': 'completed',
                     'admission_id': exact ? admissionId : 'different-admission',
                     'submission_id': submissionId,
+                    'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                  },
+                  'prompt.receipt' => {
+                    'status': 'terminal',
+                    'outcome': 'completed',
+                    'admission_id': params['admission_id'],
                     'ref': {'session_id': sessionId, 'profile_id': 'owner'},
                   },
                   _ => <String, dynamic>{},
@@ -17107,6 +17159,41 @@ void main() {
           ),
         ),
       );
+      const missingId = 'queued-missing';
+      for (final (order, id) in [
+        'queued-first',
+        'queued-second',
+        missingId,
+      ].indexed) {
+        await outbox.save(
+          PreparedTurn(
+            connectionId: connection.id,
+            sessionId: sessionId,
+            clientTurnId: id,
+            createdAtMs: now,
+            updatedAtMs: now,
+            text: id,
+            model: '',
+            profile: 'default',
+            attachments: [
+              if (id == missingId)
+                const AttachmentDraft(
+                  localId: 'missing-file',
+                  type: AttachmentType.document,
+                  name: 'missing.pdf',
+                  mimeType: 'application/pdf',
+                  sizeBytes: 1,
+                  localPath: '/fixture/missing.pdf',
+                  uploadState: AttachmentUploadState.error,
+                  errorKind: AttachmentErrorKind.missingFile,
+                ),
+            ],
+            queued: true,
+            queueOrder: order,
+            queueDashboardBase: base,
+          ),
+        );
+      }
       afterOutboxWrite = () async {
         if (terminalWrite.isCompleted ||
             !(secureStore[TurnOutboxStore.storageKeyForTesting]?.contains(
@@ -17172,6 +17259,48 @@ void main() {
       expect(warning, findsOneWidget);
       expect(checkStatus, findsOneWidget);
       expect(chat.deliveryBlocksDispatch, isTrue);
+      await tester.tap(find.byKey(const ValueKey('chat-queue-toggle')));
+      await tester.pump();
+      IconButton queueButton(String action, String id) => tester.widget(
+        find.descendant(
+          of: find.byKey(ValueKey('chat-queue-$action-prepared:$id')),
+          matching: find.byType(IconButton),
+        ),
+      );
+      final semantics = tester.ensureSemantics();
+      try {
+        await tester.pump();
+        for (final id in ['queued-first', 'queued-second']) {
+          expect(queueButton('send-now', id).onPressed, isNull);
+          expect(
+            tester.getSemantics(
+              find.byKey(ValueKey('chat-queue-send-now-prepared:$id')),
+            ),
+            matchesSemantics(
+              label: 'Waiting for the previous run',
+              isButton: true,
+              hasEnabledState: true,
+              isEnabled: false,
+              hasTapAction: false,
+            ),
+          );
+          expect(
+            queueButton('send-now', id).tooltip,
+            'Waiting for the previous run',
+          );
+          expect(queueButton('edit', id).onPressed, isNotNull);
+          expect(queueButton('delete', id).onPressed, isNotNull);
+        }
+      } finally {
+        semantics.dispose();
+      }
+      await tester.tap(
+        find.byKey(const ValueKey('chat-queue-send-now-prepared:queued-first')),
+      );
+      await tester.pump();
+      expect(receipts, hasLength(1));
+      expect(submits, isEmpty);
+      expect(interrupts, isEmpty);
       await tester.tap(checkStatus);
       final inconclusive = find.text('Couldn’t confirm the run ended');
       await pumpUntil(
@@ -17217,6 +17346,8 @@ void main() {
       expect(warning, findsOneWidget);
       expect(chat.deliveryBlocksDispatch, isTrue);
       expect(submits, isEmpty);
+      expect(interrupts, isEmpty);
+      expect(queueButton('send-now', 'queued-first').onPressed, isNull);
 
       releaseTerminalWrite.complete();
       await pumpUntil(
@@ -17232,23 +17363,44 @@ void main() {
         reply,
       );
       expect(
-        await TurnOutboxStore().loadAllForChat(
+        (await TurnOutboxStore().loadAllForChat(
           connection.id,
           sessionId,
           profile: 'default',
-        ),
-        isEmpty,
+        )).map((turn) => turn.clientTurnId),
+        isNot(contains(submissionId)),
       );
       expect(receipts, hasLength(3));
       expect(inconclusive, findsNothing);
       expect(checkingStatus, findsNothing);
-      expect(
-        submits,
-        isEmpty,
-        reason: 'cold recovery begins after the saved ACK',
-      );
       canonicalHistory.complete(const []);
-      await tester.pump();
+      await pumpUntil(() => submits.isNotEmpty, 'first queued send');
+      expect(submits.map((submit) => submit['submission_id']), [
+        'queued-first',
+      ]);
+      expect(queueButton('send-now', 'queued-second').onPressed, isNull);
+      finishFirstFollower.complete();
+      await pumpUntil(() => submits.length >= 2, 'both queued sends');
+      expect(submits.map((submit) => submit['submission_id']), [
+        'queued-first',
+        'queued-second',
+      ]);
+      await pumpUntil(
+        () => !chat.deliveryBlocksDispatch && !chat.isStreaming,
+        'both queued sends complete',
+      );
+      expect(find.text('Held: attachment file missing'), findsOneWidget);
+      expect(queueButton('send-now', missingId).onPressed, isNull);
+      expect(queueButton('delete', missingId).onPressed, isNotNull);
+      expect(
+        (await TurnOutboxStore().loadAllForChat(
+          connection.id,
+          sessionId,
+          profile: 'default',
+        )).map((turn) => turn.clientTurnId),
+        [missingId],
+      );
+      expect(interrupts, isEmpty);
       expect(tester.takeException(), isNull);
     },
   );

@@ -3517,6 +3517,13 @@ enum QueuedEntryKind { desktopAccepted, text, prepared }
 
 enum QueuedSteerOutcome { accepted, rejected, unconfirmed, queueRemovalFailed }
 
+bool _queueHasMissingAttachment(Iterable<AttachmentDraft> attachments) =>
+    attachments.any(
+      (attachment) =>
+          attachment.uploadState == AttachmentUploadState.error &&
+          attachment.errorKind == AttachmentErrorKind.missingFile,
+    );
+
 /// Proyección única y estable de la cola. La UI y el drenaje consumen el mismo
 /// `queueOrder`; `id` no depende de la posición visible.
 class QueuedEntryView {
@@ -3539,6 +3546,8 @@ class QueuedEntryView {
   final bool blocked;
   final bool legacyUnbound;
   final bool pendingAdmission;
+
+  bool get hasMissingAttachment => _queueHasMissingAttachment(attachments);
 
   bool get isSteerable =>
       !legacyUnbound &&
@@ -23637,24 +23646,31 @@ class ActiveChat {
     return changed;
   }
 
-  Future<bool> sendQueuedNow(String id) async {
+  /// Whether the row can request dispatch without bypassing the durable FIFO.
+  bool canSendQueuedNow(QueuedEntryView entry) {
     if (deliveryBlocksDispatch ||
         mutationsBlockedByOwnershipConflict ||
-        _disposed) {
-      return false;
-    }
-    if (!queuedEntries.any((entry) => entry.id == id && !entry.legacyUnbound) ||
-        id == 'desktop-accepted') {
+        _disposed ||
+        entry.legacyUnbound ||
+        entry.hasMissingAttachment ||
+        entry.id == 'desktop-accepted') {
       return false;
     }
     if (hasSharedQueueBacklog || usesSharedQueueForComposer) {
       final head = _preparedTurnQueue.firstOrNull;
-      if (head == null ||
-          head.turn.queueDashboardBase == null ||
-          id != 'prepared:${head.turn.clientTurnId}' ||
-          isStreaming) {
-        return false;
-      }
+      return !isStreaming &&
+          head != null &&
+          head.turn.queueDashboardBase != null &&
+          entry.id == 'prepared:${head.turn.clientTurnId}';
+    }
+    return true;
+  }
+
+  Future<bool> sendQueuedNow(String id) async {
+    final entry = queuedEntries.where((entry) => entry.id == id).firstOrNull;
+    if (entry == null || !canSendQueuedNow(entry)) return false;
+    if (hasSharedQueueBacklog || usesSharedQueueForComposer) {
+      final head = _preparedTurnQueue.first;
       // Never reorder or interrupt a Shared turn to reach a successor.
       if (_blockedPreparedTurnId == head.turn.clientTurnId) {
         _blockedPreparedTurnId = null;
@@ -24106,11 +24122,7 @@ class ActiveChat {
                       turn.state == PreparedTurnState.ambiguous ||
                       turn.state == PreparedTurnState.accepted ||
                       turn.state == PreparedTurnState.running)) ||
-              turn.activeAttachments.any(
-                (attachment) =>
-                    attachment.uploadState == AttachmentUploadState.error &&
-                    attachment.errorKind == AttachmentErrorKind.missingFile,
-              ))) {
+              _queueHasMissingAttachment(turn.activeAttachments))) {
         _blockedPreparedTurnId = turn.clientTurnId;
         _emit(ActiveChatEvent.queueChanged);
         unawaited(_settleDeliveredQueuedTurns());

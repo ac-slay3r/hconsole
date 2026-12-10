@@ -13513,12 +13513,14 @@ class _ChatScreenState extends State<ChatScreen>
                     .toList(growable: false),
                 busy: _chat.isStreaming,
                 transportCanSteer: _chat.canSteerLiveTurn,
+                waitingForPreviousRun: _chat.deliveryBlocksDispatch,
                 editingId: _editingQueuedEntryId,
                 onEdit: () => unawaited(_editQueuedEntry(queuedEntries[i])),
                 onSteer: () =>
                     unawaited(_steerQueuedEntry(queuedEntries[i].id)),
-                onSendNow: () =>
-                    unawaited(_chat.sendQueuedNow(queuedEntries[i].id)),
+                onSendNow: _chat.canSendQueuedNow(queuedEntries[i])
+                    ? () => unawaited(_chat.sendQueuedNow(queuedEntries[i].id))
+                    : null,
                 onDelete: () => unawaited(
                   _chat.cancelQueuedByIdentity(queuedEntries[i].id),
                 ),
@@ -18343,10 +18345,11 @@ class _QueuedRow extends StatelessWidget {
   final List<String> attachmentNames;
   final bool busy;
   final bool transportCanSteer;
+  final bool waitingForPreviousRun;
   final String? editingId;
   final VoidCallback onEdit;
   final VoidCallback onSteer;
-  final VoidCallback onSendNow;
+  final VoidCallback? onSendNow;
   final VoidCallback onDelete;
 
   const _QueuedRow({
@@ -18354,6 +18357,7 @@ class _QueuedRow extends StatelessWidget {
     this.attachmentNames = const [],
     required this.busy,
     required this.transportCanSteer,
+    required this.waitingForPreviousRun,
     required this.editingId,
     required this.onEdit,
     required this.onSteer,
@@ -18380,7 +18384,11 @@ class _QueuedRow extends StatelessWidget {
         entry.isSteerable &&
         !isEditing &&
         !accepted;
-    final sendLabel = entry.pendingAdmission
+    final sendLabel = entry.hasMissingAttachment
+        ? 'Attachment file missing'
+        : waitingForPreviousRun && !accepted && !entry.legacyUnbound
+        ? 'Waiting for the previous run'
+        : entry.pendingAdmission
         ? 'Check queue'
         : busy
         ? strings.chaQueueSendNext
@@ -18402,7 +18410,11 @@ class _QueuedRow extends StatelessWidget {
         tooltip: label,
         constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
         padding: EdgeInsets.zero,
-        icon: Icon(icon, size: 17, color: colors.textSecondary),
+        icon: Icon(
+          icon,
+          size: 17,
+          color: onPressed == null ? colors.textDisabled : colors.textSecondary,
+        ),
       ),
     );
     return ConstrainedBox(
@@ -18433,12 +18445,15 @@ class _QueuedRow extends StatelessWidget {
                   ),
                 if (entry.legacyUnbound ||
                     entry.pendingAdmission ||
+                    entry.hasMissingAttachment ||
                     entry.blocked)
                   Text(
                     entry.pendingAdmission
                         ? 'Held: attachment approval not finalized'
                         : entry.legacyUnbound
                         ? 'Held: original connection unverified'
+                        : entry.hasMissingAttachment
+                        ? 'Held: attachment file missing'
                         : Strings.of(context).chatQueueBlockedRetry,
                     key: ValueKey('chat-queue-blocked-${entry.id}'),
                     style: TextStyle(fontSize: 10.5, color: colors.warning),

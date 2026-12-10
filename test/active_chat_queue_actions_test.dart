@@ -4,6 +4,7 @@ import 'package:hermes_android/core/services/bot_mention_roster.dart';
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hermes_android/core/models/attachment_draft.dart';
 import 'package:hermes_android/core/models/prepared_turn.dart';
 import 'package:hermes_android/core/services/active_chat_service.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
@@ -700,6 +701,72 @@ void main() {
     expect(gateway.queuedSubmissions, ['seguimiento preparado']);
     expect(gateway.submissions, ['turno vivo']);
   });
+
+  test('Send now cannot dispatch a parked server-accepted prompt', () async {
+    final gateway = _RedirectQueueGateway()
+      ..disposition = DesktopRedirectDisposition.queued
+      ..settleOnInterrupt = true;
+    final chat = _chat('queue-parked-accepted', gateway: gateway)
+      ..state = ChatPipelineState.idle;
+    addTearDown(gateway.close);
+    addTearDown(chat.dispose);
+    expect(
+      await chat.send(
+        fullText: 'original',
+        model: 'hermes-agent',
+        history: const [],
+      ),
+      isTrue,
+    );
+    expect(
+      await chat.steer('accepted next'),
+      DesktopRedirectDisposition.queued,
+    );
+    expect(chat.queuedEntries.single.kind, QueuedEntryKind.desktopAccepted);
+    await chat.cancel();
+    expect(chat.queueParked, isTrue);
+    final parked = chat.queuedEntries.single;
+    expect(parked.id, 'desktop-accepted');
+    expect(parked.kind, QueuedEntryKind.text);
+    expect(await chat.sendQueuedNow(parked.id), isFalse);
+    expect(chat.queueParked, isTrue);
+    expect(gateway.submissions, ['original']);
+  });
+
+  test(
+    'Send now cannot dispatch a Shared head with a missing attachment',
+    () async {
+      final gateway = _QueueGateway();
+      final chat = _chat('queue-prepared', gateway: gateway)
+        ..state = ChatPipelineState.idle;
+      addTearDown(gateway.close);
+      addTearDown(chat.dispose);
+      final turn = _prepared('missing', 'keep the full payload').copyWith(
+        queueOrder: 0,
+        queueDashboardBase: 'http://127.0.0.1:8642',
+        attachments: const [
+          AttachmentDraft(
+            localId: 'missing-file',
+            type: AttachmentType.document,
+            name: 'missing.pdf',
+            mimeType: 'application/pdf',
+            sizeBytes: 1,
+            localPath: '/missing.pdf',
+            uploadState: AttachmentUploadState.error,
+            errorKind: AttachmentErrorKind.missingFile,
+          ),
+        ],
+      );
+      final store = _MemoryOutbox();
+      await chat.restoreQueuedTurns([turn], store, scheduleDrain: false);
+      final head = chat.queuedEntries.single;
+      expect(head.id, 'prepared:missing');
+      expect(chat.hasSharedQueueBacklog, isTrue);
+      expect(await chat.sendQueuedNow(head.id), isFalse);
+      expect(chat.queuedEntries.single.id, head.id);
+      expect(gateway.submissions, isEmpty);
+    },
+  );
 
   test('sendQueuedNow promueve, interrumpe y conserva el resto', () async {
     final gateway = _QueueGateway()..settleOnInterrupt = true;
