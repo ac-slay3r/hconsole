@@ -265,7 +265,11 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(420, 1400));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    SharedPreferences.setMockInitialValues({'onboarding_done': true});
+    // The shipped interface stays English after an upgrade from Spanish.
+    SharedPreferences.setMockInitialValues({
+      'onboarding_done': true,
+      'app_locale': 'es',
+    });
     final prefs = await SharedPreferences.getInstance();
     final connectionManager = await ConnectionManager.create(prefs);
     final secureStorage = SecureStorage();
@@ -490,8 +494,16 @@ void main() {
 
   testWidgets('T101 baseline: golden del chat principal', (tester) async {
     await pumpChat(tester);
+    final chat = find.byType(ChatScreen);
+    expect(Localizations.localeOf(tester.element(chat)), const Locale('en'));
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).decoration?.hintText,
+      'Ask Hermes…',
+    );
+    // Fixture messages (including the Spanish Markdown) are not UI copy.
+    expect(_spanContaining(tester, 'Resumen del despliegue'), isNotNull);
     await expectLater(
-      find.byType(ChatScreen),
+      chat,
       matchesGoldenFile('goldens/main_chat_baseline.png'),
     );
     await unmount(tester);

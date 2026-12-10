@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../design/modal.dart';
 import '../models/session_activity_history.dart';
 import 'hermes_app_bar.dart';
 
@@ -135,27 +136,22 @@ class _SessionActivityHistoryViewState
         'Not all records could be loaded.',
     ];
     try {
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showHermesDialog<bool>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Share loaded records?'),
-          content: Text(
-            [
-              ...selection.skip(1),
-              'Includes recorded activity labels and times.',
-            ].join('\n\n'),
+        useRootNavigator: true,
+        title: 'Share loaded records?',
+        message: [
+          ...selection.skip(1),
+          'Includes recorded activity labels and times.',
+        ].join('\n\n'),
+        actions: const [
+          HermesDialogAction(
+            label: 'Cancel',
+            value: false,
+            style: HermesDialogActionStyle.cancel,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Share'),
-            ),
-          ],
-        ),
+          HermesDialogAction(label: 'Share', value: true),
+        ],
       );
       if (!mounted || confirmed != true || !_checkScope()) return;
       final text = [

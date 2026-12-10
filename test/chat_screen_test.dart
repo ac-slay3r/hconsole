@@ -3928,7 +3928,16 @@ void main() {
             .onPressed!();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
-        await tester.tap(find.text('Borrar'));
+        final delete = find.byKey(const ValueKey('chat-control-delete'));
+        await tester.scrollUntilVisible(
+          delete,
+          100,
+          scrollable: find.descendant(
+            of: find.byKey(const ValueKey('chat-control-dialog')),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.tap(delete.hitTestable());
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         await tester.tap(find.text('Borrar').last);
@@ -11970,35 +11979,49 @@ void main() {
               '${List.filled(18, 'Contenido de relleno.').join(' ')}',
         };
       });
-      await pumpChat(
+      final chat = await pumpChat(
         tester,
+        desktopGateway: _UiRewindGateway(),
+        connection: _remoteConn('conn-active-activity-history-scroll'),
         chatState: ChatPipelineState.executing,
         messages: history,
       );
-
-      var host = tester.widget<ActivityPillHost>(
-        find.descendant(
-          of: find.byKey(const ValueKey('chat-activity-pill')),
-          matching: find.byType(ActivityPillHost),
-        ),
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      final pill = find.descendant(
+        of: find.byKey(const ValueKey('chat-activity-pill')),
+        matching: find.byType(ActivityPillHost),
       );
-      final initialSnapshot = host.snapshot;
-      final initialActions = host.actions;
-      expect(host.snapshot.headline, isNotNull);
+      ActivityPillHost host() => tester.widget<ActivityPillHost>(pill);
+      final strings = Strings.of(tester.element(pill));
+      final initialSnapshot = host().snapshot;
+      final initialActions = host().actions;
+      expect(initialSnapshot.headline, strings.chaPipelineExecuting);
+      expect(initialSnapshot.turnActive, isTrue);
 
-      await dragChatAwayFromBottom(tester);
+      final scroll = await dragChatAwayFromBottom(tester);
+      // Scrolling is not a new activity publication; compare what is shown.
+      expect(host().snapshot, initialSnapshot);
+      expect(host().actions, same(initialActions));
 
-      host = tester.widget<ActivityPillHost>(
-        find.descendant(
-          of: find.byKey(const ValueKey('chat-activity-pill')),
-          matching: find.byType(ActivityPillHost),
-        ),
+      final status =
+          chat.transportStatusListenable as ValueNotifier<ChatTransportStatus>;
+      status.value = ChatTransportStatus(
+        ChatTransportState.reconnecting,
+        disconnectedSince: DateTime.now(),
       );
-      expect(host.snapshot.headline, isNotNull);
-      expect(host.snapshot.turnActive, isTrue);
-      expect(identical(host.snapshot, initialSnapshot), isFalse);
-      expect(host.snapshot, initialSnapshot);
-      expect(identical(host.actions, initialActions), isTrue);
+      await tester.pump();
+      expect(host().snapshot.headline, strings.chaConnectionLostReconnecting);
+      expect(host().snapshot.turnActivityInterrupted, isTrue);
+      expect(host().snapshot.turnActive, isTrue);
+
+      status.value = chat.transportStatus;
+      await tester.pump();
+      expect(host().snapshot, initialSnapshot);
+      expect(
+        scroll.position.pixels,
+        greaterThan(scroll.position.minScrollExtent),
+      );
     },
   );
 
@@ -18952,6 +18975,8 @@ void main() {
     expect(find.byType(TextField), findsOneWidget);
   });
 
+  final assistantName = find.byKey(const ValueKey('assistant-header-name'));
+
   testWidgets('los mensajes del ActiveChat aparecen en la lista', (
     tester,
   ) async {
@@ -18967,8 +18992,8 @@ void main() {
     expect(find.byType(ListView), findsOneWidget);
     expect(find.textContaining('hola mundo'), findsOneWidget);
     expect(find.textContaining('Hola, soy Hermes'), findsOneWidget);
-    expect(find.text('Hermes Console'), findsOneWidget);
-    final agentLabel = tester.widget<Text>(find.text('Hermes Console'));
+    final agentLabel = tester.widget<Text>(assistantName);
+    expect(agentLabel.data, 'hconsole');
     expect(agentLabel.style?.fontSize, greaterThanOrEqualTo(12.5));
     expect(
       find.byIcon(Icons.edit_outlined),
@@ -19148,7 +19173,7 @@ void main() {
         find.byKey(const ValueKey('assistant-header-working')),
         findsOneWidget,
       );
-      expect(find.text('Hermes Console'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(tester.takeException(), isNull);
     },
   );
@@ -19170,7 +19195,7 @@ void main() {
         find.byKey(const ValueKey('assistant-header-working')),
         findsOneWidget,
       );
-      expect(find.text('Hermes Console'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(tester.takeException(), isNull);
     },
   );
@@ -19200,7 +19225,7 @@ void main() {
       );
 
       expect(find.byType(ToolActivityGroup), findsOneWidget);
-      expect(find.text('Hermes Console'), findsNothing);
+      expect(assistantName, findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -19244,7 +19269,7 @@ void main() {
         find.byKey(const ValueKey('assistant-header-working')),
         findsOneWidget,
       );
-      expect(find.text('Hermes Console'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(tester.takeException(), isNull);
     },
   );
@@ -19356,28 +19381,50 @@ void main() {
   testWidgets('los controles del chat se abren como ventana flotante', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     await pumpChat(tester);
 
     await tester.tap(find.byKey(const ValueKey('chat-control-trigger')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 240));
 
-    expect(find.byKey(const ValueKey('chat-control-dialog')), findsOneWidget);
+    final surface = find.byKey(const ValueKey('chat-control-dialog'));
+    expect(surface, findsOneWidget);
     expect(find.byType(BottomSheet), findsNothing);
     expect(find.text('Modelo y razonamiento'), findsNothing);
     expect(find.text('Preferencias'), findsNothing);
     expect(find.text('Densidad del chat'), findsNothing);
     expect(find.text('Agentes y subagentes'), findsNothing);
     expect(find.text('Artefactos'), findsOneWidget);
-    final surfaceSize = tester.getSize(
-      find.byKey(const ValueKey('chat-control-dialog')),
-    );
+    final surfaceSize = tester.getSize(surface);
     expect(surfaceSize.width, lessThanOrEqualTo(520));
     expect(
       surfaceSize.height,
       lessThan(480),
       reason: 'the menu should fit its actions instead of filling the viewport',
     );
+    final scrollable = find.descendant(
+      of: surface,
+      matching: find.byType(Scrollable),
+    );
+    final delete = find.byKey(const ValueKey('chat-control-delete'));
+    await tester.scrollUntilVisible(delete, 100, scrollable: scrollable);
+    expect(delete.hitTestable(), findsOneWidget);
+
+    tester.view.physicalSize = const Size(800, 900);
+    await tester.pump();
+    final contentSize = tester.getSize(surface);
+    expect(contentSize.height, greaterThan(surfaceSize.height));
+    expect(
+      tester.state<ScrollableState>(scrollable).position.maxScrollExtent,
+      0,
+    );
+    tester.view.physicalSize = const Size(800, 1100);
+    await tester.pump();
+    expect(tester.getSize(surface), contentSize);
     expect(tester.takeException(), isNull);
   });
 
@@ -21501,7 +21548,8 @@ void main() {
       expect(activeCompanion.size, 44);
       expect(activeCompanion.mood, HermesSparkMood.thinking);
       expect(activeCompanion.animate, isTrue);
-      final activeHeader = tester.getRect(find.text('Hermes Console'));
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
+      final activeHeader = tester.getRect(assistantName);
       final activeAnswer = tester.getRect(
         find.textContaining('PUBLIC_ACTIVE_ANSWER'),
       );
@@ -21525,8 +21573,9 @@ void main() {
       expect(finishedCompanion.animate, isFalse);
       // Terminado: la línea bajo el título es el desplegable apagado del turno.
       expect(find.textContaining('Pensó'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(
-        tester.getRect(find.text('Hermes Console')).left,
+        tester.getRect(assistantName).left,
         closeTo(activeHeader.left, 0.5),
       );
       expect(

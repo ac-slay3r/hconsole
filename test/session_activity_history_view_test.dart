@@ -56,6 +56,13 @@ void main() {
       await tester.tap(find.byTooltip('Share loaded records'));
       await tester.pumpAndSettle();
       expect(shares, isEmpty);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Share loaded records?'), findsNothing);
+      expect(shares, isEmpty);
+
+      await tester.tap(find.byTooltip('Share loaded records'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Share'));
       await tester.pumpAndSettle();
       expect(cursors, [null]);

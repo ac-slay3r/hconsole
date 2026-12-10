@@ -845,8 +845,9 @@ void main() {
           expect(committed.activeAttachments, hasLength(2));
           if (commitBarrier != null) {
             addTearDown(() {
-              if (!commitBarrier.release.isCompleted)
+              if (!commitBarrier.release.isCompleted) {
                 commitBarrier.release.complete();
+              }
             });
             store.release.complete();
             await commitBarrier.entered.future.timeout(

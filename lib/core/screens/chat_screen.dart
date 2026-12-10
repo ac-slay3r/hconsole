@@ -179,7 +179,11 @@ import '../bots/ui/roster/living_bot_face.dart';
 import '../widgets/motion_entrance.dart';
 import '../widgets/subagent_activity_card.dart';
 import '../design/modal.dart'
-    show showHermesDialog, HermesDialogAction, HermesDialogActionStyle;
+    show
+        showHermesDialog,
+        showHermesSurface,
+        HermesDialogAction,
+        HermesDialogActionStyle;
 import 'subagent_detail_screen.dart' show SubagentTranscriptPage;
 import '../widgets/activity_panel.dart';
 import '../widgets/session_activity_history_view.dart';
@@ -1740,10 +1744,9 @@ class _ChatScreenState extends State<ChatScreen>
   String? _chatPreferenceLogicalId;
   int _chatPreferenceScopeEpoch = 0;
   String? _markedNotificationSessionId;
-  // Nombre del agente para el marcador del mensaje y el chat vacío — refleja
-  // VERBATIM el título del header configurable en Ajustes ('header_title').
-  // Por defecto coincide con el del Home. Solo display.
-  String _agentName = 'HERMES CONSOLE';
+  // Display name for the assistant header and empty chat. Settings can
+  // override the same default used by Home.
+  String _agentName = kDefaultHeaderTitle;
 
   // Selected model from settings (falls back to hermes-agent)
   String _selectedModel = 'hermes-agent';
@@ -9411,7 +9414,7 @@ class _ChatScreenState extends State<ChatScreen>
         widget.connection.readOnly ||
         policy?.effectiveMode(widget.session.id) == ApprovalMode.readOnly;
 
-    final action = await showHermesFloatingSurface<_ChatControlAction>(
+    final action = await showHermesSurface<_ChatControlAction>(
       context: context,
       surfaceKey: const ValueKey('chat-control-dialog'),
       maxWidth: 480,
