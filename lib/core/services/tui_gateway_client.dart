@@ -53,6 +53,14 @@ import 'replay_coordinator.dart';
 import 'saved_gateway_binding.dart';
 import '../utils/transport_privacy.dart';
 
+typedef ScopedSharedPromptReceipt = ({
+  String admissionId,
+  String status,
+  String? outcome,
+  SharedReceiptReply? reply,
+  int authorityGeneration,
+});
+
 class TuiGatewayRpcError implements Exception {
   final String method;
   final int? code;
@@ -1513,7 +1521,8 @@ class TuiGatewayClient
   bool _connectionReplayCapable = false;
   bool _connectionChangeEvents = false;
   bool _connectionSessionAuthority = false;
-  Future<({String profileId, bool gui})>? _sessionAuthorityProof;
+  Future<({String profileId, bool gui, bool submissionReceipt})>?
+  _sessionAuthorityProof;
   final _sharedSessions = <String, ({String? selector, String profileId})>{};
   final _sharedPromptBySession = <String, _SharedPromptAttempt>{};
   final _sharedApprovals = <String, _SharedApprovalQueue>{};
@@ -1569,8 +1578,10 @@ class TuiGatewayClient
 
   /// In-process reconciliation only: the owner looks up the server-issued
   /// admission ID, not the sender's submission ID.
-  Future<({String status, String? outcome, String? output})?>
-  readSharedPromptReceipt(String sessionId, String submissionId) async {
+  Future<ScopedSharedPromptReceipt?> readSharedPromptReceipt(
+    String sessionId,
+    String submissionId,
+  ) async {
     final attempt = _sharedPromptBySession[sessionId];
     final admissionId = attempt?.admissionId;
     if (attempt == null ||
@@ -1596,10 +1607,29 @@ class TuiGatewayClient
   }
 
   /// Receipt lookup does not attach a session or write an admission.
-  Future<({String status, String? outcome, String? output})?>
-  readPersistedSharedPromptReceipt(PreparedSharedPrompt scope) async {
-    final admissionId = scope.admissionId;
-    if (admissionId == null || scope.dashboardBase != sharedDashboardBase) {
+  Future<ScopedSharedPromptReceipt?> readPersistedSharedPromptReceipt(
+    PreparedSharedPrompt scope,
+  ) async {
+    if (scope.admissionId == null) return null;
+    return _readScopedSharedReceipt(scope);
+  }
+
+  /// The ACK can be lost after the owner has committed. Query by the original
+  /// sender ID without repeating the submit RPC or inferring from history.
+  Future<ScopedSharedPromptReceipt?> readUnacknowledgedSharedPromptReceipt(
+    PreparedSharedPrompt scope,
+  ) async {
+    if (scope.admissionId != null) return null;
+    return _readScopedSharedReceipt(scope);
+  }
+
+  Future<ScopedSharedPromptReceipt?> _readScopedSharedReceipt(
+    PreparedSharedPrompt scope, {
+    bool verifySubmitter = false,
+  }) async {
+    final knownAdmission = scope.admissionId;
+    final readBySubmission = verifySubmitter || knownAdmission == null;
+    if (scope.dashboardBase != sharedDashboardBase) {
       return null;
     }
     await _connectForRequest('prompt.receipt');
@@ -1607,7 +1637,8 @@ class TuiGatewayClient
     final generation = _socketGeneration;
     final proof = _sessionAuthorityProof ??= _describeSharedAuthority();
     try {
-      await proof;
+      final described = await proof;
+      if (readBySubmission && !described.submissionReceipt) return null;
     } catch (error) {
       if (identical(_sessionAuthorityProof, proof)) {
         _sessionAuthorityProof = null;
@@ -1622,20 +1653,27 @@ class TuiGatewayClient
     }
     final result = await _requestConnected('prompt.receipt', {
       'session_id': scope.sessionId,
-      'admission_id': admissionId,
+      if (!readBySubmission)
+        'admission_id': knownAdmission
+      else
+        'submission_id': scope.submissionId,
       'include_result': true,
       if (scope.profileSelector != null) 'profile': scope.profileSelector,
     }, timeout: const Duration(seconds: 10));
     final ref = result['ref'];
+    final admissionId = PreparedSharedPrompt.validatedIdentity(
+      result['admission_id'],
+    );
     final status = result['status'];
     final outcome = result['outcome'];
     if (generation != _socketGeneration ||
         !usesSharedSessionAuthority ||
-        result['admission_id'] != admissionId ||
+        admissionId == null ||
+        (knownAdmission != null && admissionId != knownAdmission) ||
         ref is! Map ||
         ref['session_id'] != scope.sessionId ||
         ref['profile_id'] != scope.profileId ||
-        (result.containsKey('submission_id') &&
+        ((readBySubmission || result.containsKey('submission_id')) &&
             result['submission_id'] != scope.submissionId) ||
         status is! String ||
         !const {'queued', 'started', 'unknown', 'terminal'}.contains(status) ||
@@ -1645,11 +1683,55 @@ class TuiGatewayClient
     }
     final value = result['result'];
     final output = value is Map ? value['final_response'] : null;
+    final persisted = value is Map ? value['persisted_turn'] : null;
+    final rowId = persisted is Map ? persisted['final_assistant_row_id'] : null;
     return (
+      admissionId: admissionId,
       status: status,
       outcome: outcome is String ? outcome : null,
-      output: output is String ? output : null,
+      authorityGeneration: generation,
+      reply:
+          status == 'terminal' &&
+              outcome == 'completed' &&
+              output is String &&
+              output.trim().isNotEmpty
+          ? SharedReceiptReply(output, rowId is int && rowId > 0 ? rowId : null)
+          : null,
     );
+  }
+
+  int? get sharedReplyAuthorityGeneration =>
+      usesSharedSessionAuthority ? _socketGeneration : null;
+
+  /// Prove access to this exact cached result as the original submitter.
+  /// The submission lookup does not open or attach the session.
+  Future<int?> verifySharedReplyOwner(PreparedSharedPrompt scope) async {
+    if (scope.admissionId == null) return null;
+    final receipt = await _readScopedSharedReceipt(
+      scope,
+      verifySubmitter: true,
+    );
+    return receipt?.status == 'terminal' && receipt?.outcome == 'completed'
+        ? receipt?.authorityGeneration
+        : null;
+  }
+
+  /// Check the opaque owner before claiming a pinned local FIFO row. The
+  /// durable handoff checks the pin again against the session bound at send.
+  Future<bool> verifySharedQueueOwner({
+    required String sessionId,
+    required String selector,
+    required String profileId,
+  }) async {
+    await _connectForRequest('session.info');
+    final generation = sharedReplyAuthorityGeneration;
+    if (generation == null) return false;
+    final proof = await _requestConnected('session.info', {
+      'session_id': sessionId,
+      'profile': selector,
+    }, timeout: const Duration(seconds: 10));
+    return generation == sharedReplyAuthorityGeneration &&
+        proof['profile_id'] == profileId;
   }
 
   /// Release this socket's local predecessor guard only for the settled scope.
@@ -1659,7 +1741,11 @@ class TuiGatewayClient
         scope.dashboardBase == sharedDashboardBase &&
         attempt.submissionId == scope.submissionId &&
         attempt.profileId == scope.profileId &&
-        attempt.admissionId == scope.admissionId) {
+        attempt.selector == scope.profileSelector &&
+        scope.admissionId != null &&
+        (attempt.admissionId == null ||
+            attempt.admissionId == scope.admissionId)) {
+      attempt.admissionId ??= scope.admissionId;
       attempt.terminal = true;
     }
   }
@@ -3164,12 +3250,10 @@ class TuiGatewayClient
     return _requestConnected(method, params, timeout: timeout);
   }
 
-  Future<({String profileId, bool gui})> _describeSharedAuthority() async {
-    final described = await _requestConnected(
-      'runtime.describe',
-      const {},
-      timeout: const Duration(seconds: 10),
-    );
+  Future<({String profileId, bool gui, bool submissionReceipt})>
+  _describeSharedAuthority() async {
+    final described = await _requestConnected('runtime.describe', const {},
+      timeout: const Duration(seconds: 10));
     final capabilities = described['capabilities'];
     final profileId = described['profile_id'];
     final create = described['session_create'];
@@ -3185,6 +3269,7 @@ class TuiGatewayClient
     return (
       profileId: profileId,
       gui: sources is List && sources.contains('gui'),
+      submissionReceipt: capabilities.contains('submission-receipt-v1'),
     );
   }
 
@@ -3200,7 +3285,7 @@ class TuiGatewayClient
       origin: CompressionFailureOrigin.localPreflight,
     );
     final pendingProof = _sessionAuthorityProof ??= _describeSharedAuthority();
-    late final ({String profileId, bool gui}) proof;
+    late final ({String profileId, bool gui, bool submissionReceipt}) proof;
     try {
       proof = await pendingProof;
     } catch (_) {
@@ -3316,10 +3401,11 @@ class TuiGatewayClient
         );
       }
       final ref = result['ref'];
-      final admissionId = result['admission_id'];
+      final admissionId = PreparedSharedPrompt.validatedIdentity(
+        result['admission_id'],
+      );
       if (result['status'] != 'queued' ||
-          admissionId is! String ||
-          admissionId.isEmpty ||
+          admissionId == null ||
           ref is! Map ||
           ref['session_id'] != wire['session_id'] ||
           ref['profile_id'] != session.profileId) {

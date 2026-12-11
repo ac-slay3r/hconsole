@@ -2143,6 +2143,7 @@ void main() {
   var draftStoreNamespace = 0;
   var compressionRestoreStoreNamespace = 0;
   var failOutboxWrites = false;
+  var failedOutboxWriteCalls = 0;
   var outboxWriteCalls = 0;
   Future<void> Function()? afterOutboxWrite;
   Completer<String?>? delayedOutboxRead;
@@ -2351,6 +2352,7 @@ void main() {
     BotMentionRoster.shared.clear();
     secureStore = <String, String>{};
     failOutboxWrites = false;
+    failedOutboxWriteCalls = 0;
     outboxWriteCalls = 0;
     delayedOutboxRead = null;
     heldPreviewPrivacyRead = null;
@@ -2384,6 +2386,7 @@ void main() {
             switch (call.method) {
               case 'write':
                 if (failOutboxWrites && args['key'] == 'chat_turn_outbox_v1') {
+                  failedOutboxWriteCalls++;
                   throw PlatformException(code: 'secure_unavailable');
                 }
                 if (args['key'] == 'chat_turn_outbox_v1') {
@@ -16972,30 +16975,707 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets(
-    'Shared queue waits for exact durable completion and then sends in order',
-    (tester) async {
-      const sessionId = 'shared-recovery-session';
-      const submissionId = 'saved-submission';
-      const admissionId = 'saved-admission';
-      const reply = 'Recovered reply from the saved preview';
-      mockCompanionStorage();
-      final receipts = <Map<String, dynamic>>[];
-      final submits = <Map<String, dynamic>>[];
-      final interrupts = <Map<String, dynamic>>[];
-      final releaseMismatchedReceipt = Completer<void>();
-      final releaseExactReceipt = Completer<void>();
-      final releaseTerminalWrite = Completer<void>();
-      final terminalWrite = Completer<void>();
-      final finishFirstFollower = Completer<void>();
-      final canonicalHistory = Completer<List<Map<String, dynamic>>>();
-      var canonicalHistoryStarted = false;
-      final sockets = <WebSocket>[];
-      final server = (await tester.runAsync(() async {
+  for (final (missingAck, provisionalFollowers) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
+    testWidgets(
+      switch ((missingAck, provisionalFollowers)) {
+        (true, _) =>
+          'Shared queue settles completed send after a lost submit ACK and drains in order',
+        (_, true) =>
+          'Shared queue settles provisional followers and sends each once in order',
+        _ =>
+          'Shared queue waits for exact durable completion and then sends in order',
+      },
+      (tester) async {
+        const sessionId = 'shared-recovery-session';
+        final outboxRoute = provisionalFollowers
+            ? 'mob-shared-recovery'
+            : sessionId;
+        const submissionId = 'saved-submission';
+        const admissionId = 'saved-admission';
+        const reply = 'Recovered reply from the saved preview';
+        const receiptReply = 'Exact receipt-only reply 🌿';
+        const foreignReply = 'Mismatched receipt must never be displayed';
+        mockCompanionStorage();
+        final receipts = <Map<String, dynamic>>[];
+        final submits = <Map<String, dynamic>>[];
+        final interrupts = <Map<String, dynamic>>[];
+        final releaseMismatchedReceipt = Completer<void>();
+        final releaseExactReceipt = Completer<void>();
+        final releaseTerminalWrite = Completer<void>();
+        final terminalWrite = Completer<void>();
+        final finishFirstFollower = Completer<void>();
+        final canonicalHistory = Completer<List<Map<String, dynamic>>>();
+        final replacementHistory = Completer<List<Map<String, dynamic>>>();
+        var canonicalHistoryStarted = false;
+        var fixtureClosing = false;
+        var reportedOwner = 'owner';
+        var replacementOwnerProofs = 0;
+        var replacementQueuePreflights = 0;
+        var replyRestoreAttaches = 0;
+        final sockets = <WebSocket>[];
+        final server = (await tester.runAsync(() async {
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) async {
+            final socket = await WebSocketTransformer.upgrade(request);
+            sockets.add(socket);
+            final socketOwner = reportedOwner;
+            socket.add(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'method': 'event',
+                'params': {
+                  'type': 'gateway.ready',
+                  'payload': {
+                    'session_authority': true,
+                    'replay_epoch': 'fixture',
+                  },
+                },
+              }),
+            );
+            // Only the followers receive live completion events. The original
+            // admission must settle through its saved receipt.
+            await for (final raw in socket) {
+              if (fixtureClosing || socket.closeCode != null) break;
+              final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+              final method = frame['method'];
+              final params = frame['params'] as Map<String, dynamic>;
+              if (method == 'prompt.submit') submits.add(params);
+              if (method == 'session.interrupt') interrupts.add(params);
+              if (socketOwner != 'owner' &&
+                  method == 'session.info' &&
+                  params['profile'] == 'default') {
+                replacementQueuePreflights++;
+              }
+              if (method == 'session.resume' &&
+                  params['omit_messages'] == true) {
+                replyRestoreAttaches++;
+                if (socketOwner != 'owner') replacementOwnerProofs++;
+              }
+              final originalReceipt =
+                  method == 'prompt.receipt' &&
+                  (missingAck
+                      ? params['submission_id'] == submissionId
+                      : params['admission_id'] == admissionId);
+              final exact =
+                  originalReceipt && receipts.length >= (missingAck ? 1 : 2);
+              if (originalReceipt) {
+                if (socketOwner != 'owner') replacementOwnerProofs++;
+                receipts.add(params);
+                await (exact ? releaseExactReceipt : releaseMismatchedReceipt)
+                    .future;
+                if (fixtureClosing || socket.closeCode != null) break;
+              }
+              if (method == 'prompt.submit') {
+                final sequence = submits.length;
+                void completeFollower() => socket.add(
+                  jsonEncode({
+                    'jsonrpc': '2.0',
+                    'method': 'event',
+                    'params': {
+                      'type': 'message.complete',
+                      'session_id': sessionId,
+                      'seq': sequence,
+                      'payload': {
+                        'admission_id': 'admission-${params['submission_id']}',
+                        'text': 'Follower complete',
+                      },
+                    },
+                  }),
+                );
+                if (sequence == 1) {
+                  unawaited(
+                    finishFirstFollower.future.then((_) => completeFollower()),
+                  );
+                } else {
+                  completeFollower();
+                }
+              }
+              socket.add(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': frame['id'],
+                  'result': switch (method) {
+                    'gateway.capabilities' => {
+                      'per_session_exclusive_submit': true,
+                    },
+                    'runtime.describe' => {
+                      'profile_id': socketOwner,
+                      'capabilities': [
+                        'durable-admission-v1',
+                        if (missingAck) 'submission-receipt-v1',
+                      ],
+                    },
+                    'session.resume' => {
+                      'session_id': sessionId,
+                      'stored_session_id': sessionId,
+                      'info': {'profile_id': socketOwner},
+                      'messages': [],
+                    },
+                    'session.info' => {'profile_id': socketOwner},
+                    'prompt.submit' => {
+                      'status': 'queued',
+                      'admission_id': 'admission-${params['submission_id']}',
+                      'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                    },
+                    'prompt.receipt' when originalReceipt => {
+                      'status': missingAck && !exact ? 'started' : 'terminal',
+                      if (!missingAck || exact) 'outcome': 'completed',
+                      'admission_id': exact || missingAck
+                          ? admissionId
+                          : 'different-admission',
+                      'submission_id': submissionId,
+                      'ref': {
+                        'session_id': sessionId,
+                        'profile_id': socketOwner,
+                      },
+                      'result': {
+                        'final_response': exact ? receiptReply : foreignReply,
+                        'persisted_turn': {'final_assistant_row_id': 42},
+                      },
+                    },
+                    'prompt.receipt' => {
+                      'status': 'terminal',
+                      'outcome': 'completed',
+                      'admission_id': params['admission_id'],
+                      'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                    },
+                    _ => <String, dynamic>{},
+                  },
+                }),
+              );
+            }
+          });
+          return server;
+        }))!;
+        final base = 'http://127.0.0.1:${server.port}';
+        final connection = SavedConnection(
+          id: 'shared-recovery-widget',
+          label: 'Shared recovery fixture',
+          host: '127.0.0.1',
+          port: server.port,
+          apiKey: 'k',
+          dashboardUrl: base,
+          // Exercise the remote chat preview path without a remote endpoint.
+          kind: InstanceKind.homelab,
+        );
+        final client = TuiGatewayClient(
+          connection,
+          dashboard: _SharedRecoveryDashboard(server.port),
+          heartbeatInterval: Duration.zero,
+        );
+        addTearDown(() async {
+          fixtureClosing = true;
+          afterOutboxWrite = null;
+          if (!releaseMismatchedReceipt.isCompleted) {
+            releaseMismatchedReceipt.complete();
+          }
+          if (!releaseExactReceipt.isCompleted) releaseExactReceipt.complete();
+          if (!releaseTerminalWrite.isCompleted) {
+            releaseTerminalWrite.complete();
+          }
+          await tester.runAsync(() async {
+            client.close();
+            await Future.wait(sockets.map((socket) => socket.close()));
+            await server.close(force: true);
+          });
+        });
+
+        final scope = ChatPreviewScope(
+          connectionId: connection.id,
+          profile: 'default',
+          sessionId: sessionId,
+        );
+        ChatPreviewStore.resetForTesting();
+        await ChatPreviewStore.save(scope, const [
+          {'message_id': 'saved-reply', 'role': 'assistant', 'content': reply},
+        ]);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final outbox = TurnOutboxStore();
+        final originalScope = PreparedSharedPrompt(
+          dashboardBase: base,
+          sessionId: sessionId,
+          profileId: 'owner',
+          profileSelector: 'default',
+          submissionId: submissionId,
+          admissionId: missingAck ? null : admissionId,
+        );
+        final original = PreparedTurn(
+          connectionId: connection.id,
+          sessionId: outboxRoute,
+          clientTurnId: submissionId,
+          createdAtMs: now,
+          updatedAtMs: now,
+          text: 'Original prompt',
+          attachments: const [],
+          model: '',
+          profile: 'default',
+          state: missingAck
+              ? PreparedTurnState.prepared
+              : PreparedTurnState.accepted,
+          queued: missingAck,
+          queueOrder: missingAck ? 0 : null,
+          queueDashboardBase: missingAck ? base : null,
+          transport: missingAck
+              ? PreparedTurnTransport.unknown
+              : PreparedTurnTransport.sharedDesktop,
+          sharedPrompt: missingAck ? null : originalScope,
+          retryBoundary: provisionalFollowers
+              ? const PreparedTurnRetryBoundary.knownMissing()
+                    .withCreatedSessionId(sessionId)
+              : null,
+        );
+        await outbox.save(original);
+        if (missingAck) {
+          // Reproduce the stored state of the first process exactly at the
+          // handoff. No live owner or ACK survives into the mounted widget.
+          final sender = ActiveTurnDelivery(prepared: original, store: outbox);
+          expect(
+            await sender.beginTransport(PreparedTurnTransport.desktop),
+            isTrue,
+          );
+          expect(await sender.prepareSharedSubmission(originalScope), isTrue);
+        }
+        const missingId = 'queued-missing';
+        for (final (order, id) in [
+          'queued-first',
+          'queued-second',
+          missingId,
+        ].indexed) {
+          await outbox.save(
+            PreparedTurn(
+              connectionId: connection.id,
+              sessionId: outboxRoute,
+              clientTurnId: id,
+              createdAtMs: now,
+              updatedAtMs: now,
+              text: id,
+              model: '',
+              profile: 'default',
+              attachments: [
+                if (id == missingId)
+                  const AttachmentDraft(
+                    localId: 'missing-file',
+                    type: AttachmentType.document,
+                    name: 'missing.pdf',
+                    mimeType: 'application/pdf',
+                    sizeBytes: 1,
+                    localPath: '/fixture/missing.pdf',
+                    uploadState: AttachmentUploadState.error,
+                    errorKind: AttachmentErrorKind.missingFile,
+                  ),
+              ],
+              queued: true,
+              queueOrder: missingAck ? order + 1 : order,
+              queueDashboardBase: base,
+            ),
+          );
+        }
+        afterOutboxWrite = () async {
+          if (terminalWrite.isCompleted ||
+              !(secureStore[TurnOutboxStore.storageKeyForTesting]?.contains(
+                    '"state":"terminal"',
+                  ) ??
+                  false)) {
+            return;
+          }
+          terminalWrite.complete();
+          await releaseTerminalWrite.future;
+        };
+
+        await tester.runAsync(
+          () => HttpOverrides.runWithHttpOverrides(
+            client.connect,
+            _SharedRecoverySocketOverrides(),
+          ),
+        );
+        expect(client.usesSharedSessionAuthority, isTrue);
+        Future<ActiveChat> mount(
+          TuiGatewayClient gateway, {
+          bool replacement = false,
+        }) => pumpChat(
+          tester,
+          connection: connection,
+          session: _session().copyWith(
+            id: outboxRoute,
+            messageCount: provisionalFollowers ? 1 : 0,
+          ),
+          initialStoredSessionId: sessionId,
+          desktopGateway: gateway,
+          messagesLoaded: false,
+          attachDesktopRuntimeOnLoad: !identical(gateway, client),
+          allowUnownedDesktopSnapshotForTesting: false,
+          storedMessageLoader: (_, _) {
+            canonicalHistoryStarted = true;
+            return replacement
+                ? replacementHistory.future
+                : canonicalHistory.future;
+          },
+        );
+        var chat = await mount(client);
+        Future<void> pumpUntil(bool Function() ready, String boundary) async {
+          for (var attempt = 0; attempt < 200; attempt++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(const Duration(milliseconds: 10));
+            if (ready()) return;
+          }
+          fail('Did not reach $boundary');
+        }
+
+        final checkStatus = find.widgetWithText(TextButton, 'Check status');
+        final warning = find.text(
+          'Waiting for Hermes to confirm the run ended',
+        );
+        await pumpUntil(() => receipts.isNotEmpty, 'automatic receipt read');
+        // Join the initial reconciliation before the held terminal receipt.
+        var initialReadFinished = false;
+        unawaited(
+          chat.reconcileAfterResume().then((_) => initialReadFinished = true),
+        );
+        releaseMismatchedReceipt.complete();
+        await pumpUntil(() => initialReadFinished, 'initial receipt handled');
+        expect(receipts, hasLength(1));
+        expect(canonicalHistoryStarted, isTrue);
+        expect(find.text(reply), findsOneWidget);
+        expect(find.text(foreignReply), findsNothing);
+        expect(find.text(receiptReply), findsNothing);
+        expect(find.textContaining('Delivery unconfirmed'), findsNothing);
+        expect(warning, findsOneWidget);
+        expect(checkStatus, findsOneWidget);
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        await tester.tap(find.byKey(const ValueKey('chat-queue-toggle')));
+        await tester.pump();
+        if (missingAck) {
+          expect(
+            find.text('Held: awaiting confirmation from Hermes'),
+            findsOneWidget,
+          );
+          expect(find.text('Send pending. Try again.'), findsNothing);
+        }
+        IconButton queueButton(String action, String id) => tester.widget(
+          find.descendant(
+            of: find.byKey(ValueKey('chat-queue-$action-prepared:$id')),
+            matching: find.byType(IconButton),
+          ),
+        );
+        final semantics = tester.ensureSemantics();
+        try {
+          await tester.pump();
+          for (final id in ['queued-first', 'queued-second']) {
+            expect(queueButton('send-now', id).onPressed, isNull);
+            expect(
+              tester.getSemantics(
+                find.byKey(ValueKey('chat-queue-send-now-prepared:$id')),
+              ),
+              matchesSemantics(
+                label: 'Waiting for the previous run',
+                isButton: true,
+                hasEnabledState: true,
+                isEnabled: false,
+                hasTapAction: false,
+              ),
+            );
+            expect(
+              queueButton('send-now', id).tooltip,
+              'Waiting for the previous run',
+            );
+            expect(queueButton('edit', id).onPressed, isNotNull);
+            expect(queueButton('delete', id).onPressed, isNotNull);
+          }
+        } finally {
+          semantics.dispose();
+        }
+        await tester.tap(
+          find.byKey(
+            const ValueKey('chat-queue-send-now-prepared:queued-first'),
+          ),
+        );
+        await tester.pump();
+        expect(receipts, hasLength(1));
+        expect(submits, isEmpty);
+        expect(interrupts, isEmpty);
+        final inconclusive = find.text('Couldn’t confirm the run ended');
+        final checkingStatus = find.widgetWithText(
+          TextButton,
+          'Checking status…',
+        );
+        if (!missingAck) {
+          await tester.tap(checkStatus);
+          await pumpUntil(
+            () => inconclusive.evaluate().isNotEmpty,
+            'inconclusive check',
+          );
+          expect(receipts, hasLength(2));
+          expect(chat.deliveryBlocksDispatch, isTrue);
+          expect(find.text(reply), findsOneWidget);
+          expect(submits, isEmpty);
+          await tester.tap(checkStatus);
+        }
+        final expectedReceiptReads = missingAck ? 2 : 3;
+        await pumpUntil(
+          () => receipts.length == expectedReceiptReads,
+          missingAck
+              ? 'automatic terminal receipt poll'
+              : 'receipt lookup from Check status',
+        );
+        expect(inconclusive, findsNothing);
+        expect(
+          receipts,
+          List.filled(expectedReceiptReads, {
+            'session_id': sessionId,
+            if (missingAck)
+              'submission_id': submissionId
+            else
+              'admission_id': admissionId,
+            'include_result': true,
+            'profile': 'default',
+          }),
+        );
+        expect(terminalWrite.isCompleted, isFalse);
+        expect(find.text(reply), findsOneWidget);
+        if (!missingAck) {
+          expect(checkingStatus, findsOneWidget);
+          expect(tester.widget<TextButton>(checkingStatus).onPressed, isNull);
+        }
+        expect(warning, findsOneWidget);
+        expect(submits, isEmpty);
+
+        if (missingAck) failOutboxWrites = true;
+        releaseExactReceipt.complete();
+        if (missingAck) {
+          await pumpUntil(
+            () => failedOutboxWriteCalls == 1,
+            'rejected terminal write before storage mutation',
+          );
+          expect(
+            secureStore[TurnOutboxStore.storageKeyForTesting],
+            isNot(contains(receiptReply)),
+          );
+          expect(find.text(receiptReply), findsNothing);
+          expect(warning, findsOneWidget);
+          expect(submits, isEmpty);
+          failOutboxWrites = false;
+        }
+        await pumpUntil(
+          () => terminalWrite.isCompleted,
+          'terminal write awaiting acknowledgement',
+        );
+        expect(find.text(reply), findsOneWidget);
+        expect(find.text(receiptReply), findsNothing);
+        expect(
+          secureStore[TurnOutboxStore.storageKeyForTesting],
+          contains(receiptReply),
+        );
+        expect(warning, findsOneWidget);
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        expect(submits, isEmpty);
+        expect(interrupts, isEmpty);
+        expect(queueButton('send-now', 'queued-first').onPressed, isNull);
+
+        if (missingAck) {
+          // Persisted, but the original chat never sees the write return and
+          // never publishes the reply. Restart with no in-memory owner/socket.
+          await awaitCompanionInit(tester);
+          await tester.pumpWidget(const SizedBox.shrink());
+          chat.dispose();
+          releaseTerminalWrite.complete();
+          await tester.pump();
+          Future<ActiveChat> reopen({bool replacement = false}) async {
+            final fresh = TuiGatewayClient(
+              connection,
+              dashboard: _SharedRecoveryDashboard(server.port),
+              heartbeatInterval: Duration.zero,
+            );
+            addTearDown(fresh.close);
+            await tester.runAsync(
+              () => HttpOverrides.runWithHttpOverrides(
+                fresh.connect,
+                _SharedRecoverySocketOverrides(),
+              ),
+            );
+            return mount(fresh, replacement: replacement);
+          }
+
+          // A reused selector and the same canonical ID aren't authorization
+          // to display the former opaque owner's fallback.
+          reportedOwner = 'replacement-owner';
+          final unrelated = await reopen(replacement: true);
+          await pumpUntil(
+            () => replacementOwnerProofs > 0,
+            'replacement owner session verification',
+          );
+          await awaitCompanionInit(tester);
+          await tester.pump();
+          expect(find.text(receiptReply), findsNothing);
+          expect(
+            (await ChatPreviewStore.load(scope)).messages.single['content'],
+            reply,
+          );
+          replacementHistory.complete(const []);
+          await pumpUntil(
+            () => unrelated.messagesLoaded && replacementQueuePreflights > 0,
+            'replacement owner queue dispatch preflight',
+          );
+          for (var frame = 0; frame < 25; frame++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+          expect(submits, isEmpty);
+          expect(
+            replyRestoreAttaches,
+            0,
+            reason: 'reply display must not open a session',
+          );
+          expect(
+            (await TurnOutboxStore().loadAllForChat(
+              connection.id,
+              sessionId,
+              profile: 'default',
+            )).map((turn) => turn.clientTurnId),
+            ['queued-first', 'queued-second', missingId],
+          );
+          expect(receipts, hasLength(expectedReceiptReads + 2));
+          await tester.pumpWidget(const SizedBox.shrink());
+          unrelated.dispose();
+
+          reportedOwner = 'owner';
+          chat = await reopen();
+          await pumpUntil(
+            () => find.text(receiptReply).evaluate().isNotEmpty,
+            'receipt reply restored from a fresh encrypted outbox reader',
+          );
+        } else {
+          releaseTerminalWrite.complete();
+          await pumpUntil(
+            () => warning.evaluate().isEmpty,
+            'terminal warning removal',
+          );
+        }
+        expect(checkStatus, findsNothing);
+        expect(chat.deliveryBlocksDispatch, isFalse);
+        expect(chat.messagesLoaded, isFalse);
+        expect(find.text(receiptReply), findsOneWidget);
+        if (!missingAck) {
+          expect(find.text(reply), findsOneWidget);
+          expect(
+            (await ChatPreviewStore.load(scope)).messages.single['content'],
+            reply,
+          );
+        }
+        expect(
+          (await TurnOutboxStore().loadAllForChat(
+            connection.id,
+            sessionId,
+            profile: 'default',
+          )).map((turn) => turn.clientTurnId),
+          isNot(contains(submissionId)),
+        );
+        expect(
+          receipts,
+          hasLength(expectedReceiptReads + (missingAck ? 3 : 0)),
+        );
+        expect(submits, isEmpty);
+        expect(inconclusive, findsNothing);
+        expect(checkingStatus, findsNothing);
+        canonicalHistory.complete(
+          missingAck
+              ? const [
+                  {'role': 'user', 'content': 'Original prompt', 'row_id': 41},
+                  {'role': 'assistant', 'content': receiptReply, 'row_id': 42},
+                  {
+                    'role': 'user',
+                    'content': 'Independent prompt',
+                    'row_id': 43,
+                  },
+                  {'role': 'assistant', 'content': receiptReply, 'row_id': 44},
+                ]
+              : const [],
+        );
+        if (missingAck) {
+          await tester.tap(find.byKey(const ValueKey('chat-queue-toggle')));
+          await tester.pump();
+        }
+        await pumpUntil(() => submits.isNotEmpty, 'first queued send');
+        expect(submits.map((submit) => submit['submission_id']), [
+          'queued-first',
+        ]);
+        expect(queueButton('send-now', 'queued-second').onPressed, isNull);
+        finishFirstFollower.complete();
+        await pumpUntil(() => submits.length >= 2, 'both queued sends');
+        expect(submits.map((submit) => submit['submission_id']), [
+          'queued-first',
+          'queued-second',
+        ]);
+        await pumpUntil(
+          () => !chat.deliveryBlocksDispatch && !chat.isStreaming,
+          'both queued sends complete',
+        );
+        expect(submits.map((submit) => submit['submission_id']), [
+          'queued-first',
+          'queued-second',
+        ]);
+        if (missingAck) {
+          await pumpUntil(() => chat.messagesLoaded, 'canonical history');
+          final restoredRows = chat
+              .renderSharedReceiptReplies(chat.messages, savedPreview: false)
+              .where((row) => row['content'] == receiptReply)
+              .toList();
+          expect(restoredRows.map((row) => row['row_id']), [44, 42]);
+          expect(
+            restoredRows.every((row) => row['_receiptOnly'] != true),
+            isTrue,
+          );
+        }
+        expect(find.text('Held: attachment file missing'), findsOneWidget);
+        expect(queueButton('send-now', missingId).onPressed, isNull);
+        expect(queueButton('delete', missingId).onPressed, isNotNull);
+        expect(
+          (await TurnOutboxStore().loadAllForChat(
+            connection.id,
+            sessionId,
+            profile: 'default',
+          )).map((turn) => turn.clientTurnId),
+          [missingId],
+        );
+        expect(interrupts, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final (scenario, dormant, wrongOwner) in [
+    ('wakes after exhausted owner reads and real reattach', false, false),
+    ('wakes after exhausted owner reads and dormant reconnect', true, false),
+    ('holds a dormant reconnect under a replacement owner', true, true),
+  ]) {
+    test(
+      'Shared FIFO $scenario',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        const sessionId = 'shared-outage-session';
+        const predecessorId = 'saved-predecessor';
+        const predecessorAdmission = 'saved-admission';
+        const followers = ['first-follower', 'second-follower'];
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final sockets = <WebSocket>[];
+        final submitted = <String>[];
+        final releaseReattach = Completer<void>();
+        var reattachReads = 0;
+        var replacementOwnerReads = 0;
+        var creates = 0;
+        var failedReads = 0;
+        var predecessorReads = 0;
+        var healthy = false;
         server.listen((request) async {
           final socket = await WebSocketTransformer.upgrade(request);
           sockets.add(socket);
+          final socketNumber = sockets.length;
           socket.add(
             jsonEncode({
               'jsonrpc': '2.0',
@@ -17004,406 +17684,291 @@ void main() {
                 'type': 'gateway.ready',
                 'payload': {
                   'session_authority': true,
-                  'replay_epoch': 'fixture',
+                  'replay_epoch': 'socket-$socketNumber',
                 },
               },
             }),
           );
-          // Only the followers receive live completion events. The original
-          // admission must settle through its saved receipt.
           await for (final raw in socket) {
             final frame = jsonDecode(raw as String) as Map<String, dynamic>;
-            final method = frame['method'];
             final params = frame['params'] as Map<String, dynamic>;
-            if (method == 'prompt.submit') submits.add(params);
-            if (method == 'session.interrupt') interrupts.add(params);
-            final originalReceipt =
-                method == 'prompt.receipt' &&
-                params['admission_id'] == admissionId;
-            final exact = originalReceipt && receipts.length >= 2;
-            if (originalReceipt) {
-              receipts.add(params);
-              await (exact ? releaseExactReceipt : releaseMismatchedReceipt)
-                  .future;
+            final method = frame['method'];
+            final ownerRead =
+                method == 'session.info' && params['profile'] == 'default';
+            if (method == 'session.create') creates++;
+            if (ownerRead && socketNumber > 1) replacementOwnerReads++;
+            if (!healthy && ownerRead) {
+              failedReads++;
+              socket.add(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': frame['id'],
+                  'error': {
+                    'code': 5001,
+                    'message': 'Owner read temporarily unavailable',
+                  },
+                }),
+              );
+              continue;
+            }
+            final reconnectProof = dormant
+                ? method == 'session.active_list'
+                : method == 'session.resume' && params['omit_messages'] == true;
+            if (method == 'prompt.receipt' &&
+                params['admission_id'] == predecessorAdmission) {
+              predecessorReads++;
             }
             if (method == 'prompt.submit') {
-              final sequence = submits.length;
-              void completeFollower() => socket.add(
+              submitted.add(params['submission_id'] as String);
+            }
+            final response = jsonEncode({
+              'jsonrpc': '2.0',
+              'id': frame['id'],
+              'result': switch (method) {
+                'gateway.capabilities' => {
+                  'per_session_exclusive_submit': true,
+                },
+                'runtime.describe' => {
+                  'profile_id': 'owner',
+                  'capabilities': ['durable-admission-v1'],
+                },
+                'session.active_list' => {
+                  'sessions': [
+                    if (!dormant || socketNumber == 1 || submitted.isNotEmpty)
+                      {
+                        'id': sessionId,
+                        'session_key': sessionId,
+                        'status': 'idle',
+                      },
+                  ],
+                },
+                'session.resume' || 'session.activate' => {
+                  'session_id': sessionId,
+                  'stored_session_id': sessionId,
+                  'info': {'profile_id': 'owner'},
+                  'messages': [],
+                  'status': 'idle',
+                },
+                'session.info' => {
+                  'profile_id': wrongOwner && socketNumber > 1
+                      ? 'replacement-owner'
+                      : 'owner',
+                },
+                'prompt.receipt' => {
+                  'status': 'terminal',
+                  'outcome': 'completed',
+                  'admission_id': params['admission_id'],
+                  'submission_id': predecessorId,
+                  'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                },
+                'prompt.submit' => {
+                  'status': 'queued',
+                  'admission_id': 'admission-${submitted.last}',
+                  'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                },
+                _ => <String, dynamic>{},
+              },
+            });
+            if (reconnectProof &&
+                socketNumber > 1 &&
+                !releaseReattach.isCompleted) {
+              reattachReads++;
+              // Hold only the response. Keep reading the wire so an early
+              // ownership check or prompt cannot pass unseen in this fixture.
+              unawaited(
+                releaseReattach.future.then((_) {
+                  if (socket.readyState == WebSocket.open) socket.add(response);
+                }),
+              );
+              continue;
+            }
+            socket.add(response);
+            if (method == 'prompt.submit') {
+              socket.add(
                 jsonEncode({
                   'jsonrpc': '2.0',
                   'method': 'event',
                   'params': {
                     'type': 'message.complete',
                     'session_id': sessionId,
-                    'seq': sequence,
+                    'seq': submitted.length,
                     'payload': {
-                      'admission_id': 'admission-${params['submission_id']}',
-                      'text': 'Follower complete',
+                      'admission_id': 'admission-${submitted.last}',
+                      'text': 'Done',
                     },
                   },
                 }),
               );
-              if (sequence == 1) {
-                unawaited(
-                  finishFirstFollower.future.then((_) => completeFollower()),
-                );
-              } else {
-                completeFollower();
-              }
             }
-            socket.add(
-              jsonEncode({
-                'jsonrpc': '2.0',
-                'id': frame['id'],
-                'result': switch (method) {
-                  'gateway.capabilities' => {
-                    'per_session_exclusive_submit': true,
-                  },
-                  'runtime.describe' => {
-                    'profile_id': 'owner',
-                    'capabilities': ['durable-admission-v1'],
-                  },
-                  'session.resume' => {
-                    'session_id': sessionId,
-                    'stored_session_id': sessionId,
-                    'info': {'profile_id': 'owner'},
-                    'messages': [],
-                  },
-                  'prompt.submit' => {
-                    'status': 'queued',
-                    'admission_id': 'admission-${params['submission_id']}',
-                    'ref': {'session_id': sessionId, 'profile_id': 'owner'},
-                  },
-                  'prompt.receipt' when originalReceipt => {
-                    'status': 'terminal',
-                    'outcome': 'completed',
-                    'admission_id': exact ? admissionId : 'different-admission',
-                    'submission_id': submissionId,
-                    'ref': {'session_id': sessionId, 'profile_id': 'owner'},
-                  },
-                  'prompt.receipt' => {
-                    'status': 'terminal',
-                    'outcome': 'completed',
-                    'admission_id': params['admission_id'],
-                    'ref': {'session_id': sessionId, 'profile_id': 'owner'},
-                  },
-                  _ => <String, dynamic>{},
-                },
-              }),
-            );
           }
         });
-        return server;
-      }))!;
-      final base = 'http://127.0.0.1:${server.port}';
-      final connection = SavedConnection(
-        id: 'shared-recovery-widget',
-        label: 'Shared recovery fixture',
-        host: '127.0.0.1',
-        port: server.port,
-        apiKey: 'k',
-        dashboardUrl: base,
-        // Exercise the remote chat preview path without a remote endpoint.
-        kind: InstanceKind.homelab,
-      );
-      final client = TuiGatewayClient(
-        connection,
-        dashboard: _SharedRecoveryDashboard(server.port),
-        heartbeatInterval: Duration.zero,
-      );
-      addTearDown(() async {
-        afterOutboxWrite = null;
-        if (!releaseMismatchedReceipt.isCompleted) {
-          releaseMismatchedReceipt.complete();
-        }
-        if (!releaseExactReceipt.isCompleted) releaseExactReceipt.complete();
-        if (!releaseTerminalWrite.isCompleted) releaseTerminalWrite.complete();
-        await tester.runAsync(() async {
-          client.close();
+        final base = 'http://127.0.0.1:${server.port}';
+        final connection = SavedConnection(
+          id: 'shared-outage-test',
+          label: 'Shared outage fixture',
+          host: '127.0.0.1',
+          port: server.port,
+          apiKey: 'k',
+          dashboardUrl: base,
+          kind: InstanceKind.homelab,
+        );
+        final client = TuiGatewayClient(
+          connection,
+          dashboard: _SharedRecoveryDashboard(server.port),
+          heartbeatInterval: Duration.zero,
+        );
+        final chat = ActiveChat(
+          connection: connection,
+          sessionId: sessionId,
+          sessionTitle: 'Outage',
+          initialStoredSessionId: sessionId,
+          sessionProfile: 'default',
+          notifications: null,
+          onTerminal: () {},
+          api: ApiClient(
+            baseUrl: base,
+            apiKey: 'k',
+            httpClient: MockClient(
+              (_) async => http.Response('not found', 404),
+            ),
+          ),
+          desktopGateway: client,
+          attachDesktopRuntimeOnLoad: true,
+          storedMessageLoader: (_, _) async => const [],
+        );
+        addTearDown(() async {
+          chat.dispose();
+          if (!releaseReattach.isCompleted) releaseReattach.complete();
+          await client.close();
           await Future.wait(sockets.map((socket) => socket.close()));
           await server.close(force: true);
         });
-      });
+        Future<void> until(bool Function() ready, String boundary) async {
+          for (var i = 0; i < 400; i++) {
+            if (ready()) return;
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          fail(
+            'Did not reach $boundary (failed reads: $failedReads, submits: $submitted)',
+          );
+        }
 
-      final scope = ChatPreviewScope(
-        connectionId: connection.id,
-        profile: 'default',
-        sessionId: sessionId,
-      );
-      ChatPreviewStore.resetForTesting();
-      await ChatPreviewStore.save(scope, const [
-        {'message_id': 'saved-reply', 'role': 'assistant', 'content': reply},
-      ]);
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final outbox = TurnOutboxStore();
-      await outbox.save(
-        PreparedTurn(
+        await chat.loadMessages(profile: 'default');
+        await until(
+          () => chat.desktopRuntimeSessionId == sessionId,
+          'initial attachment',
+        );
+        final outbox = TurnOutboxStore();
+        PreparedTurn row(
+          String id, {
+          int? order,
+          PreparedSharedPrompt? receipt,
+        }) => PreparedTurn(
           connectionId: connection.id,
           sessionId: sessionId,
-          clientTurnId: submissionId,
-          createdAtMs: now,
-          updatedAtMs: now,
-          text: 'Original prompt',
-          attachments: const [],
+          clientTurnId: id,
+          createdAtMs: 1,
+          updatedAtMs: 1,
+          text: id,
           model: '',
           profile: 'default',
-          state: PreparedTurnState.accepted,
-          transport: PreparedTurnTransport.sharedDesktop,
-          sharedPrompt: PreparedSharedPrompt(
+          attachments: const [],
+          queued: order != null,
+          queueOrder: order,
+          queueDashboardBase: order == null ? null : base,
+          queueProfileId: order == null ? null : 'owner',
+          sharedPrompt: receipt,
+          state: receipt == null
+              ? PreparedTurnState.prepared
+              : PreparedTurnState.accepted,
+          transport: receipt == null
+              ? PreparedTurnTransport.unknown
+              : PreparedTurnTransport.sharedDesktop,
+        );
+        final original = row(
+          predecessorId,
+          receipt: PreparedSharedPrompt(
             dashboardBase: base,
             sessionId: sessionId,
             profileId: 'owner',
             profileSelector: 'default',
-            submissionId: submissionId,
-            admissionId: admissionId,
-          ),
-        ),
-      );
-      const missingId = 'queued-missing';
-      for (final (order, id) in [
-        'queued-first',
-        'queued-second',
-        missingId,
-      ].indexed) {
-        await outbox.save(
-          PreparedTurn(
-            connectionId: connection.id,
-            sessionId: sessionId,
-            clientTurnId: id,
-            createdAtMs: now,
-            updatedAtMs: now,
-            text: id,
-            model: '',
-            profile: 'default',
-            attachments: [
-              if (id == missingId)
-                const AttachmentDraft(
-                  localId: 'missing-file',
-                  type: AttachmentType.document,
-                  name: 'missing.pdf',
-                  mimeType: 'application/pdf',
-                  sizeBytes: 1,
-                  localPath: '/fixture/missing.pdf',
-                  uploadState: AttachmentUploadState.error,
-                  errorKind: AttachmentErrorKind.missingFile,
-                ),
-            ],
-            queued: true,
-            queueOrder: order,
-            queueDashboardBase: base,
+            submissionId: predecessorId,
+            admissionId: predecessorAdmission,
           ),
         );
-      }
-      afterOutboxWrite = () async {
-        if (terminalWrite.isCompleted ||
-            !(secureStore[TurnOutboxStore.storageKeyForTesting]?.contains(
-                  '"state":"terminal"',
-                ) ??
-                false)) {
+        final queued = [
+          for (final (i, id) in followers.indexed) row(id, order: i),
+        ];
+        for (final turn in [original, ...queued]) {
+          await outbox.save(turn);
+        }
+        chat.registerSharedRecovery(original, outbox);
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        await chat.restoreQueuedTurns(queued, outbox);
+        expect(submitted, isEmpty);
+        await chat.reconcileAmbiguousTurn(original, outbox);
+        // One initial owner read and all three automatic retries fail preclaim.
+        await until(() => failedReads == 4, 'retry budget exhaustion');
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(predecessorReads, 1);
+        expect(chat.deliveryBlocksDispatch, isFalse);
+        expect(submitted, isEmpty);
+        expect(chat.queuedMessages, followers);
+
+        await sockets.single.close(WebSocketStatus.goingAway, 'fixture outage');
+        await until(
+          () => reattachReads == 1,
+          'replacement socket reattach request',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(chat.desktopRuntimeSessionId, isNull);
+        expect(submitted, isEmpty);
+        expect(replacementOwnerReads, 0);
+        healthy = true;
+        releaseReattach.complete();
+        if (dormant) {
+          await until(
+            () => chat.transportStatus.state == ChatTransportState.connected,
+            'valid dormant reconnect',
+          );
+        } else {
+          await until(
+            () => chat.desktopRuntimeSessionId == sessionId,
+            'verified reattach',
+          );
+        }
+        if (wrongOwner) {
+          await until(
+            () => replacementOwnerReads == 1,
+            'replacement owner check',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          expect(submitted, isEmpty);
+          expect(creates, 0);
+          expect(chat.queuedMessages, followers);
+          expect(chat.desktopRuntimeSessionId, isNull);
           return;
         }
-        terminalWrite.complete();
-        await releaseTerminalWrite.future;
-      };
-
-      await tester.runAsync(
-        () => HttpOverrides.runWithHttpOverrides(
-          client.connect,
-          _SharedRecoverySocketOverrides(),
-        ),
-      );
-      expect(client.usesSharedSessionAuthority, isTrue);
-      final chat = await pumpChat(
-        tester,
-        connection: connection,
-        session: _session().copyWith(id: sessionId),
-        initialStoredSessionId: sessionId,
-        desktopGateway: client,
-        messagesLoaded: false,
-        attachDesktopRuntimeOnLoad: false,
-        allowUnownedDesktopSnapshotForTesting: false,
-        storedMessageLoader: (_, _) {
-          canonicalHistoryStarted = true;
-          return canonicalHistory.future;
-        },
-      );
-      Future<void> pumpUntil(bool Function() ready, String boundary) async {
-        for (var attempt = 0; attempt < 100; attempt++) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 5)),
-          );
-          await tester.pump(const Duration(milliseconds: 10));
-          if (ready()) return;
-        }
-        fail('Did not reach $boundary');
-      }
-
-      final checkStatus = find.widgetWithText(TextButton, 'Check status');
-      final warning = find.text('Waiting for Hermes to confirm the run ended');
-      await pumpUntil(() => receipts.isNotEmpty, 'automatic receipt read');
-      // Join the initial reconciliation to ensure the mismatched terminal has
-      // been rejected before the user starts the next read.
-      var initialReadFinished = false;
-      unawaited(
-        chat.reconcileAfterResume().then((_) => initialReadFinished = true),
-      );
-      releaseMismatchedReceipt.complete();
-      await pumpUntil(
-        () => initialReadFinished,
-        'mismatched receipt rejection',
-      );
-      expect(receipts, hasLength(1));
-      expect(canonicalHistoryStarted, isTrue);
-      expect(find.text(reply), findsOneWidget);
-      expect(find.textContaining('Delivery unconfirmed'), findsNothing);
-      expect(warning, findsOneWidget);
-      expect(checkStatus, findsOneWidget);
-      expect(chat.deliveryBlocksDispatch, isTrue);
-      await tester.tap(find.byKey(const ValueKey('chat-queue-toggle')));
-      await tester.pump();
-      IconButton queueButton(String action, String id) => tester.widget(
-        find.descendant(
-          of: find.byKey(ValueKey('chat-queue-$action-prepared:$id')),
-          matching: find.byType(IconButton),
-        ),
-      );
-      final semantics = tester.ensureSemantics();
-      try {
-        await tester.pump();
-        for (final id in ['queued-first', 'queued-second']) {
-          expect(queueButton('send-now', id).onPressed, isNull);
-          expect(
-            tester.getSemantics(
-              find.byKey(ValueKey('chat-queue-send-now-prepared:$id')),
-            ),
-            matchesSemantics(
-              label: 'Waiting for the previous run',
-              isButton: true,
-              hasEnabledState: true,
-              isEnabled: false,
-              hasTapAction: false,
-            ),
-          );
-          expect(
-            queueButton('send-now', id).tooltip,
-            'Waiting for the previous run',
-          );
-          expect(queueButton('edit', id).onPressed, isNotNull);
-          expect(queueButton('delete', id).onPressed, isNotNull);
-        }
-      } finally {
-        semantics.dispose();
-      }
-      await tester.tap(
-        find.byKey(const ValueKey('chat-queue-send-now-prepared:queued-first')),
-      );
-      await tester.pump();
-      expect(receipts, hasLength(1));
-      expect(submits, isEmpty);
-      expect(interrupts, isEmpty);
-      await tester.tap(checkStatus);
-      final inconclusive = find.text('Couldn’t confirm the run ended');
-      await pumpUntil(
-        () => inconclusive.evaluate().isNotEmpty,
-        'inconclusive check',
-      );
-      expect(receipts, hasLength(2));
-      expect(chat.deliveryBlocksDispatch, isTrue);
-      expect(find.text(reply), findsOneWidget);
-      expect(submits, isEmpty);
-      await tester.tap(checkStatus);
-      await pumpUntil(
-        () => receipts.length == 3,
-        'receipt lookup from Check status',
-      );
-      expect(inconclusive, findsNothing);
-      expect(
-        receipts,
-        List.filled(3, {
-          'session_id': sessionId,
-          'admission_id': admissionId,
-          'include_result': true,
-          'profile': 'default',
-        }),
-      );
-      expect(terminalWrite.isCompleted, isFalse);
-      expect(find.text(reply), findsOneWidget);
-      final checkingStatus = find.widgetWithText(
-        TextButton,
-        'Checking status…',
-      );
-      expect(checkingStatus, findsOneWidget);
-      expect(tester.widget<TextButton>(checkingStatus).onPressed, isNull);
-      expect(warning, findsOneWidget);
-      expect(submits, isEmpty);
-
-      releaseExactReceipt.complete();
-      await pumpUntil(
-        () => terminalWrite.isCompleted,
-        'terminal write awaiting acknowledgement',
-      );
-      expect(find.text(reply), findsOneWidget);
-      expect(warning, findsOneWidget);
-      expect(chat.deliveryBlocksDispatch, isTrue);
-      expect(submits, isEmpty);
-      expect(interrupts, isEmpty);
-      expect(queueButton('send-now', 'queued-first').onPressed, isNull);
-
-      releaseTerminalWrite.complete();
-      await pumpUntil(
-        () => warning.evaluate().isEmpty,
-        'terminal warning removal',
-      );
-      expect(checkStatus, findsNothing);
-      expect(chat.deliveryBlocksDispatch, isFalse);
-      expect(chat.messagesLoaded, isFalse);
-      expect(find.text(reply), findsOneWidget);
-      expect(
-        (await ChatPreviewStore.load(scope)).messages.single['content'],
-        reply,
-      );
-      expect(
-        (await TurnOutboxStore().loadAllForChat(
-          connection.id,
-          sessionId,
-          profile: 'default',
-        )).map((turn) => turn.clientTurnId),
-        isNot(contains(submissionId)),
-      );
-      expect(receipts, hasLength(3));
-      expect(inconclusive, findsNothing);
-      expect(checkingStatus, findsNothing);
-      canonicalHistory.complete(const []);
-      await pumpUntil(() => submits.isNotEmpty, 'first queued send');
-      expect(submits.map((submit) => submit['submission_id']), [
-        'queued-first',
-      ]);
-      expect(queueButton('send-now', 'queued-second').onPressed, isNull);
-      finishFirstFollower.complete();
-      await pumpUntil(() => submits.length >= 2, 'both queued sends');
-      expect(submits.map((submit) => submit['submission_id']), [
-        'queued-first',
-        'queued-second',
-      ]);
-      await pumpUntil(
-        () => !chat.deliveryBlocksDispatch && !chat.isStreaming,
-        'both queued sends complete',
-      );
-      expect(find.text('Held: attachment file missing'), findsOneWidget);
-      expect(queueButton('send-now', missingId).onPressed, isNull);
-      expect(queueButton('delete', missingId).onPressed, isNotNull);
-      expect(
-        (await TurnOutboxStore().loadAllForChat(
-          connection.id,
-          sessionId,
-          profile: 'default',
-        )).map((turn) => turn.clientTurnId),
-        [missingId],
-      );
-      expect(interrupts, isEmpty);
-      expect(tester.takeException(), isNull);
-    },
-  );
+        await until(
+          () => submitted.length >= 2,
+          'automatic follower dispatch after reattach',
+        );
+        await until(
+          () => chat.queuedMessages.isEmpty && !chat.isStreaming,
+          'FIFO settlement',
+        );
+        expect(sockets, hasLength(2));
+        expect(failedReads, 4);
+        expect(replacementOwnerReads, 2);
+        expect(creates, 0);
+        expect(
+          submitted,
+          followers,
+          reason: 'each follower once, no predecessor resend',
+        );
+      }, _SharedRecoverySocketOverrides()),
+    );
+  }
 
   testWidgets('stale unconfirmed card cannot resend a completed turn', (
     tester,

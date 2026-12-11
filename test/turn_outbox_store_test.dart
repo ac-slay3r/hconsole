@@ -385,6 +385,28 @@ void main() {
         ),
         isTrue,
       );
+      final beforeInvalidReceipt = secure[TurnOutboxStore.storageKeyForTesting];
+      await expectLater(
+        store.commitSharedTerminal(
+          delivery.current.copyWith(
+            state: PreparedTurnState.terminal,
+            sharedPrompt: ack.admitted('  '),
+          ),
+          recoverMissingAdmission: true,
+        ),
+        throwsStateError,
+      );
+      expect(
+        secure[TurnOutboxStore.storageKeyForTesting],
+        beforeInvalidReceipt,
+      );
+      final fromFreshReader = await TurnOutboxStore().loadAllForChat(
+        initial.connectionId,
+        initial.sessionId,
+        profile: initial.profile,
+      );
+      expect(fromFreshReader.single.clientTurnId, initial.clientTurnId);
+      expect(fromFreshReader.single.sharedPrompt?.admissionId, isNull);
       await delivery.markAccepted(sharedPrompt: ack);
       expect(delivery.hasDurableSharedAcceptance, isTrue);
       final terminal = delivery.current.copyWith(
@@ -418,6 +440,161 @@ void main() {
           admissionId: 'receipt',
         ),
       );
+
+  for (final lostAck in [false, true]) {
+    test('Shared FIFO settles a provisional follower via its exact '
+        '${lostAck ? 'lost-ACK' : 'saved-ACK'} handoff once', () async {
+      final writer = TurnOutboxStore();
+      final reader = TurnOutboxStore();
+      final predecessor = acceptedDraft();
+      await writer.save(predecessor);
+      Future<PreparedTurn> append(String id) => writer.appendSharedQueue(
+        turn(
+          session: predecessor.sessionId,
+          profile: predecessor.profile,
+          id: id,
+          queued: true,
+        ).copyWith(queueDashboardBase: bindingBase),
+      );
+      final follower = await append('follower');
+      final successor = await append('successor');
+      final canonical = predecessor.sharedPrompt!.sessionId;
+      Future<List<PreparedTurn>> load() => reader.loadAllForChat(
+        predecessor.connectionId,
+        canonical,
+        profile: predecessor.profile,
+        storedDashboardBase: bindingBase,
+      );
+      expect(
+        await writer.commitSharedTerminal(
+          predecessor.copyWith(state: PreparedTurnState.terminal),
+        ),
+        isTrue,
+      );
+      await writer.prune();
+      final rows = await load();
+      expect(rows.map((row) => row.clientTurnId), ['follower', 'successor']);
+      expect(rows.first.sessionId, predecessor.sessionId);
+      expect(rows.first.queueProfileId, 'owner');
+      expect(rows.first.retryBoundary?.createdSessionId, isNull);
+
+      final delivery = queueReader(rows.first, reader);
+      expect(
+        await delivery.beginTransport(PreparedTurnTransport.desktop),
+        isTrue,
+      );
+      PreparedSharedPrompt scope({
+        String base = bindingBase,
+        String session = 'canonical',
+        String owner = 'owner',
+        String submission = 'follower',
+        String? admission,
+      }) => PreparedSharedPrompt(
+        dashboardBase: base,
+        sessionId: session,
+        profileId: owner,
+        submissionId: submission,
+        profileSelector: predecessor.profile,
+        admissionId: admission,
+      );
+      expect(await delivery.prepareSharedSubmission(scope()), isTrue);
+      final ack = scope(admission: 'follower-receipt');
+      if (!lostAck) {
+        await delivery.markAccepted(sharedPrompt: ack);
+        expect(delivery.hasDurableSharedAcceptance, isTrue);
+      }
+      final reopened = TurnOutboxStore();
+      final fromDisk = (await reopened.loadAllForChat(
+        predecessor.connectionId,
+        canonical,
+        profile: predecessor.profile,
+        storedDashboardBase: bindingBase,
+      )).first;
+      expect(fromDisk.clientTurnId, follower.clientTurnId);
+      final terminal = fromDisk.copyWith(
+        state: PreparedTurnState.terminal,
+        sharedPrompt: ack,
+      );
+      const storeKey = TurnOutboxStore.storageKeyForTesting;
+      final beforeProof = secure[storeKey]!;
+      for (final wrong in [
+        scope(
+          base: 'https://dashboard.example/casesensitive',
+          admission: 'follower-receipt',
+        ),
+        scope(session: 'different-session', admission: 'follower-receipt'),
+        scope(owner: 'different-owner', admission: 'follower-receipt'),
+        scope(
+          submission: 'different-submission',
+          admission: 'follower-receipt',
+        ),
+        if (!lostAck) scope(admission: 'different-receipt'),
+      ]) {
+        await expectLater(
+          reopened.commitSharedTerminal(
+            terminal.copyWith(sharedPrompt: wrong),
+            recoverMissingAdmission: lostAck,
+          ),
+          throwsStateError,
+        );
+        expect(secure[storeKey], beforeProof);
+      }
+      final withoutRoute = jsonDecode(beforeProof) as Map<String, dynamic>;
+      withoutRoute.removeWhere(
+        (_, entry) => entry['record_type'] == 'shared_draft_binding_v1',
+      );
+      final missingRoute = jsonEncode(withoutRoute);
+      secure[storeKey] = missingRoute;
+      await expectLater(
+        reopened.commitSharedTerminal(
+          terminal,
+          recoverMissingAdmission: lostAck,
+        ),
+        throwsStateError,
+      );
+      expect(secure[storeKey], missingRoute);
+      secure[storeKey] = beforeProof;
+
+      rejectNextOutboxWrite = true;
+      await expectLater(
+        reopened.commitSharedTerminal(
+          terminal,
+          recoverMissingAdmission: lostAck,
+        ),
+        throwsA(isA<PlatformException>()),
+      );
+      expect(secure[storeKey], beforeProof);
+      final staleSuccessor = queueReader(rows.last, writer);
+      expect(
+        await staleSuccessor.beginTransport(PreparedTurnTransport.desktop),
+        isFalse,
+      );
+      expect(
+        await reopened.commitSharedTerminal(
+          terminal,
+          recoverMissingAdmission: lostAck,
+        ),
+        isTrue,
+      );
+      await reopened.prune();
+      expect(await writer.commitSharedTerminal(terminal), isFalse);
+      final next = (await load()).single;
+      expect(next.clientTurnId, successor.clientTurnId);
+      expect(
+        await Future.wait([
+          queueReader(
+            next,
+            writer,
+          ).beginTransport(PreparedTurnTransport.desktop),
+          queueReader(
+            next,
+            reader,
+          ).beginTransport(PreparedTurnTransport.desktop),
+        ]),
+        unorderedEquals([true, false]),
+      );
+    });
+  }
 
   test(
     'Shared terminal cannot commit a provisional alias without its saved receipt',
@@ -512,6 +689,88 @@ void main() {
     await store.deleteForChat('c1', 'canonical', profile: 'default');
     expect(await lookup(), isEmpty);
   });
+
+  test(
+    'Shared receipt cache bounds encoded text without evicting witnesses',
+    () async {
+      final store = TurnOutboxStore();
+      final ordinary = List.filled(4500, '🌿"').join();
+      final oversized = List.filled(5500, '🌿"').join();
+      final terminals = <PreparedTurn>[];
+      for (var index = 0; index <= 10; index++) {
+        final id = 'submission-$index';
+        final accepted = turn(id: id, session: 'canonical', profile: 'default')
+            .copyWith(
+              transport: PreparedTurnTransport.sharedDesktop,
+              state: PreparedTurnState.accepted,
+              sharedPrompt: PreparedSharedPrompt(
+                dashboardBase: bindingBase,
+                sessionId: 'canonical',
+                profileId: 'owner',
+                submissionId: id,
+                admissionId: 'admission-$index',
+              ),
+            );
+        await store.save(accepted);
+        final terminal = accepted.copyWith(state: PreparedTurnState.terminal);
+        expect(
+          await store.commitSharedTerminal(
+            terminal,
+            receiptReply: SharedReceiptReply(
+              index == 10 ? oversized : '$index$ordinary',
+              index + 1,
+            ),
+          ),
+          isTrue,
+        );
+        terminals.add(terminal);
+      }
+      await store.prune();
+      final fresh = TurnOutboxStore();
+      Future<List<({PreparedSharedPrompt scope, SharedReceiptReply reply})>>
+      read({
+        String profile = 'default',
+        String session = 'canonical',
+        String base = bindingBase,
+      }) => fresh.loadSharedReceiptReplies(
+        connectionId: 'c1',
+        profile: profile,
+        sessionId: session,
+        dashboardBase: base,
+      );
+      final replies = await read();
+      expect(replies.map((entry) => entry.scope.submissionId), [
+        for (var index = 9; index > 0; index--) 'submission-$index',
+      ]);
+      expect(replies.first.reply.text, '9$ordinary');
+      expect(replies.first.reply.assistantRowId, 10);
+      final bytes = replies.fold<int>(
+        0,
+        (total, entry) =>
+            total + utf8.encode(jsonEncode(entry.reply.text)).length,
+      );
+      expect(bytes, lessThanOrEqualTo(256 * 1024));
+      expect(await read(profile: 'other'), isEmpty);
+      expect(await read(session: 'different'), isEmpty);
+      expect(
+        await read(base: 'https://dashboard.example/casesensitive'),
+        isEmpty,
+      );
+      for (final terminal in [terminals.first, terminals.last]) {
+        expect(
+          await fresh.commitSharedTerminal(
+            terminal,
+            receiptReply: const SharedReceiptReply('stale', null),
+          ),
+          isFalse,
+        );
+      }
+      expect(
+        (await read()).map((entry) => entry.reply.text),
+        replies.map((entry) => entry.reply.text),
+      );
+    },
+  );
 
   test('Shared scope save rejects a discarded identity', () async {
     final store = TurnOutboxStore();

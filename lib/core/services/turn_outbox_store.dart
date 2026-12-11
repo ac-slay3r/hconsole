@@ -96,6 +96,12 @@ final class _SharedDraftBinding {
   static const type = 'shared_draft_binding_v1';
   final String connectionId, profile, draftId, canonicalId, dashboardBase;
   final PreparedSharedPrompt? settledAdmission;
+  final SharedReceiptReply? reply;
+
+  // Count encoded text (including escapes), not UTF-16 code units.
+  static const maxReplyBytes = 32 * 1024;
+  static const maxTotalReplyBytes = 256 * 1024;
+  static int replyBytes(String text) => utf8.encode(jsonEncode(text)).length;
 
   const _SharedDraftBinding(
     this.connectionId,
@@ -104,7 +110,19 @@ final class _SharedDraftBinding {
     this.canonicalId,
     this.dashboardBase, [
     this.settledAdmission,
+    this.reply,
   ]);
+
+  _SharedDraftBinding withReply(SharedReceiptReply? reply) =>
+      _SharedDraftBinding(
+        connectionId,
+        profile,
+        draftId,
+        canonicalId,
+        dashboardBase,
+        settledAdmission,
+        reply,
+      );
 
   bool get valid =>
       connectionId.isNotEmpty &&
@@ -127,6 +145,11 @@ final class _SharedDraftBinding {
     'dashboard_base': dashboardBase,
     if (settledAdmission case final admission?)
       'settled_admission': admission.toJson(),
+    if (reply case final saved?)
+      'receipt_reply': {
+        'text': saved.text,
+        'assistant_row_id': ?saved.assistantRowId,
+      },
   };
 
   factory _SharedDraftBinding.fromJson(Map<String, dynamic> value) {
@@ -139,6 +162,9 @@ final class _SharedDraftBinding {
             admission.dashboardBase != field('dashboard_base'))) {
       throw const FormatException('Invalid Shared terminal witness');
     }
+    final rawReply = value['receipt_reply'];
+    final text = rawReply is Map ? rawReply['text'] : null;
+    final row = rawReply is Map ? rawReply['assistant_row_id'] : null;
     final result = _SharedDraftBinding(
       field('connection_id'),
       field('profile'),
@@ -146,6 +172,9 @@ final class _SharedDraftBinding {
       field('canonical_id'),
       field('dashboard_base'),
       admission,
+      admission != null && text is String && replyBytes(text) <= maxReplyBytes
+          ? SharedReceiptReply(text, row is int && row > 0 ? row : null)
+          : null,
     );
     if (!result.valid) {
       throw const FormatException('Invalid Shared draft binding');
@@ -948,26 +977,49 @@ class TurnOutboxStore
 
   /// True only for the writer which first committed terminal settlement.
   /// False requires a persisted witness for this exact turn and admission.
-  Future<bool> commitSharedTerminal(PreparedTurn turn) async {
+  Future<bool> commitSharedTerminal(
+    PreparedTurn turn, {
+    bool recoverMissingAdmission = false,
+    SharedReceiptReply? receiptReply,
+  }) async {
     if (turn.transport != PreparedTurnTransport.sharedDesktop ||
         turn.state != PreparedTurnState.terminal ||
         _bindingForTerminal(_normalizedTurn(turn)) == null) {
       throw StateError('Expected an exact Shared terminal admission');
     }
     var alreadyCommitted = false;
-    await _save(turn, onAlreadyCommitted: () => alreadyCommitted = true);
+    await _save(
+      turn,
+      onAlreadyCommitted: () => alreadyCommitted = true,
+      recoverMissingAdmission: recoverMissingAdmission,
+      receiptReply: receiptReply,
+    );
     return !alreadyCommitted;
   }
+
+  static bool _hasOwnSharedRoute(PreparedTurn turn, String canonicalId) =>
+      turn.sessionId == canonicalId ||
+      turn.retryBoundary?.createdSessionId == canonicalId;
+
+  static bool _canUseSavedSharedAlias(
+    PreparedTurn turn,
+    PreparedSharedPrompt receipt,
+  ) =>
+      turn.queued &&
+      turn.sessionId.startsWith('mob-') &&
+      turn.retryBoundary?.createdSessionId == null &&
+      turn.queueDashboardBase == receipt.dashboardBase &&
+      (turn.queueProfileId == null || turn.queueProfileId == receipt.profileId);
 
   static _SharedDraftBinding? _bindingForTerminal(PreparedTurn turn) {
     final receipt = turn.sharedPrompt;
     if (turn.transport != PreparedTurnTransport.sharedDesktop ||
         turn.state != PreparedTurnState.terminal ||
         receipt == null ||
-        receipt.admissionId == null ||
+        PreparedSharedPrompt.validatedIdentity(receipt.admissionId) == null ||
         receipt.submissionId != turn.clientTurnId ||
-        (turn.sessionId != receipt.sessionId &&
-            turn.retryBoundary?.createdSessionId != receipt.sessionId) ||
+        (!_hasOwnSharedRoute(turn, receipt.sessionId) &&
+            !_canUseSavedSharedAlias(turn, receipt)) ||
         _profileOwner(receipt.profileSelector ?? '') != turn.profile) {
       return null;
     }
@@ -990,6 +1042,8 @@ class TurnOutboxStore
     PreparedTurn? expected,
     bool handoff = false,
     bool acceptShared = false,
+    bool recoverMissingAdmission = false,
+    SharedReceiptReply? receiptReply,
     bool reserveDocumentCreate = false,
     bool Function()? promote,
     SharedAttachmentEnqueueCancellation? attachmentEnqueueCancellation,
@@ -1206,6 +1260,11 @@ class TurnOutboxStore
                 normalized.state != PreparedTurnState.accepted)) {
           throw StateError('Shared ACK has no durable socket handoff');
         }
+        if (previous?.queueProfileId case final owner?) {
+          if (normalized.queueProfileId != owner) {
+            throw StateError('Shared queue profile pin changed');
+          }
+        }
         if (previous?.isUnsettledSharedDelivery == true) {
           final saved = previous!.sharedPrompt, next = normalized.sharedPrompt;
           if (saved != null &&
@@ -1367,14 +1426,79 @@ class TurnOutboxStore
           throw StateError('Previous delivery is unresolved');
         }
         if (binding != null) {
-          if (previous?.isUnsettledSharedDelivery != true ||
-              jsonEncode(previous!.sharedPrompt?.toJson()) !=
-                  jsonEncode(binding.settledAdmission!.toJson())) {
+          final settled = binding.settledAdmission!;
+          final saved = previous?.sharedPrompt;
+          // Receipt-by-submission proves the missing ACK for this exact saved
+          // handoff. Save the recovered ID and terminal witness together.
+          final savedWithReceipt =
+              recoverMissingAdmission &&
+                  saved != null &&
+                  saved.admissionId == null
+              ? saved.admitted(settled.admissionId!)
+              : saved;
+          if (previous == null ||
+              !previous.isUnsettledSharedDelivery ||
+              jsonEncode(savedWithReceipt?.toJson()) !=
+                  jsonEncode(settled.toJson())) {
             throw StateError(
               'Shared draft settlement requires its saved admission',
             );
           }
-          state.bindings[binding.key] = binding;
+          // A follower does not create the canonical session. Its durable
+          // handoff supplies the exact submission/owner above; the persisted
+          // binding must independently prove the route in this transaction.
+          if (!_hasOwnSharedRoute(previous, settled.sessionId) &&
+              !(_canUseSavedSharedAlias(previous, settled) &&
+                  state.bindings.values.any(
+                    (route) =>
+                        route.connectionId == binding.connectionId &&
+                        route.profile == binding.profile &&
+                        route.draftId == binding.draftId &&
+                        route.canonicalId == binding.canonicalId &&
+                        route.dashboardBase == binding.dashboardBase &&
+                        (route.settledAdmission == null ||
+                            route.settledAdmission!.profileId ==
+                                settled.profileId),
+                  ))) {
+            throw StateError('Shared draft settlement has no saved route');
+          }
+          // Followers can have entered the FIFO before the session owner was
+          // known. Bind them as part of the predecessor's terminal commit,
+          // not to whichever owner next answers this endpoint and selector.
+          final followers = peers
+              .where(
+                (row) =>
+                    row.queued &&
+                    row.queueProfileId == null &&
+                    row.queueDashboardBase == settled.dashboardBase &&
+                    (normalized.queueOrder == null ||
+                        (row.queueOrder ?? -1) > normalized.queueOrder!),
+              )
+              .toList();
+          for (final follower in followers) {
+            state.turns[follower.storageId] = follower.copyWith(
+              queueProfileId: settled.profileId,
+            );
+          }
+          final reply = receiptReply;
+          state.bindings[binding.key] =
+              reply != null &&
+                  _SharedDraftBinding.replyBytes(reply.text) <=
+                      _SharedDraftBinding.maxReplyBytes
+              ? binding.withReply(reply)
+              : binding;
+          var bytes = 0;
+          // Evict only optional text; the terminal witness keys never change.
+          for (final witness in state.bindings.values.toList().reversed) {
+            final text = witness.reply?.text;
+            if (text == null) continue;
+            final size = _SharedDraftBinding.replyBytes(text);
+            if (bytes + size <= _SharedDraftBinding.maxTotalReplyBytes) {
+              bytes += size;
+            } else {
+              state.bindings[witness.key] = witness.withReply(null);
+            }
+          }
         }
         state.turns[normalized.storageId] = toSave;
         final committed = await LocalConversationCleanupFence.commitEffect(
@@ -1437,6 +1561,28 @@ class TurnOutboxStore
             binding.dashboardBase == dashboardBase)
           binding.canonicalId,
     };
+  });
+
+  Future<List<({PreparedSharedPrompt scope, SharedReceiptReply reply})>>
+  loadSharedReceiptReplies({
+    required String connectionId,
+    required String profile,
+    required String sessionId,
+    required String dashboardBase,
+  }) => _serialized(() async {
+    final state = await _readState(failOnCorruption: true);
+    return [
+      for (final binding in state.bindings.values.toList().reversed)
+        if (binding.connectionId == connectionId &&
+            binding.profile == _profileOwner(profile) &&
+            binding.canonicalId == sessionId &&
+            binding.dashboardBase == dashboardBase)
+          if (binding.settledAdmission case final scope?)
+            if (_profileOwner(scope.profileSelector ?? '') ==
+                    _profileOwner(profile) &&
+                binding.reply != null)
+              (scope: scope, reply: binding.reply!),
+    ];
   });
 
   Future<List<PreparedTurn>> loadAllForChat(

@@ -286,7 +286,40 @@ void main() {
           restored,
         );
         expect(coldReceipt?.status, 'terminal');
-        expect(coldReceipt?.output, fixtureReply);
+        expect(coldReceipt?.reply?.text, fixtureReply);
+        if (Platform.environment['HCONSOLE_QA_REQUIRE_SUBMISSION_RECEIPT'] ==
+            '1') {
+          final preAck = PreparedSharedPrompt(
+            dashboardBase: restored.dashboardBase,
+            sessionId: restored.sessionId,
+            profileId: restored.profileId,
+            profileSelector: restored.profileSelector,
+            submissionId: restored.submissionId,
+          );
+          final recovered = await fresh.readUnacknowledgedSharedPromptReceipt(
+            preAck,
+          );
+          expect(recovered?.admissionId, restored.admissionId);
+          expect(recovered?.status, 'terminal');
+          expect(recovered?.reply?.text, fixtureReply);
+          expect(await fresh.verifySharedReplyOwner(restored), isNotNull);
+          expect(
+            await fresh.verifySharedQueueOwner(
+              sessionId: restored.sessionId,
+              selector: 'default',
+              profileId: restored.profileId,
+            ),
+            isTrue,
+          );
+          expect(
+            await fresh.verifySharedQueueOwner(
+              sessionId: restored.sessionId,
+              selector: 'default',
+              profileId: 'former-owner',
+            ),
+            isFalse,
+          );
+        }
         final settled = delivery!.current.copyWith(
           state: PreparedTurnState.terminal,
         );
@@ -299,7 +332,7 @@ void main() {
         );
         expect(receipt?.status, 'terminal');
         expect(receipt?.outcome, 'completed');
-        expect(receipt?.output, fixtureReply);
+        expect(receipt?.reply?.text, fixtureReply);
         if (Platform.environment['HCONSOLE_QA_REQUIRE_ACTIVITY_HISTORY'] ==
             '1') {
           final history = await client.readSessionActivityHistory(

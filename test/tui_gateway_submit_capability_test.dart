@@ -206,11 +206,18 @@ class _ScheduledReceiptGateway extends TuiGatewayClient {
   Completer<void>? holdRead;
 
   @override
-  Future<({String status, String? outcome, String? output})?>
-  readPersistedSharedPromptReceipt(PreparedSharedPrompt scope) async {
+  Future<ScopedSharedPromptReceipt?> readPersistedSharedPromptReceipt(
+    PreparedSharedPrompt scope,
+  ) async {
     reads.add(scope);
     await holdRead?.future;
-    return (status: 'started', outcome: null, output: null);
+    return (
+      admissionId: scope.admissionId!,
+      status: 'started',
+      outcome: null,
+      reply: null,
+      authorityGeneration: 0,
+    );
   }
 }
 
@@ -218,6 +225,154 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
   SharedPreferences.setMockInitialValues({});
+  for (final scenario in ['Stop', 'route change', 'current route']) {
+    final stale = scenario != 'current route';
+    test(
+      stale
+          ? 'late Shared text binding after $scenario cannot update the chat'
+          : 'current Shared text binding resumes and submits to the same session',
+      () async {
+        const session = 'exact-shared-session';
+        const replyTitle = 'Title from binding';
+        const timeout = Duration(seconds: 3);
+        final entered = Completer<Map<String, dynamic>>();
+        final release = Completer<void>();
+        final prompts = <Map<String, dynamic>>[];
+        final methods = <String>[];
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((request) async {
+          final socket = await WebSocketTransformer.upgrade(request);
+          socket.add(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'method': 'event',
+              'params': {
+                'type': 'gateway.ready',
+                'payload': {'session_authority': true},
+              },
+            }),
+          );
+          await for (final raw in socket) {
+            final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+            final params = frame['params'] as Map<String, dynamic>;
+            final method = frame['method'] as String;
+            methods.add(method);
+            if (method == 'session.resume' && !entered.isCompleted) {
+              entered.complete(params);
+              await release.future;
+            }
+            if (method == 'prompt.submit') prompts.add(params);
+            socket.add(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': frame['id'],
+                'result': switch (method) {
+                  'gateway.capabilities' => {
+                    'per_session_exclusive_submit': true,
+                  },
+                  'runtime.describe' => {
+                    'profile_id': 'owner',
+                    'capabilities': ['durable-admission-v1'],
+                  },
+                  'session.resume' => {
+                    'session_id': session,
+                    'stored_session_id': session,
+                    'info': {
+                      'profile_id': 'owner',
+                      'title': replyTitle,
+                      'model': 'binding-model',
+                    },
+                    'messages': [],
+                  },
+                  'session.info' => {'profile_id': 'owner'},
+                  'prompt.submit' => {
+                    'status': 'queued',
+                    'admission_id': 'binding-admission',
+                    'ref': {'session_id': session, 'profile_id': 'owner'},
+                  },
+                  _ => <String, dynamic>{},
+                },
+              }),
+            );
+          }
+        });
+        final connection = _connectionFor(server.port);
+        final client = TuiGatewayClient(
+          connection,
+          dashboard: _CapabilityDashboardClient(),
+          heartbeatInterval: Duration.zero,
+        );
+        addTearDown(client.close);
+        addTearDown(() {
+          if (!release.isCompleted) release.complete();
+        });
+        final chat = ActiveChat(
+          compressionRestoreStore: testCompressionRestoreStore(),
+          connection: connection,
+          sessionId: session,
+          initialStoredSessionId: session,
+          sessionProfile: 'default',
+          sessionTitle: 'Original title',
+          notifications: null,
+          onTerminal: () {},
+          desktopGateway: client,
+          storedMessageLoader: (_, _) async => const [],
+        );
+        addTearDown(chat.dispose);
+        final submitting = chat.send(
+          fullText: 'Hello',
+          profile: 'default',
+          model: '',
+          history: const [],
+          delivery: ActiveTurnDelivery(
+            prepared: PreparedTurn(
+              connectionId: connection.id,
+              sessionId: session,
+              clientTurnId: 'binding-turn',
+              createdAtMs: 1,
+              updatedAtMs: 1,
+              text: 'Hello',
+              model: '',
+              profile: 'default',
+              attachments: const [],
+            ),
+            store: _RecordingOutbox(),
+          ),
+        );
+        final resume = await entered.future.timeout(timeout);
+        expect(resume['session_id'], session);
+        expect(resume['profile'], 'default');
+        expect(prompts, isEmpty);
+        if (scenario == 'Stop') await chat.cancel().timeout(timeout);
+        if (scenario == 'route change') {
+          chat.adoptDesktopRuntimeForTesting('new-runtime');
+        }
+        final previousRuntime = chat.desktopRuntimeSessionId;
+        final previousInfo = chat.desktopRuntimeInfo;
+        release.complete();
+        final accepted = await submitting.timeout(timeout);
+        expect(methods, isNot(contains('session.create')));
+        expect(methods, isNot(contains('session.interrupt')));
+        expect(chat.serverSessionId, session);
+        if (stale) {
+          expect(chat.desktopRuntimeSessionId, previousRuntime);
+          expect(chat.desktopRuntimeInfo, previousInfo);
+          expect(chat.sessionTitle, 'Original title');
+          expect(prompts, isEmpty);
+          expect(accepted, isFalse);
+        } else {
+          expect(accepted, isTrue);
+          expect(prompts.single['session_id'], session);
+          expect(prompts.single['submission_id'], 'binding-turn');
+          expect(chat.desktopRuntimeSessionId, session);
+          expect(chat.desktopRuntimeInfo.model, 'binding-model');
+          expect(chat.sessionTitle, replyTitle);
+        }
+      },
+    );
+  }
+
   testWidgets('passive session invalidation leaves the receipt budget alone', (
     tester,
   ) async {
@@ -529,6 +684,7 @@ void main() {
               'info': {'profile_id': hasImage ? '/owner' : 'owner'},
               'messages': [],
             },
+            'session.info' => {'profile_id': hasImage ? '/owner' : 'owner'},
             'prompt.submit' => {
               'status': 'queued',
               'admission_id': 'document-admission',
@@ -787,7 +943,12 @@ void main() {
         await chat.restoreQueuedTurns(rows, reader, scheduleDrain: false);
         chat.resumeQueueDrainAfterComposerTurnResolved();
         expect(await chat.sendQueuedNow('prepared:doc-turn'), isTrue);
-        expect(chat.state, ChatPipelineState.failed);
+        // A pinned owner mismatch holds the FIFO before the send pipeline.
+        // The unscoped legacy attachment path still rejects during preflight.
+        expect(
+          chat.state,
+          coldScoped ? ChatPipelineState.idle : ChatPipelineState.failed,
+        );
         expect(chat.queuedEntries, hasLength(1));
         expect(
           (await reader.loadAllForChat(
@@ -1392,11 +1553,18 @@ void main() {
     'accepted',
     'durable Shared receipt is saved before early terminal cleanup',
     'cold recovery requires exact terminal receipt without resubmitting',
+    'cold recovery binds a provisional route and drains FIFO after a lost submit ACK',
+    'cold recovery rejects a terminal receipt with the wrong submission ID after a lost submit ACK',
+    'cold recovery rejects a terminal receipt with a whitespace admission ID after a lost submit ACK',
+    'cold recovery rejects a terminal receipt with a control character in the admission ID after a lost submit ACK',
+    'cold recovery holds a lost submit ACK on an older owner without a lookup RPC',
     'cold recovery drains FIFO only after a nonterminal receipt becomes terminal',
     'cold recovery drains FIFO after one transient receipt RPC error',
     'cold recovery drains FIFO after the receipt owner finishes starting',
     'cold recovery drains FIFO after the receipt socket drops',
     'cold recovery drains FIFO after one transient authority probe error',
+    'cold recovery drains FIFO after one transient queue owner probe error',
+    'cold recovery drains FIFO after the queue owner probe socket drops',
     'cold recovery binds a provisional route and drains FIFO from its canonical outbox',
     'cold recovery reopens the provisional route after predecessor retirement before FIFO dispatch',
     'cold recovery stale reader settles the exact compacted admission without draining twice',
@@ -1415,6 +1583,14 @@ void main() {
   ]) {
     test('shared admission: $scenario', () async {
       final cold = scenario.startsWith('cold recovery');
+      final lostSubmitAck = scenario.contains('lost submit ACK');
+      final wrongSubmission = scenario.contains('wrong submission ID');
+      final malformedReceipt = scenario.contains('whitespace admission ID')
+          ? '  '
+          : scenario.contains('control character in the admission ID')
+          ? 'current\u0000'
+          : null;
+      final olderReceiptOwner = scenario.contains('older owner');
       final oldShared = scenario.contains('old Shared records');
       final editedToStandalone = scenario.contains('editing to standalone');
       final heldAck = scenario.startsWith('remount consumer');
@@ -1444,8 +1620,13 @@ void main() {
       final transientAuthority = scenario.contains(
         'transient authority probe error',
       );
+      final transientQueueOwner = scenario.contains('transient queue owner');
+      final queueOwnerSocketDrops = scenario.contains(
+        'queue owner probe socket drops',
+      );
       var authorityReads = 0;
-      var matchingReceipt = fifo;
+      var queueOwnerReads = 0;
+      var matchingReceipt = fifo || wrongSubmission || malformedReceipt != null;
       final drained = Completer<void>();
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
@@ -1478,6 +1659,17 @@ void main() {
           final params = frame['params'] as Map<String, dynamic>;
           final method = frame['method'];
           if (method == 'runtime.describe') authorityReads++;
+          final queueOwnerProbe =
+              method == 'session.info' && params['profile'] != null;
+          if (queueOwnerProbe) {
+            queueOwnerReads++;
+            expect(params['session_id'], 'fixture-session');
+            if (queueOwnerSocketDrops && queueOwnerReads == 1) {
+              expect(sends, isEmpty);
+              await socket.close();
+              break;
+            }
+          }
           final supportedCreate = scenario == 'accepted'
               ? const {
                   'source': 'gui',
@@ -1499,9 +1691,11 @@ void main() {
             receiptReads++;
             expect(params, {
               'session_id': 'fixture-session',
-              'admission_id': wrongAdmission && receiptReads == 2
-                  ? 'other-admission'
-                  : 'current',
+              if (lostSubmitAck) 'submission_id': 'outbox-id',
+              if (!lostSubmitAck)
+                'admission_id': wrongAdmission && receiptReads == 2
+                    ? 'other-admission'
+                    : 'current',
               'include_result': true,
               'profile': 'default',
             });
@@ -1536,6 +1730,8 @@ void main() {
               'profile_id': 'owner',
               'capabilities': [
                 if (scenario != 'unadvertised') 'durable-admission-v1',
+                if (lostSubmitAck && !olderReceiptOwner)
+                  'submission-receipt-v1',
               ],
               'session_create': {
                 'sources': ['gui'],
@@ -1552,13 +1748,18 @@ void main() {
               'info': {'profile_id': 'owner'},
               'messages': [],
             },
+            'session.info' => {'profile_id': 'owner'},
             'prompt.receipt' => {
               'status': fifo && !retiresBeforeDrain && receiptReads == 1
                   ? 'started'
                   : 'terminal',
               if (!fifo || retiresBeforeDrain || receiptReads != 1)
                 'outcome': 'completed',
-              'admission_id': params['admission_id'],
+              'admission_id': lostSubmitAck
+                  ? malformedReceipt ?? 'current'
+                  : params['admission_id'],
+              if (lostSubmitAck)
+                'submission_id': wrongSubmission ? 'other-send' : 'outbox-id',
               'ref': {
                 'session_id': 'fixture-session',
                 'profile_id': matchingReceipt ? 'owner' : 'other-owner',
@@ -1597,6 +1798,13 @@ void main() {
                   method == 'runtime.describe' &&
                   authorityReads == 1)
                 'error': {'code': -32603, 'message': 'temporary fixture error'}
+              else if (transientQueueOwner &&
+                  queueOwnerProbe &&
+                  queueOwnerReads == 1)
+                'error': {
+                  'code': -32603,
+                  'message': 'temporary queue owner read error',
+                }
               else if (invalidCreateFields.isNotEmpty ||
                   (method == 'prompt.submit' && scenario == 'shared 4001'))
                 'error': {
@@ -1644,7 +1852,9 @@ void main() {
             attachments: const [],
             model: '',
             profile: '',
-            state: PreparedTurnState.accepted,
+            state: lostSubmitAck
+                ? PreparedTurnState.submitting
+                : PreparedTurnState.accepted,
           ).toJson(),
           'transport': oldShared ? 'desktop' : 'sharedDesktop',
           if (provisional)
@@ -1661,7 +1871,7 @@ void main() {
               'profile_id': 'owner',
               'profile_selector': 'default',
               'submission_id': 'outbox-id',
-              'admission_id': 'current',
+              if (!lostSubmitAck) 'admission_id': 'current',
             },
         });
         if (provisional) {
@@ -2061,7 +2271,7 @@ void main() {
             reader,
           );
           final first = await chat.reconcileAmbiguousTurn(predecessor, reader);
-          expect(first.state, PreparedTurnState.accepted);
+          expect(first.state, predecessor.state);
           expect(receiptReads, 1);
           expect(sends, isEmpty);
           expect(chat.queuedMessages, ['p-first', 'p-second']);
@@ -2079,7 +2289,14 @@ void main() {
           await chat.send(fullText: 'next', model: '', history: const []),
           isFalse,
         );
-        expect((await recovery).state, PreparedTurnState.accepted);
+        expect((await recovery).state, persisted.state);
+        if (wrongSubmission || olderReceiptOwner || malformedReceipt != null) {
+          expect(receiptReads, olderReceiptOwner ? 0 : 1);
+          expect(chat.deliveryBlocksDispatch, isTrue);
+          expect(store.deletes, isEmpty);
+          expect(sends, isEmpty);
+          return;
+        }
         if (oldShared) {
           expect(
             await chat.composerTurnDeliveredPerTranscript(persisted),
@@ -2129,13 +2346,22 @@ void main() {
             everyElement('http://127.0.0.1:${server.port}'),
           );
           await drained.future.timeout(
-            Duration(seconds: receiptSocketDrops ? 8 : 3),
+            Duration(
+              seconds: receiptSocketDrops || queueOwnerSocketDrops ? 8 : 3,
+            ),
           );
           if (transientReceipt || startingReceiptOwner || receiptSocketDrops) {
             expect(receiptReads, 2);
           }
-          if (transientAuthority) expect(authorityReads, 2);
+          if (transientAuthority) {
+            expect(authorityReads, 2);
+            expect(queueOwnerReads, 2);
+          }
           if (receiptSocketDrops) expect(socketsOpened, 2);
+          if (transientQueueOwner || queueOwnerSocketDrops) {
+            expect(queueOwnerReads, 3);
+          }
+          if (queueOwnerSocketDrops) expect(socketsOpened, 2);
           expect(sends.map((wire) => wire['submission_id']), [
             'first-follow-up',
             'second-follow-up',

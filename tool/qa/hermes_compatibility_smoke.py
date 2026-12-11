@@ -341,6 +341,8 @@ def run_cases(args, root, hermes_home, source, inference_port, env):
                         credential['HCONSOLE_QA_SHARED_DASHBOARD'] = '1'
                         if args.require_activity_history:
                             credential['HCONSOLE_QA_REQUIRE_ACTIVITY_HISTORY'] = '1'
+                        if args.require_submission_receipt:
+                            credential['HCONSOLE_QA_REQUIRE_SUBMISSION_RECEIPT'] = '1'
                 client_mode = 'dashboard' if mode == 'shared' else mode
                 with managed_process(
                     [*command, "--name", '^Dashboard: authenticated' if mode == 'shared' else f"^{mode.title()}"], cwd=REPO,
@@ -372,11 +374,15 @@ def main():
                         help="Require client_turn_id submission instead of the compatibility turn")
     parser.add_argument('--require-activity-history', action='store_true',
                         help='Read the shared Dashboard turn from its durable activity journal')
+    parser.add_argument('--require-submission-receipt', action='store_true',
+                        help='Recover a terminal Shared turn without the submit ACK')
     args = parser.parse_args()
     if args.android_serial and (args.surface != ['shared'] or not re.fullmatch(r'emulator-[0-9]+', args.android_serial)):
         parser.error('--android-serial requires an emulator serial and --surface shared')
     if args.require_dashboard_idempotency and args.surface and 'dashboard' not in args.surface:
         parser.error('--require-dashboard-idempotency requires the standalone Dashboard surface')
+    if args.require_submission_receipt and args.surface and 'shared' not in args.surface:
+        parser.error('--require-submission-receipt requires the Shared surface')
     # Do not resolve symlinks on a venv interpreter: bin/python may point out of its venv.
     for name in ("source", "python", "flutter", "pub_cache"):
         setattr(args, name, getattr(args, name).expanduser().absolute())

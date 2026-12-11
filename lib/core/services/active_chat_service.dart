@@ -2751,7 +2751,26 @@ class ActiveTurnDelivery {
   /// se retira de la outbox sin volver a tocar el transporte.
   Future<bool> forgetDeliveredFromTranscript() => _retireAfterProof();
 
-  Future<bool> _retireAfterProof() => _serializeMutation(() async {
+  SharedReceiptReply? _liveTerminalReceiptReply;
+  int? _liveTerminalReceiptGeneration;
+
+  Future<bool> _retireAfterProof({
+    PreparedSharedPrompt? recoveredScope,
+    SharedReceiptReply? receiptReply,
+  }) => _serializeMutation(() async {
+    if (recoveredScope != null) {
+      final saved = _current.sharedPrompt;
+      final recoveredId = recoveredScope.admissionId;
+      if (saved == null ||
+          recoveredId == null ||
+          (saved.admissionId != null && saved.admissionId != recoveredId) ||
+          !mapEquals(
+            saved.admitted(recoveredId).toJson(),
+            recoveredScope.toJson(),
+          )) {
+        return false;
+      }
+    }
     if (_current.state == PreparedTurnState.terminal) return true;
     if (_discarded) {
       return _current.transport != PreparedTurnTransport.sharedDesktop;
@@ -2760,6 +2779,7 @@ class ActiveTurnDelivery {
     final terminal = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.terminal,
+      sharedPrompt: recoveredScope,
     );
     try {
       if (_sharedAcceptanceNeedsSave) {
@@ -2778,6 +2798,8 @@ class ActiveTurnDelivery {
           store is TurnOutboxStore) {
         _sharedTerminalAlreadyCommitted = !await store.commitSharedTerminal(
           terminal,
+          recoverMissingAdmission: recoveredScope != null,
+          receiptReply: receiptReply ?? _liveTerminalReceiptReply,
         );
       } else {
         await _store.save(terminal);
@@ -7604,6 +7626,13 @@ class ActiveChat {
   Future<void> _queuedRestoreTail = Future<void>.value();
   int? _reusableQueueStopGeneration;
   String? _blockedPreparedTurnId;
+  ({
+    QueuedPreparedTurn head,
+    bool Function() scopeIsCurrent,
+    int attempt,
+    Timer? timer,
+  })?
+  _queuedOwnerProbeRetry;
   Timer? _queuedRetryTimer;
   Timer? _queuedTextRetryTimer;
   final Map<String, int> _queuedRetryAttempts = {};
@@ -7652,6 +7681,10 @@ class ActiveChat {
 
   /// Olvida el estado de reintento de una entrada que ya avanzó o desapareció.
   void _clearQueuedRetryState(String id) {
+    if (_queuedOwnerProbeRetry?.head.turn.clientTurnId == id) {
+      _queuedOwnerProbeRetry?.timer?.cancel();
+      _queuedOwnerProbeRetry = null;
+    }
     _queuedRetryAttempts.remove(id);
     _queuedRetriesExhausted.remove(id);
   }
@@ -7936,6 +7969,11 @@ class ActiveChat {
       disconnectedSince: disconnectedSince,
     );
     _transportStatusListenable.value = _transportStatus;
+    if (state == ChatTransportState.connected) {
+      if (_sharedReplyRestoreStore case final store?) {
+        _restoreSharedReceiptReplies(store);
+      }
+    }
     if (state == ChatTransportState.connected &&
         !isStreaming &&
         hasUnconfirmedSharedDelivery) {
@@ -8678,7 +8716,7 @@ class ActiveChat {
           message['content'] == _sharedCreationWarning);
 
   bool _hasSharedStatusLookup(ActiveTurnDelivery delivery) =>
-      delivery.current.sharedPrompt?.admissionId != null;
+      delivery.current.sharedPrompt != null;
 
   /// Binds a rendered warning to its original outbox entry without exposing
   /// internal transcript identifiers through the public message projection.
@@ -13992,6 +14030,15 @@ class ActiveChat {
       }
       return;
     }
+    final scope = delivery.current.sharedPrompt;
+    final gateway = _desktopGateway;
+    if (scope != null &&
+        gateway is TuiGatewayClient &&
+        gateway.sharedReplyAuthorityGeneration ==
+            delivery._liveTerminalReceiptGeneration &&
+        delivery._liveTerminalReceiptReply != null) {
+      _rememberSharedReceiptReply(scope, delivery._liveTerminalReceiptReply!);
+    }
     _releaseSharedDeliveryFence(key, delivery);
   }
 
@@ -14016,6 +14063,10 @@ class ActiveChat {
       } else {
         await delivery.markUnaccepted();
         _retainSharedDelivery(delivery);
+        if (delivery.current.isUnsettledSharedDelivery &&
+            _hasSharedStatusLookup(delivery)) {
+          _scheduleSharedReceiptPoll(delivery.current.storageId, delivery);
+        }
       }
       return accepted;
     }
@@ -17090,7 +17141,6 @@ class ActiveChat {
           exactDurableId,
           profile: profile,
         );
-        _desktopStoredSessionKnownMissing = false;
         return snapshot is DesktopSessionBinding
             ? snapshot
             : DesktopSessionBinding.fromSnapshot(snapshot);
@@ -17112,7 +17162,6 @@ class ActiveChat {
           model: config.model?.modelId ?? legacyModel,
         );
       }
-      _desktopStoredSessionKnownMissing = false;
       return snapshot is DesktopSessionBinding
           ? snapshot
           : DesktopSessionBinding.fromSnapshot(snapshot);
@@ -17305,7 +17354,16 @@ class ActiveChat {
         return false;
       }
       var runtimeId = _desktopRuntimeSessionId;
-      if (runtimeId == null) {
+      // Roster-bound viewer reattach adopts a runtime for display, but does
+      // not install the Shared submission route on the replacement socket.
+      // Use the normal exact-session binding before sending a queued turn.
+      final needsSharedQueueBinding =
+          queuedBase != null &&
+          gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          runtimeId != null &&
+          gateway.sharedProfileForSession(runtimeId) == null;
+      if (runtimeId == null || needsSharedQueueBinding) {
         final firstCreatedId = sharedDocumentGateway == null
             ? null
             : activeDelivery?.current.retryBoundary?.createdSessionId;
@@ -17314,6 +17372,32 @@ class ActiveChat {
         final draftBindEpoch = _desktopBindEpoch;
         final draftWasUnbound = _desktopStoredSessionId == null;
         final routeGuard = documentRouteGuard;
+        final sharedTextGateway =
+            sharedDocumentGateway == null &&
+                gateway is TuiGatewayClient &&
+                gateway.usesSharedSessionAuthority
+            ? gateway
+            : null;
+        final sharedTextSocket =
+            sharedTextGateway?.sharedReplyAuthorityGeneration;
+        final bindingQueueGeneration = _queueGeneration;
+        final bindingProfile = sessionProfile;
+        bool sharedTextBindingIsCurrent() =>
+            sharedTextGateway == null ||
+            (_canRecoverTurn(turnEpoch) &&
+                !_conversationDeleted &&
+                !_queueAdmissionFrozen &&
+                activeDelivery?.discarded == false &&
+                identical(_activeTurnDelivery, activeDelivery) &&
+                identical(_desktopGateway, sharedTextGateway) &&
+                sharedTextSocket != null &&
+                sharedTextGateway.sharedReplyAuthorityGeneration ==
+                    sharedTextSocket &&
+                _queueGeneration == bindingQueueGeneration &&
+                _desktopSessionEpoch == draftSessionEpoch &&
+                _desktopBindEpoch == draftBindEpoch &&
+                serverSessionId == draftSource &&
+                sessionProfile == bindingProfile);
         final mustCreateDocumentSession =
             sharedDocumentGateway != null &&
             draftWasUnbound &&
@@ -17356,6 +17440,8 @@ class ActiveChat {
           }
           rethrow;
         }
+        // A completed resume binds the socket, not a superseded local turn.
+        if (!sharedTextBindingIsCurrent()) return false;
         runtimeId = binding.runtimeSessionId;
         if (binding.created &&
             _canRecoverTurn(turnEpoch) &&
@@ -17394,6 +17480,7 @@ class ActiveChat {
               canReleaseDocumentClaim = true;
             }
           }
+          if (!sharedTextBindingIsCurrent()) return false;
           _stagedFirstSubmitConfig = const DesktopSessionCreateConfig();
           if (_activeTurnTranscriptBoundaryEpoch == turnEpoch &&
               _activeTurnTranscriptBoundaryIdentity == null &&
@@ -18501,6 +18588,7 @@ class ActiveChat {
             ? snapshot.resolvedTurnStartedAt
             : null;
         _usingDesktopGateway = true;
+        _wakeExhaustedQueueOwnerProbeAfterReconnect(gateway);
         _emit(ActiveChatEvent.sessionInfo);
         return;
       } catch (error) {
@@ -18512,6 +18600,10 @@ class ActiveChat {
           // durable and the next submit resumes it. Settle instead of leaving
           // "Reconnecting…" forever, and keep recovery open for a later loss.
           _publishTransportState(ChatTransportState.connected);
+          // A valid roster without this runtime proves connectivity, not a
+          // session owner. Wake the preclaim read, which still has to prove
+          // the saved owner of the durable session before claiming the head.
+          _wakeExhaustedQueueOwnerProbeAfterReconnect(gateway);
           return;
         }
         _publishTransportState(
@@ -19069,6 +19161,10 @@ class ActiveChat {
         );
         if (!sameScope()) return;
         if (receipt == null || receipt.status == 'unknown') break;
+        if (receipt.authorityGeneration !=
+            gateway.sharedReplyAuthorityGeneration) {
+          continue;
+        }
         if (receipt.status != 'terminal') {
           if (_desktopRuntimeSessionId == null) {
             final bindEpoch = _desktopBindEpoch;
@@ -19113,7 +19209,13 @@ class ActiveChat {
         if (receipt.outcome == 'completed') {
           // Receipt settlement is not proof of which transcript rows we saw.
           // Use only the structured result stored on this admission.
-          await _completeRun(finalOutput: receipt.output);
+          final delivery = _activeTurnDelivery;
+          if (delivery != null) {
+            delivery._liveTerminalReceiptReply = receipt.reply;
+            delivery._liveTerminalReceiptGeneration =
+                receipt.authorityGeneration;
+          }
+          await _completeRun(finalOutput: receipt.reply?.text);
         } else {
           _failRun('Hermes settled this turn without completing it.');
         }
@@ -19748,6 +19850,176 @@ class ActiveChat {
     });
   }
 
+  final _sharedReceiptRows =
+      <
+        String,
+        ({
+          TuiGatewayClient gateway,
+          int generation,
+          PreparedSharedPrompt scope,
+          Map<String, dynamic> row,
+        })
+      >{};
+
+  void _rememberSharedReceiptReply(
+    PreparedSharedPrompt scope,
+    SharedReceiptReply reply, {
+    TranscriptPrivacyCheckpoint? privacy,
+  }) {
+    final gateway = _desktopGateway;
+    final generation = gateway is TuiGatewayClient
+        ? gateway.sharedReplyAuthorityGeneration
+        : null;
+    final id = scope.admissionId;
+    if (_disposed ||
+        _conversationDeleted ||
+        id == null ||
+        gateway is! TuiGatewayClient ||
+        generation == null ||
+        gateway.sharedDashboardBase != scope.dashboardBase ||
+        serverSessionId != scope.sessionId ||
+        Session.profileOwner(sessionProfile) !=
+            Session.profileOwner(scope.profileSelector)) {
+      return;
+    }
+    final content = finalizedPublicAssistantText(reply.text);
+    if (content.trim().isEmpty) return;
+    final row = Map<String, dynamic>.unmodifiable({
+      'role': 'assistant',
+      'content': content,
+      'row_id': ?reply.assistantRowId,
+      '_receiptOnly': true,
+    });
+    if (privacy != null &&
+        ((reply.assistantRowId == null && privacy.suppressedWindow) ||
+            TranscriptPrivacyGraph(
+              privacy.facts,
+            ).excludes(TranscriptPrivacyObservation.fromRaw(row)))) {
+      return;
+    }
+    _sharedReceiptRows[id] = (
+      gateway: gateway,
+      generation: generation,
+      scope: scope,
+      row: row,
+    );
+  }
+
+  // Receipt-only rows never enter the authoritative transcript, composer,
+  // cached preview, or execution lifecycle.
+  List<Map<String, dynamic>> renderSharedReceiptReplies(
+    List<Map<String, dynamic>> transcript, {
+    required bool savedPreview,
+  }) {
+    if (_sharedReceiptRows.isEmpty || _disposed || _conversationDeleted) {
+      return transcript;
+    }
+    final recovered = <Map<String, dynamic>>[];
+    for (final receipt in _sharedReceiptRows.values.toList().reversed) {
+      final (:gateway, :generation, :scope, :row) = receipt;
+      if (!identical(_desktopGateway, gateway) ||
+          gateway.sharedReplyAuthorityGeneration != generation ||
+          gateway.sharedDashboardBase != scope.dashboardBase ||
+          serverSessionId != scope.sessionId ||
+          Session.profileOwner(sessionProfile) !=
+              Session.profileOwner(scope.profileSelector) ||
+          (!savedPreview &&
+              _messages.any(
+                (message) =>
+                    message['_sharedReceiptSubmission'] == scope.submissionId,
+              ))) {
+        continue;
+      }
+      final anchor = _transcriptMessageIdentity(row);
+      if (anchor == null && _transcriptPublication.hasSuppressedWindow) {
+        continue;
+      }
+      if (anchor != null &&
+          transcript.any(
+            (message) =>
+                transcriptIdentityAliasesShareExactCoordinate(message, anchor),
+          )) {
+        continue;
+      }
+      if (!_transcriptPublication.graph.excludes(
+        TranscriptPrivacyObservation.fromRaw(row),
+      )) {
+        recovered.add(row);
+      }
+    }
+    if (recovered.isEmpty) return transcript;
+    // Do not displace the current live assistant at index zero.
+    final position = isStreaming && !savedPreview
+        ? math.min(2, transcript.length)
+        : 0;
+    return [
+      ...transcript.take(position),
+      ...recovered,
+      ...transcript.skip(position),
+    ];
+  }
+
+  TurnOutboxStore? _sharedReplyRestoreStore;
+  Future<void>? _sharedReplyRestoreFlight;
+
+  void _restoreSharedReceiptReplies(TurnOutboxStore store) {
+    _sharedReplyRestoreStore = store;
+    final gateway = _desktopGateway;
+    if (gateway is! TuiGatewayClient || _sharedReplyRestoreFlight != null) {
+      return;
+    }
+    final base = gateway.sharedDashboardBase;
+    if (base == null) return;
+    final storedId = serverSessionId;
+    final profile = Session.profileOwner(sessionProfile);
+    bool stillCurrent() =>
+        !_disposed &&
+        !_conversationDeleted &&
+        identical(_desktopGateway, gateway) &&
+        serverSessionId == storedId &&
+        Session.profileOwner(sessionProfile) == profile;
+    _sharedReplyRestoreFlight = () async {
+      try {
+        final replies = await store.loadSharedReceiptReplies(
+          connectionId: connection.id,
+          profile: profile,
+          sessionId: storedId,
+          dashboardBase: base,
+        );
+        if (!stillCurrent() || replies.isEmpty) return;
+        final privacy = (await LocalTranscriptStore.loadSnapshot(
+          connection.id,
+          storedId,
+          profile: profile,
+        )).privacyCheckpoint;
+        if (!stillCurrent()) return;
+        // Check at most the newest cached replies on a mount. Full history
+        // still comes from Hermes, and a missing witness never opens a chat.
+        for (final entry in replies.take(8).toList().reversed) {
+          int? ownerGeneration;
+          try {
+            ownerGeneration = await gateway.verifySharedReplyOwner(entry.scope);
+          } catch (_) {
+            // A removed or foreign receipt does not unlock other cached text.
+          }
+          if (!stillCurrent()) return;
+          if (ownerGeneration == null ||
+              ownerGeneration != gateway.sharedReplyAuthorityGeneration) {
+            continue;
+          }
+          _rememberSharedReceiptReply(
+            entry.scope,
+            entry.reply,
+            privacy: privacy,
+          );
+          _emit(ActiveChatEvent.queueChanged);
+        }
+      } catch (_) {
+        // An unreadable store or unverified route is not authority to display.
+      }
+    }().whenComplete(() => _sharedReplyRestoreFlight = null);
+  }
+
   Future<List<PreparedTurn>> loadPreparedTurnsForRecovery(
     TurnOutboxStore store, {
     required String profile,
@@ -19773,6 +20045,7 @@ class ActiveChat {
         _serverSessionOverride != null ||
         capturedBackend is! TuiGatewayClient ||
         !identical(capturedBackend, _desktopGateway)) {
+      _restoreSharedReceiptReplies(store);
       return routeRecords;
     }
     final dashboardBase = capturedBackend.sharedDashboardBase;
@@ -19820,6 +20093,7 @@ class ActiveChat {
       return routeRecords;
     }
     _createdDraftSessionId ??= binding;
+    _restoreSharedReceiptReplies(store);
     final owner = _deliveryLifecycle;
     if (owner != null) {
       LocalConversationCleanupFence.authorizeCreatedSession(owner, binding);
@@ -19886,28 +20160,45 @@ class ActiveChat {
       try {
         if (gateway is! TuiGatewayClient || !stillCurrent()) return turn;
         if (turn.isUnsettledLegacyDesktopDelivery) return turn;
-        if (scope == null || scope.admissionId == null || !exactScope()) {
+        if (scope == null || !exactScope()) {
           return turn;
         }
-        final receipt = await gateway.readPersistedSharedPromptReceipt(scope);
+        final missingAck = scope.admissionId == null;
+        final receipt = missingAck
+            ? await gateway.readUnacknowledgedSharedPromptReceipt(scope)
+            : await gateway.readPersistedSharedPromptReceipt(scope);
         if (!exactScope()) return turn;
-        if (receipt?.status == 'started' || receipt?.status == 'queued') {
+        final status = receipt?.status;
+        if (status == 'started' || status == 'queued') {
           _scheduleSharedReceiptPoll(key, delivery);
           return turn;
         }
-        if (receipt?.status != 'terminal') return turn;
-        if (!await delivery._retireAfterProof()) {
+        if (receipt == null || status != 'terminal') return turn;
+        final settledScope = scope.admitted(receipt.admissionId);
+
+        if (!await delivery._retireAfterProof(
+          recoveredScope: missingAck ? settledScope : null,
+          receiptReply: receipt.reply,
+        )) {
           if (exactScope() && delivery.persistenceFailed) {
             _scheduleSharedReceiptPoll(key, delivery);
           }
           return turn;
         }
-        if (exactScope()) _releaseSharedDeliveryFence(key, delivery);
+        if (exactScope()) {
+          if (receipt.authorityGeneration ==
+              gateway.sharedReplyAuthorityGeneration) {
+            if (receipt.reply case final reply?) {
+              _rememberSharedReceiptReply(settledScope, reply);
+            }
+          }
+          _releaseSharedDeliveryFence(key, delivery);
+        }
         return delivery.current;
       } catch (error) {
         if (stillCurrent() && _isDashboardAuthRequired(error)) {
           _publishDashboardAuthRequired(true);
-        } else if (exactScope() && _isTransientSharedReceiptFailure(error)) {
+        } else if (exactScope() && _isTransientSharedReadFailure(error)) {
           _scheduleSharedReceiptPoll(key, delivery);
         }
         return turn;
@@ -19917,7 +20208,7 @@ class ActiveChat {
     });
   }
 
-  static bool _isTransientSharedReceiptFailure(Object error) =>
+  static bool _isTransientSharedReadFailure(Object error) =>
       error is TimeoutException ||
       error is SocketException ||
       error is WebSocketChannelException ||
@@ -19926,6 +20217,7 @@ class ActiveChat {
               (const {
                     'prompt.receipt',
                     'runtime.describe',
+                    'session.info',
                   }.contains(error.method) &&
                   (const {-32603, 5001}.contains(error.code) ||
                       (error.code == 4001 &&
@@ -23855,6 +24147,8 @@ class ActiveChat {
       return;
     }
     _queueGeneration++;
+    _queuedOwnerProbeRetry?.timer?.cancel();
+    _queuedOwnerProbeRetry = null;
     _messageQueue.clear();
     final prepared = _preparedTurnQueue.toList(growable: false);
     _preparedTurnQueue.clear();
@@ -24035,6 +24329,27 @@ class ActiveChat {
     }
   }
 
+  void _wakeExhaustedQueueOwnerProbeAfterReconnect(
+    HermesDesktopGateway gateway,
+  ) {
+    final retry = _queuedOwnerProbeRetry;
+    if (gateway is! TuiGatewayClient ||
+        !gateway.isConnected ||
+        !gateway.usesSharedSessionAuthority ||
+        retry == null ||
+        retry.timer != null ||
+        !retry.scopeIsCurrent() ||
+        queueParked ||
+        isStreaming ||
+        deliveryBlocksDispatch) {
+      return;
+    }
+    // Reconnect wakes only the exhausted preclaim read for this exact head.
+    // The drain must still re-prove the opaque owner and claim the durable row.
+    _queuedOwnerProbeRetry = null;
+    unawaited(_drainQueue());
+  }
+
   Future<void> _drainQueue() async {
     if (_disposed ||
         deliveryBlocksDispatch ||
@@ -24162,7 +24477,7 @@ class ActiveChat {
           }
           if (row.requiresReceiptToSettle) {
             _blockedPreparedTurnId = turn.clientTurnId;
-            if (row.sharedPrompt?.admissionId != null) {
+            if (row.sharedPrompt != null) {
               unawaited(reconcileAmbiguousTurn(row, store));
             }
             _emit(ActiveChatEvent.queueChanged);
@@ -24199,6 +24514,71 @@ class ActiveChat {
         }
         if (turn.legacyQueueUnbound || next.delivery._holdsQueueAdmission) {
           return;
+        }
+        final queuedSession = serverSessionId;
+        if (turn.queueProfileId case final profileId?
+            when !queuedSession.startsWith('mob-')) {
+          final gateway = _desktopGateway;
+          final generation = _queueGeneration;
+          if (gateway is! TuiGatewayClient ||
+              gateway.sharedDashboardBase != turn.queueDashboardBase) {
+            return;
+          }
+          bool scopeIsCurrent() =>
+              !_disposed &&
+              _queueGeneration == generation &&
+              serverSessionId == queuedSession &&
+              identical(_desktopGateway, gateway) &&
+              identical(_preparedTurnQueue.firstOrNull, next);
+          bool sameQueueHead() =>
+              scopeIsCurrent() &&
+              !deliveryBlocksDispatch &&
+              !_queueDrainSuspended &&
+              !queueParked &&
+              !isStreaming;
+          final retry = _queuedOwnerProbeRetry;
+          final pending = retry != null && retry.scopeIsCurrent()
+              ? retry
+              : null;
+          if (pending != null && (pending.timer?.isActive ?? true)) {
+            return;
+          }
+          final bool verified;
+          try {
+            verified = await gateway.verifySharedQueueOwner(
+              sessionId: queuedSession,
+              selector: turn.profile,
+              profileId: profileId,
+            );
+          } catch (error) {
+            if (sameQueueHead() && _isTransientSharedReadFailure(error)) {
+              // This failed before claim or wire dispatch. Retry only the
+              // owner read; never clear a post-dispatch hold to do it.
+              final attempt = (pending?.attempt ?? 0) + 1;
+              retry?.timer?.cancel();
+              Timer? timer;
+              if (attempt <= _maxQueuedRetryAttempts) {
+                final delay = Duration(
+                  milliseconds: math.max(
+                    400 * (1 << (attempt - 1)),
+                    gateway.reconnectBackoffRemaining.inMilliseconds,
+                  ),
+                );
+                timer = Timer(delay, () {
+                  if (sameQueueHead()) unawaited(_drainQueue());
+                });
+              }
+              _queuedOwnerProbeRetry = (
+                head: next,
+                scopeIsCurrent: scopeIsCurrent,
+                attempt: attempt,
+                timer: timer,
+              );
+            }
+            return;
+          }
+          if (!verified || !sameQueueHead()) return;
+          _clearQueuedRetryState(turn.clientTurnId);
         }
         final accepted = await send(
           fullText: turn.fullText,
@@ -26052,6 +26432,14 @@ class ActiveChat {
       };
     }
     _settlePipelinePlaceholders();
+    if (_sharedTerminalProofEpoch == invocationEpoch &&
+        _messages.firstOrNull?['role'] == 'assistant' &&
+        _activeTurnDelivery?.current.sharedPrompt != null) {
+      _messages[0] = {
+        ..._messages[0],
+        '_sharedReceiptSubmission': _activeTurnDelivery!.current.clientTurnId,
+      };
+    }
     // El terminal del transporte ya confirma que este turno no debe volver a
     // enviarse. Su outbox se cierra antes de esperar la persistencia tardía del
     // transcript; esa espera solo afecta a la proyección visual.
@@ -28362,6 +28750,9 @@ class ActiveChat {
 
   Future<bool> _reconcileDurableState({bool appResumed = false}) {
     requestImmediateTransportRecovery();
+    if ((appResumed ? _sharedReplyRestoreStore : null) case final store?) {
+      _restoreSharedReceiptReplies(store);
+    }
     if (_runtimeReleaseInFlight) return Future<bool>.value(false);
     if (appResumed && !_disposed && !isStreaming) {
       // Refresh the budget even if an explicit check is already in flight.
@@ -28795,6 +29186,8 @@ class ActiveChat {
     _voiceBargeHandoffTimer?.cancel();
     _voiceBargeHandoffTimer = null;
     _voiceBargeHandoffPending = false;
+    _queuedOwnerProbeRetry?.timer?.cancel();
+    _queuedOwnerProbeRetry = null;
     _queuedRetryTimer?.cancel();
     _queuedRetryTimer = null;
     _queuedTextRetryTimer?.cancel();

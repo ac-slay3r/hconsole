@@ -1337,8 +1337,13 @@ class _ChatScreenState extends State<ChatScreen>
     return _editingMessagesSnapshot ?? _chat.messages;
   }
 
-  List<Map<String, dynamic>> get _renderMessages =>
-      _showingSavedPreview ? _savedPreviewMessages! : _messages;
+  List<Map<String, dynamic>> get _renderMessages {
+    final savedPreview = _showingSavedPreview;
+    return _chat.renderSharedReceiptReplies(
+      savedPreview ? _savedPreviewMessages! : _messages,
+      savedPreview: savedPreview,
+    );
+  }
 
   bool get _editingTranscriptChanged {
     final before = _editingMessagesSnapshot;
@@ -14585,6 +14590,7 @@ class _ChatScreenState extends State<ChatScreen>
         : null;
     final suggestionsEnabled =
         role == 'assistant' &&
+        msg['_receiptOnly'] != true &&
         canOfferAssistantSuggestions(
           isLatestAssistant: _isLatestAssistant(msg),
           isTerminal: !isStreaming && !isCancelled,
@@ -14650,7 +14656,7 @@ class _ChatScreenState extends State<ChatScreen>
       content: displayContent,
       isUser: role == 'user',
       assistantRole: role == 'assistant' && !isStreaming && !isPipeline,
-      savedPreview: _showingSavedPreview,
+      savedPreview: _showingSavedPreview || msg['_receiptOnly'] == true,
       verbose: _devDiagnostics,
       metadata: metadataMsg,
       linkCache: _linkCache,
@@ -18454,6 +18460,8 @@ class _QueuedRow extends StatelessWidget {
                         ? 'Held: original connection unverified'
                         : entry.hasMissingAttachment
                         ? 'Held: attachment file missing'
+                        : waitingForPreviousRun
+                        ? 'Held: awaiting confirmation from Hermes'
                         : Strings.of(context).chatQueueBlockedRetry,
                     key: ValueKey('chat-queue-blocked-${entry.id}'),
                     style: TextStyle(fontSize: 10.5, color: colors.warning),

@@ -239,17 +239,18 @@ class PreparedSharedPrompt {
     'admission_id': ?admissionId,
   };
 
+  /// Identity values must round-trip unchanged through the durable outbox.
+  static String? validatedIdentity(Object? value) =>
+      value is String &&
+          value.isNotEmpty &&
+          value.trim() == value &&
+          !value.contains(RegExp(r'[\x00-\x1f\x7f]'))
+      ? value
+      : null;
+
   static PreparedSharedPrompt? fromJson(Object? raw) {
     if (raw is! Map) return null;
-    String? field(String key) {
-      final value = raw[key];
-      return value is String &&
-              value.isNotEmpty &&
-              value.trim() == value &&
-              !value.contains(RegExp(r'[\x00-\x1f\x7f]'))
-          ? value
-          : null;
-    }
+    String? field(String key) => validatedIdentity(raw[key]);
 
     final base = field('dashboard_base');
     final session = field('session_id');
@@ -272,6 +273,15 @@ class PreparedSharedPrompt {
       admissionId: field('admission_id'),
     );
   }
+}
+
+/// Exact public result from a successful Shared terminal receipt. This is a
+/// presentation fallback, not evidence that a transcript row has been loaded.
+final class SharedReceiptReply {
+  const SharedReceiptReply(this.text, this.assistantRowId);
+
+  final String text;
+  final int? assistantRowId;
 }
 
 /// Lote local recuperable de un único envío. Todo el JSON se guarda cifrado;
