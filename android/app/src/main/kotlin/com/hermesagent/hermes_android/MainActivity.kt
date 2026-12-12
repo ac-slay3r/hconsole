@@ -63,6 +63,8 @@ class MainActivity : FlutterFragmentActivity() {
     private var pcmStreamHandler: HermesPcmStreamHandler? = null
     private var fullDuplexCaptureHandler: HermesFullDuplexCaptureHandler? = null
     private var documentPreviewHandler: HermesDocumentPreviewHandler? = null
+    private var localVoiceClonePicker: HermesLocalVoiceClonePicker? = null
+    private var localVoiceClonePickerChannel: MethodChannel? = null
     private var pendingShare: Map<String, Any?>? = null
     private var pendingNewSessionLaunch: Map<String, Any?>? = null
     private var pendingExternalDataSyncStop = false
@@ -149,6 +151,24 @@ class MainActivity : FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         AppLockAttempts.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         TransactionalTurnOutbox.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "hermes/local_voice_clone",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getNoBackupRoot" -> result.success(
+                    File(applicationContext.noBackupFilesDir, "local-voice-clone").absolutePath,
+                )
+                else -> result.notImplemented()
+            }
+        }
+        detachLocalVoiceClonePicker()
+        val clonePicker = HermesLocalVoiceClonePicker(contentResolver, activityResultRegistry)
+        localVoiceClonePicker = clonePicker
+        localVoiceClonePickerChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            HermesLocalVoiceClonePicker.CHANNEL,
+        ).also { it.setMethodCallHandler(clonePicker) }
         documentPreviewHandler?.close()
         documentPreviewHandler = HermesDocumentPreviewHandler(applicationContext).also { handler ->
             MethodChannel(
@@ -450,7 +470,20 @@ class MainActivity : FlutterFragmentActivity() {
             }
     }
 
+    private fun detachLocalVoiceClonePicker() {
+        localVoiceClonePicker?.close()
+        localVoiceClonePicker = null
+        localVoiceClonePickerChannel?.setMethodCallHandler(null)
+        localVoiceClonePickerChannel = null
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        detachLocalVoiceClonePicker()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun onDestroy() {
+        detachLocalVoiceClonePicker()
         richNotificationsChannel?.let { HermesRichNotifications.detach(it) }
         richNotificationsChannel = null
         if (externalDataSyncStopReceiverRegistered) {

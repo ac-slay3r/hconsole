@@ -17,6 +17,11 @@ import 'hermes_speech_stream.dart';
 import 'stt_hermes_server.dart';
 import 'read_aloud_session.dart';
 import 'reply_playback_speed.dart';
+import 'local_voice_clone_controller.dart';
+import 'local_voice_clone_model.dart';
+import 'local_voice_clone_sample.dart';
+import 'local_voice_clone_store.dart';
+import 'local_voice_clone_synth.dart';
 import 'speech_renderer.dart';
 import 'spoken_text.dart';
 import 'stt_engine.dart';
@@ -257,6 +262,21 @@ class VoiceService {
   Future<void> _readStopBarrier = Future<void>.value();
   bool _readStopInProgress = false;
   ReplyPlaybackSpeed _readPlaybackSpeed = ReplyPlaybackSpeed.normal;
+  bool _readUsesLocalClone = false;
+  TtsEngine? _readLocalClone;
+  final _cloneStore = LocalVoiceCloneStore();
+  static const _cloneRemovalPendingKey = 'local_voice_clone_removal_pending';
+  // SharedPreferences changes its local cache before the platform responds,
+  // including on false and on throw. Publish only acknowledged mutations.
+  late bool _cloneSelected =
+      _prefs.getBool(localVoiceCloneReadAloudKey) == true;
+  late bool _cloneRemovalPending =
+      _prefs.getBool(_cloneRemovalPendingKey) == true;
+  bool get localCloneSelectedForReadAloud =>
+      _cloneSelected || _cloneRemovalPending;
+  LocalVoiceCloneModel? _cloneModel;
+  LocalVoiceCloneController? _localVoiceClone;
+  LocalClonePlaybackEngine? _clonePreview;
   int _legacyReadSequence = 0;
   String? _lastAutoReadKey;
 
@@ -389,6 +409,9 @@ class VoiceService {
   @visibleForTesting
   TtsEngine Function()? debugTtsFactory;
 
+  @visibleForTesting
+  TtsEngine Function()? debugLocalCloneTtsFactory;
+
   /// Constructor TTS asíncrono solo para reproducir carreras de inicialización
   /// en tests. Producción siempre usa los constructores reales de [_ttsEngine].
   @visibleForTesting
@@ -413,6 +436,143 @@ class VoiceService {
   }
 
   VoiceSettings get settings => _settings;
+
+  LocalVoiceCloneController get localVoiceClone =>
+      _localVoiceClone ??= _createLocalVoiceCloneController();
+
+  Future<LocalVoiceCloneModel> _localCloneModel() async {
+    final existing = _cloneModel;
+    if (existing != null) return existing;
+    final root = await _cloneStore.root();
+    if (_disposed) throw StateError('Voice service has closed');
+    return _cloneModel ??= LocalVoiceCloneModel(root);
+  }
+
+  LocalVoiceCloneController _createLocalVoiceCloneController() {
+    final recorder = LocalVoiceCloneSample();
+    return LocalVoiceCloneController(
+      checkModel: () async => (await _localCloneModel()).installed,
+      downloadModel: (progress) async =>
+          (await _localCloneModel()).install(onProgress: progress),
+      checkSavedVoice: () async =>
+          localCloneSelectedForReadAloud ||
+          await _cloneStore.loadReference() != null,
+      isVoiceSelected: () => _cloneSelected && !_cloneRemovalPending,
+      isRemovalPending: () => _cloneRemovalPending,
+      saveVoice: (reference) async {
+        if (_cloneRemovalPending) {
+          throw StateError('Finish removing the voice first');
+        }
+        await stopAndDiscardReadAloud();
+        await _readStopBarrier;
+        await _cloneStore.saveReference(reference);
+        if (!_cloneSelected) {
+          if (!await _prefs.setBool(localVoiceCloneReadAloudKey, true)) {
+            throw StateError('Could not select on-device voice');
+          }
+          _cloneSelected = true;
+        }
+      },
+      deleteVoice: () async {
+        await stopAndDiscardReadAloud();
+        await _readStopBarrier;
+        // A durable guard keeps manual playback local across restarts if
+        // either persistence operation fails. Do not consume the clip until
+        // clearing its selection has been acknowledged.
+        if (localCloneSelectedForReadAloud) {
+          if (!_cloneRemovalPending) {
+            if (!await _prefs.setBool(_cloneRemovalPendingKey, true)) {
+              throw StateError('Could not begin removing the on-device voice');
+            }
+            _cloneRemovalPending = true;
+          }
+          if (!await _prefs.remove(localVoiceCloneReadAloudKey)) {
+            throw StateError('Could not reset on-device voice choice');
+          }
+          _cloneSelected = false;
+        }
+        await _cloneStore.removeReference();
+        if (_cloneRemovalPending) {
+          if (!await _prefs.remove(_cloneRemovalPendingKey)) {
+            throw StateError('Could not finish removing the on-device voice');
+          }
+          _cloneRemovalPending = false;
+        }
+      },
+      prepareRecording: () async {
+        if (_voiceConversationActive || microphoneCapturing.value) {
+          throw StateError('Stop the current microphone session first');
+        }
+        await stopAndDiscardReadAloud();
+        await _readStopBarrier;
+        if (_disposed ||
+            _voiceConversationActive ||
+            microphoneCapturing.value) {
+          throw StateError('Microphone capture is unavailable');
+        }
+      },
+      record: recorder.startRecording,
+      finishRecording: recorder.stopRecording,
+
+      playPreview: _previewLocalClone,
+      cancelPreview: _stopLocalClonePreview,
+      closeRecorder: recorder.dispose,
+      cancelRecording: recorder.cancelRecording,
+      cancelModelInstall: () => _cloneModel?.cancelInstall(),
+    );
+  }
+
+  LocalClonePlaybackEngine _localClonePlayback({Uint8List? previewReference}) {
+    var reference = previewReference;
+    return LocalClonePlaybackEngine(
+      synthesize: (text, cancellation) async {
+        final synth = LocalVoiceCloneSynth();
+        var cancelled = false;
+        unawaited(
+          cancellation.then((_) async {
+            cancelled = true;
+            await synth.cancel();
+          }),
+        );
+        final model = await (await _localCloneModel()).requireInstalled();
+        final sample = reference ??= await _cloneStore.loadReference();
+        if (cancelled || _disposed) {
+          throw const LocalVoiceCloneSynthesisCancelled();
+        }
+        if (sample == null) throw const LocalCloneReadAloudException();
+        return synth.synthesize(
+          modelDirectory: model,
+          referenceWav: sample,
+          text: text,
+        );
+      },
+    );
+  }
+
+  Future<void> _previewLocalClone(Uint8List reference, String text) async {
+    if (_disposed || _voiceConversationActive || microphoneCapturing.value) {
+      throw StateError('Local preview is unavailable');
+    }
+    final engine = _localClonePlayback(previewReference: reference);
+    _clonePreview = engine;
+    try {
+      await stopAndDiscardReadAloud();
+      await _readStopBarrier;
+      if (!identical(_clonePreview, engine) || _disposed) {
+        throw const LocalVoiceCloneSynthesisCancelled();
+      }
+      await previewTts(engine, text, timeout: const Duration(seconds: 150));
+    } finally {
+      if (identical(_clonePreview, engine)) _clonePreview = null;
+      await engine.dispose();
+    }
+  }
+
+  Future<void> _stopLocalClonePreview() async {
+    final preview = _clonePreview;
+    _clonePreview = null;
+    await preview?.dispose();
+  }
 
   /// Punto de compatibilidad compartido por dictado y conversación antes de
   /// abrir AudioRecord. La captura manual ya no necesita coordinar otro dueño
@@ -1657,7 +1817,7 @@ class VoiceService {
       if (current.isResumable &&
           _settings.readAloudStopBehavior ==
               ReadAloudStopBehavior.pauseAndResume) {
-        _resumeReadAloud();
+        _resumeReadAloud(useLocalCloneForTap: localCloneSelectedForReadAloud);
         return;
       }
     }
@@ -1716,6 +1876,8 @@ class VoiceService {
     final cancellation = Completer<void>();
     _readCancelled = cancellation;
     final speed = _readPlaybackSpeed = _replyPlaybackSpeed.value;
+    final useLocalClone = _readUsesLocalClone =
+        origin == ReadAloudOrigin.manual && localCloneSelectedForReadAloud;
     final epoch = _readAloudSession.begin(
       messageKey: messageKey,
       revision: _readRevision(revision),
@@ -1725,27 +1887,35 @@ class VoiceService {
     _syncSpeaking();
     debugPrint(
       '[hermes-read] start epoch=$epoch chunks=${chunks.length} '
-      'engine=${effectiveConversationTtsEngine.id} origin=${origin.name}',
+      'engine=${useLocalClone ? 'local_clone' : effectiveConversationTtsEngine.id} '
+      'origin=${origin.name}',
     );
 
     late final Future<void> task;
-    task = _driveReadAloud(epoch, cancellation, speed).whenComplete(() {
-      if (identical(_readTask, task)) _readTask = null;
-      _syncSpeaking();
-      _scheduleHeavyModelIdleRelease();
-    });
+    task = _driveReadAloud(epoch, cancellation, speed, useLocalClone)
+        .whenComplete(() {
+          if (identical(_readTask, task)) _readTask = null;
+          _syncSpeaking();
+          _scheduleHeavyModelIdleRelease();
+        });
     _readTask = task;
     task.ignore();
     return task;
   }
 
-  void _resumeReadAloud() {
+  void _resumeReadAloud({bool useLocalCloneForTap = false}) {
     _cancelHeavyModelIdleRelease();
     final cancellation = Completer<void>();
     _completeReadCancellation();
     _readCancelled = cancellation;
     final speed = _readPlaybackSpeed;
-    final epoch = _readAloudSession.resume();
+    // A chat tap can take over an automatic session without losing its cursor.
+    // System controls keep the session's existing route.
+    if (useLocalCloneForTap) _readUsesLocalClone = true;
+    final useLocalClone = _readUsesLocalClone;
+    final epoch = _readAloudSession.resume(
+      origin: useLocalCloneForTap ? ReadAloudOrigin.manual : null,
+    );
     _syncSpeaking();
     debugPrint(
       '[hermes-read] resume epoch=$epoch '
@@ -1753,11 +1923,12 @@ class VoiceService {
       '${_readAloudSession.snapshot.chunks.length}',
     );
     late final Future<void> task;
-    task = _driveReadAloud(epoch, cancellation, speed).whenComplete(() {
-      if (identical(_readTask, task)) _readTask = null;
-      _syncSpeaking();
-      _scheduleHeavyModelIdleRelease();
-    });
+    task = _driveReadAloud(epoch, cancellation, speed, useLocalClone)
+        .whenComplete(() {
+          if (identical(_readTask, task)) _readTask = null;
+          _syncSpeaking();
+          _scheduleHeavyModelIdleRelease();
+        });
     _readTask = task;
     task.ignore();
   }
@@ -1768,7 +1939,7 @@ class VoiceService {
     _readAloudSession.pause(discard: discard);
     _syncSpeaking();
     _completeReadCancellation();
-    final engine = _tts;
+    final engine = _readLocalClone ?? _tts;
     if (engine != null) _stopReadEngineInBackground(engine);
     debugPrint('[hermes-read] ${discard ? 'discard' : 'pause'}');
   }
@@ -1780,9 +1951,8 @@ class VoiceService {
     _readAloudSession.pause(discard: discard);
     _syncSpeaking();
     _completeReadCancellation();
-    if (stopNative && _tts != null) {
-      _stopReadEngineInBackground(_tts!);
-    }
+    final engine = _readLocalClone ?? (stopNative ? _tts : null);
+    if (engine != null) _stopReadEngineInBackground(engine);
   }
 
   void _completeReadCancellation() {
@@ -1847,7 +2017,9 @@ class VoiceService {
     int epoch,
     Completer<void> cancellation,
     ReplyPlaybackSpeed speed,
+    bool useLocalClone,
   ) async {
+    TtsEngine? ownedClone;
     try {
       final stopResult = await _awaitReadOrCancel(
         _readStopBarrier,
@@ -1879,15 +2051,21 @@ class VoiceService {
           throw StateError('Read aloud playback lease unavailable');
         }
       }
-      final engineResult = await _awaitReadOrCancel(_ttsEngine(), cancellation);
-      if (engineResult.cancelled || !_readAloudSession.isCurrent(epoch)) return;
-      if (engineResult.error != null) {
-        Error.throwWithStackTrace(
-          engineResult.error!,
-          engineResult.stackTrace ?? StackTrace.current,
-        );
+      final TtsEngine engine;
+      if (useLocalClone) {
+        final factory = debugLocalCloneTtsFactory ?? _localClonePlayback;
+        engine = ownedClone = _readLocalClone = factory();
+      } else {
+        final result = await _awaitReadOrCancel(_ttsEngine(), cancellation);
+        if (result.cancelled || !_readAloudSession.isCurrent(epoch)) return;
+        if (result.error != null) {
+          Error.throwWithStackTrace(
+            result.error!,
+            result.stackTrace ?? StackTrace.current,
+          );
+        }
+        engine = result.value!;
       }
-      final engine = engineResult.value!;
 
       while (_readAloudSession.isCurrent(epoch)) {
         final chunk = _readAloudSession.currentChunk;
@@ -1900,9 +2078,13 @@ class VoiceService {
           '${_readAloudSession.snapshot.chunks.length}',
         );
 
-        final timeout = Duration(
-          milliseconds: (chunk.text.length * 120).clamp(20000, 120000).toInt(),
-        );
+        final timeout = useLocalClone
+            ? const Duration(seconds: 150)
+            : Duration(
+                milliseconds: (chunk.text.length * 120)
+                    .clamp(20000, 120000)
+                    .toInt(),
+              );
         if (!_readAloudSession.isCurrent(epoch)) return;
         final speechResult = await _awaitReadOrCancel(
           _speakReply(
@@ -1942,16 +2124,30 @@ class VoiceService {
       }
     } catch (error) {
       if (!_readAloudSession.isCurrent(epoch)) return;
-      _readAloudSession.fail(epoch, error);
+      _readAloudSession.fail(
+        epoch,
+        useLocalClone ? const LocalCloneReadAloudException() : error,
+      );
       _syncSpeaking();
       debugPrint(
         '[hermes-read] failed epoch=$epoch '
-        'engine=${effectiveConversationTtsEngine.id} '
+        'engine=${useLocalClone ? 'local_clone' : effectiveConversationTtsEngine.id} '
         'error=${error.runtimeType}',
       );
-      final engine = _tts;
+      final engine = useLocalClone ? ownedClone : _tts;
       if (engine != null) _stopReadEngineInBackground(engine);
       // Conserva el chunk para que el siguiente toque pueda reintentarlo.
+    } finally {
+      if (ownedClone != null) {
+        if (identical(_readLocalClone, ownedClone)) _readLocalClone = null;
+        try {
+          await ownedClone.dispose().timeout(const Duration(seconds: 3));
+        } catch (error) {
+          debugPrint(
+            '[hermes-read] local player cleanup (${error.runtimeType})',
+          );
+        }
+      }
     }
   }
 
@@ -3131,7 +3327,11 @@ class VoiceService {
     _memoryPressureEvictionPending = false;
     prepareReadAloudPlayback = null;
     _invalidateReadOperation(discard: true, stopNative: false);
-    await Future.wait([disposeTtsForVoiceExit(), disposeSttForVoiceExit()]);
+    await Future.wait([
+      disposeTtsForVoiceExit(),
+      disposeSttForVoiceExit(),
+      if (_localVoiceClone case final clone?) clone.close(),
+    ]);
     _readAloudSession.dispose();
     voiceConsent.dispose();
     bargeInEnabled.dispose();

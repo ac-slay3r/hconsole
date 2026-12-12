@@ -10,6 +10,7 @@ import '../../main.dart';
 import '../config/flavor.dart';
 import '../widgets/hermes_notice.dart';
 import 'instance_edit_screen.dart';
+import 'local_voice_clone_screen.dart';
 import '../services/connection_manager.dart';
 import '../services/voice/conversation/native_voice.dart';
 import '../services/voice/hermes_speech_stream.dart';
@@ -1713,6 +1714,33 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     );
   }
 
+  Widget _myVoices(HermesThemeColors colors, Strings s, VoiceService voice) {
+    return _settingsExpansion(
+      key: const ValueKey('voice_my_voices'),
+      colors: colors,
+      icon: Icons.record_voice_over_outlined,
+      title: s.localCloneMyVoices,
+      subtitle: s.localCloneScope,
+      children: [
+        HermesSecondaryButton(
+          label: s.localCloneTitle,
+          icon: Icons.arrow_forward_rounded,
+          onTap: () {
+            if (ModalRoute.of(context)?.isCurrent != true) return;
+            unawaited(
+              Navigator.of(context).push<void>(
+                MaterialPageRoute<void>(
+                  builder: (_) =>
+                      LocalVoiceCloneScreen(controller: voice.localVoiceClone),
+                ),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
   String _liveSttEngineName(Strings s) => switch (_s.sttEngine) {
     SttEngineKind.hermesServer => s.voiceModeServerTitle,
     SttEngineKind.server => s.voiceServerLabel,
@@ -3068,6 +3096,8 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                               _readingAdvancedSection(colors, s),
                             ],
                           ),
+                          if (_voice case final voice?)
+                            _myVoices(colors, s, voice),
                         ],
                       ],
                     ),

@@ -281,6 +281,89 @@ class _AudioPlayerTtsPlayback
   Future<void> dispose() => _player.dispose();
 }
 
+/// In-memory WAV playback for a user-selected local clone. A player belongs
+/// to exactly one utterance, so a cancelled start cannot affect its successor.
+class LocalClonePlaybackEngine implements RateAwareTtsEngine {
+  LocalClonePlaybackEngine({
+    required this.synthesize,
+    TtsAudioPlaybackFactory? playbackFactory,
+  }) : _playbackFactory = playbackFactory ?? _AudioPlayerTtsPlayback.new;
+
+  final Future<Uint8List> Function(String text, Future<void> cancelled)
+  synthesize;
+  final TtsAudioPlaybackFactory _playbackFactory;
+  final _operations = _TtsOperationGate();
+  TtsAudioPlayback? _player;
+  Future<void> _cleanup = Future<void>.value();
+
+  @override
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
+    final operation = _operations.begin();
+    if (!_operations.isCurrent(operation)) return;
+    final retiring = _releaseCurrentPlayer();
+    TtsAudioPlayback? player;
+    try {
+      final audio = await Future.any<Uint8List?>([
+        Future<Uint8List>.sync(() => synthesize(text, operation.cancelled)),
+        operation.cancelled.then((_) => null),
+      ]);
+      if (audio == null || !_operations.isCurrent(operation)) return;
+      if (audio.isEmpty) throw StateError('No audio from local voice');
+      await retiring;
+      if (!_operations.isCurrent(operation)) return;
+      final playing = _playbackFactory();
+      player = _player = playing;
+      final outcome = await _playAndWait(
+        playback: playing,
+        operations: _operations,
+        operation: operation,
+        play: () => playing.playBytes(audio, mimeType: 'audio/wav'),
+        timeout: replyPlaybackWatchdog(
+          const Duration(seconds: 60),
+          playbackSpeed,
+        ),
+        playbackSpeed: playbackSpeed,
+      );
+      if (outcome == _TtsPlaybackOutcome.timedOut) {
+        throw TimeoutException('Local voice playback timed out');
+      }
+    } catch (_) {
+      if (!_operations.isCurrent(operation)) return;
+      rethrow;
+    } finally {
+      _operations.finish(operation);
+      if (player != null && identical(player, _player)) {
+        await _releaseCurrentPlayer();
+      }
+    }
+  }
+
+  Future<void> _releaseCurrentPlayer() {
+    final current = _player;
+    if (current == null) return _cleanup;
+    _player = null;
+    return _cleanup = Future.wait<void>([
+      _cleanup,
+      _retireTtsPlayback(current),
+    ]).then<void>((_) {});
+  }
+
+  @override
+  Future<void> stop() {
+    _operations.cancel();
+    return _releaseCurrentPlayer();
+  }
+
+  @override
+  Future<void> dispose() {
+    _operations.dispose();
+    return _releaseCurrentPlayer();
+  }
+}
+
 /// Frontera del plugin TTS del sistema, inyectable para reproducir carreras de
 /// inicialización y parada sin un servicio Android real.
 abstract interface class DeviceTtsPlatform {
