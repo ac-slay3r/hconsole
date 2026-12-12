@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import 'reply_playback_speed.dart';
+
 /// Formato publicado por `/api/audio/speak-stream`.
 ///
 /// Hermes Agent main produce PCM signed int16 little-endian. El servidor
@@ -9,13 +11,19 @@ import 'package:flutter/services.dart';
 /// antes de crear el AudioTrack para que un servidor roto no pueda reservar un
 /// buffer arbitrario.
 class HermesPcmFormat {
-  const HermesPcmFormat({required this.sampleRate, required this.channels});
+  const HermesPcmFormat({
+    required this.sampleRate,
+    required this.channels,
+    this.playbackSpeed = ReplyPlaybackSpeed.normal,
+  });
 
   static const int minSampleRate = 8000;
   static const int maxSampleRate = 96000;
 
   final int sampleRate;
   final int channels;
+  // Local playback setting, independent of the provider's source sample rate.
+  final ReplyPlaybackSpeed playbackSpeed;
 
   bool get isSupported =>
       sampleRate >= minSampleRate &&
@@ -150,6 +158,8 @@ class MethodChannelHermesPcmStreamSink implements HermesPcmStreamSink {
         'generation': generation,
         'sample_rate': format.sampleRate,
         'channels': format.channels,
+        if (format.playbackSpeed != ReplyPlaybackSpeed.normal)
+          'playback_speed': format.playbackSpeed.multiplier,
       }),
     );
   }

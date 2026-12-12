@@ -195,6 +195,7 @@ import '../widgets/read_aloud_button.dart';
 import '../widgets/session_deletion_dialogs.dart';
 import '../widgets/session_artifacts_sheet.dart';
 import '../widgets/session_context_usage.dart';
+import '../widgets/reply_playback_speed_control.dart';
 import '../widgets/voice_disclosure_dialog.dart';
 import '../widgets/voice_stage.dart';
 import 'lock_screen.dart';
@@ -12613,6 +12614,23 @@ class _ChatScreenState extends State<ChatScreen>
 
   String _readAloudRevision(String answer) => _stableChatReadAloudHash(answer);
 
+  Widget? _replyPlaybackSpeedControl() {
+    final voice = _voice;
+    if (voice == null) return null;
+    return ReplyPlaybackSpeedControl(
+      speed: voice.replyPlaybackSpeed,
+      onChanged: voice.setReplyPlaybackSpeed,
+      onCoveringPageChanged: (covered) {
+        if (!mounted || _disposed) return;
+        if (covered) {
+          didPushNext();
+        } else {
+          didPopNext();
+        }
+      },
+    );
+  }
+
   /// Alterna la sesión de lectura de una burbuja concreta. El servicio decide
   /// si el gesto pausa/reanuda o detiene/reinicia según la preferencia.
   Future<void> _toggleReadAloud(
@@ -12974,6 +12992,7 @@ class _ChatScreenState extends State<ChatScreen>
           close: strings.chaVoiceExitTooltip,
         ),
         micLevel: phase == VoicePhase.listening ? _voice?.micLevel : null,
+        playbackSpeedControl: _replyPlaybackSpeedControl(),
         onFinishListening: phase == VoicePhase.listening && vc.whisper
             ? vc.finishListening
             : null,
@@ -14670,6 +14689,9 @@ class _ChatScreenState extends State<ChatScreen>
           : null,
       readAloud: _voice?.readAloud,
       readAloudMessageKey: readAloudMessageKey,
+      readAloudPlaybackSpeedControl: readAloudMessageKey == null
+          ? null
+          : _replyPlaybackSpeedControl(),
       readAloudStopBehavior:
           _voice?.settings.readAloudStopBehavior ??
           ReadAloudStopBehavior.pauseAndResume,
@@ -16171,6 +16193,7 @@ class _MessageBubble extends StatelessWidget {
   final VoidCallback? onSpeak;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
+  final Widget? readAloudPlaybackSpeedControl;
   final ReadAloudStopBehavior readAloudStopBehavior;
   final String agentName;
   final bool isStreaming;
@@ -16192,6 +16215,7 @@ class _MessageBubble extends StatelessWidget {
   final ChatPerformanceProbe? performanceProbe;
 
   const _MessageBubble({
+    this.readAloudPlaybackSpeedControl,
     required this.content,
     required this.isUser,
     this.assistantRole = false,
@@ -16253,6 +16277,7 @@ class _MessageBubble extends StatelessWidget {
             onSpeak: onSpeak,
             readAloud: readAloud,
             readAloudMessageKey: readAloudMessageKey,
+            readAloudPlaybackSpeedControl: readAloudPlaybackSpeedControl,
             readAloudStopBehavior: readAloudStopBehavior,
             agentName: agentName,
             isStreaming: isStreaming,
@@ -17308,6 +17333,7 @@ class _AssistantMessage extends StatelessWidget {
   final VoidCallback? onSpeak;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
+  final Widget? readAloudPlaybackSpeedControl;
   final ReadAloudStopBehavior readAloudStopBehavior;
   final String agentName;
   final bool isStreaming;
@@ -17322,6 +17348,7 @@ class _AssistantMessage extends StatelessWidget {
   final ChatPerformanceProbe? performanceProbe;
 
   const _AssistantMessage({
+    this.readAloudPlaybackSpeedControl,
     required this.content,
     this.savedPreview = false,
     required this.linkCache,
@@ -17627,6 +17654,7 @@ class _AssistantMessage extends StatelessWidget {
           stopBehavior: readAloudStopBehavior,
           onPressed: onSpeak,
         ),
+        ?readAloudPlaybackSpeedControl,
       ],
       ChatCopyMessageButton(
         text: () => markdownToClipboardText(

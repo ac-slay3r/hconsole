@@ -16,6 +16,7 @@ import 'device_memory_profile.dart';
 import 'hermes_speech_stream.dart';
 import 'stt_hermes_server.dart';
 import 'read_aloud_session.dart';
+import 'reply_playback_speed.dart';
 import 'speech_renderer.dart';
 import 'spoken_text.dart';
 import 'stt_engine.dart';
@@ -173,6 +174,7 @@ class _Utterance {
   final bool strictServerRoute;
   final TtsEngineKind responseEngine;
   final VoiceConversationSpeechLease? conversationLease;
+  final ReplyPlaybackSpeed playbackSpeed;
 
   const _Utterance(
     this.text,
@@ -180,6 +182,7 @@ class _Utterance {
     required this.generation,
     required this.strictServerRoute,
     required this.responseEngine,
+    required this.playbackSpeed,
     this.conversationLease,
   });
 }
@@ -214,6 +217,29 @@ class VoiceService {
   late final VoiceConsentStore voiceConsent = VoiceConsentStore(_prefs);
   late final StreamingTtsProfile _legacyStreamingTtsProfile;
   final ValueNotifier<bool> speaking = ValueNotifier<bool>(false);
+  final ValueNotifier<ReplyPlaybackSpeed> _replyPlaybackSpeed;
+  Future<void> _replyPlaybackSpeedWrite = Future<void>.value();
+
+  /// Device-local listening speed used when the next reply starts.
+  ValueListenable<ReplyPlaybackSpeed> get replyPlaybackSpeed =>
+      _replyPlaybackSpeed;
+
+  Future<bool> setReplyPlaybackSpeed(ReplyPlaybackSpeed speed) {
+    // Serialize commits, so quick selections cannot publish out of order.
+    final write = _replyPlaybackSpeedWrite.then((_) async {
+      if (_disposed) return false;
+      try {
+        if (!await speed.save(_prefs)) return false;
+      } catch (_) {
+        return false;
+      }
+      if (!_disposed) _replyPlaybackSpeed.value = speed;
+      return true;
+    });
+    _replyPlaybackSpeedWrite = write.then<void>((_) {});
+    return write;
+  }
+
   int _activeTtsPreviews = 0;
   final ReadAloudSession _readAloudSession = ReadAloudSession();
 
@@ -230,6 +256,7 @@ class VoiceService {
   Future<void>? _readTask;
   Future<void> _readStopBarrier = Future<void>.value();
   bool _readStopInProgress = false;
+  ReplyPlaybackSpeed _readPlaybackSpeed = ReplyPlaybackSpeed.normal;
   int _legacyReadSequence = 0;
   String? _lastAutoReadKey;
 
@@ -374,6 +401,7 @@ class VoiceService {
     this.heavyModelIdleTimeout = const Duration(seconds: 90),
     VoiceIdleTimerFactory? idleTimerFactory,
   }) : _settings = initialSettings ?? VoiceSettings.load(_prefs),
+       _replyPlaybackSpeed = ValueNotifier(ReplyPlaybackSpeed.load(_prefs)),
        _idleTimerFactory =
            idleTimerFactory ??
            ((delay, callback) => _DartVoiceIdleTimer(delay, callback)) {
@@ -1234,8 +1262,9 @@ class VoiceService {
   static const String _serverSttTokenName = 'server_stt_token';
   String _serverTokenCache = '';
   Future<String?> serverSttToken() async {
-    final t = await (debugServerSttTokenLoader?.call() ??
-        _secure.readAppSecret(_serverSttTokenName));
+    final t =
+        await (debugServerSttTokenLoader?.call() ??
+            _secure.readAppSecret(_serverSttTokenName));
     _serverTokenCache = t ?? '';
     return t;
   }
@@ -1686,6 +1715,7 @@ class VoiceService {
     );
     final cancellation = Completer<void>();
     _readCancelled = cancellation;
+    final speed = _readPlaybackSpeed = _replyPlaybackSpeed.value;
     final epoch = _readAloudSession.begin(
       messageKey: messageKey,
       revision: _readRevision(revision),
@@ -1699,7 +1729,7 @@ class VoiceService {
     );
 
     late final Future<void> task;
-    task = _driveReadAloud(epoch, cancellation).whenComplete(() {
+    task = _driveReadAloud(epoch, cancellation, speed).whenComplete(() {
       if (identical(_readTask, task)) _readTask = null;
       _syncSpeaking();
       _scheduleHeavyModelIdleRelease();
@@ -1714,6 +1744,7 @@ class VoiceService {
     final cancellation = Completer<void>();
     _completeReadCancellation();
     _readCancelled = cancellation;
+    final speed = _readPlaybackSpeed;
     final epoch = _readAloudSession.resume();
     _syncSpeaking();
     debugPrint(
@@ -1722,7 +1753,7 @@ class VoiceService {
       '${_readAloudSession.snapshot.chunks.length}',
     );
     late final Future<void> task;
-    task = _driveReadAloud(epoch, cancellation).whenComplete(() {
+    task = _driveReadAloud(epoch, cancellation, speed).whenComplete(() {
       if (identical(_readTask, task)) _readTask = null;
       _syncSpeaking();
       _scheduleHeavyModelIdleRelease();
@@ -1804,7 +1835,19 @@ class VoiceService {
     return result;
   }
 
-  Future<void> _driveReadAloud(int epoch, Completer<void> cancellation) async {
+  static Future<void> _speakReply(
+    TtsEngine engine,
+    String text,
+    ReplyPlaybackSpeed speed,
+  ) => engine is RateAwareTtsEngine
+      ? engine.speak(text, playbackSpeed: speed)
+      : engine.speak(text);
+
+  Future<void> _driveReadAloud(
+    int epoch,
+    Completer<void> cancellation,
+    ReplyPlaybackSpeed speed,
+  ) async {
     try {
       final stopResult = await _awaitReadOrCancel(
         _readStopBarrier,
@@ -1860,8 +1903,13 @@ class VoiceService {
         final timeout = Duration(
           milliseconds: (chunk.text.length * 120).clamp(20000, 120000).toInt(),
         );
+        if (!_readAloudSession.isCurrent(epoch)) return;
         final speechResult = await _awaitReadOrCancel(
-          engine.speak(chunk.text).timeout(timeout),
+          _speakReply(
+            engine,
+            chunk.text,
+            speed,
+          ).timeout(replyPlaybackWatchdog(timeout, speed)),
           cancellation,
         );
         if (speechResult.cancelled || !_readAloudSession.isCurrent(epoch)) {
@@ -1953,6 +2001,7 @@ class VoiceService {
   int _speechGeneration = 0;
   int _conversationSpeechLeaseSequence = 0;
   VoiceConversationSpeechLease? _activeConversationSpeechLease;
+  ReplyPlaybackSpeed? _conversationReplySpeed;
   final List<Completer<void>> _drainWaiters = [];
   Object? _speechFailure;
   StackTrace? _speechFailureStackTrace;
@@ -2011,6 +2060,7 @@ class VoiceService {
       ++_conversationSpeechLeaseSequence,
     );
     _activeConversationSpeechLease = lease;
+    _conversationReplySpeed = null;
     return lease;
   }
 
@@ -2020,6 +2070,7 @@ class VoiceService {
   bool endConversationSpeechLease(VoiceConversationSpeechLease lease) {
     if (!identical(_activeConversationSpeechLease, lease)) return false;
     _activeConversationSpeechLease = null;
+    _conversationReplySpeed = null;
     _speechQueue.removeWhere(
       (item) => identical(item.conversationLease, lease),
     );
@@ -2031,6 +2082,19 @@ class VoiceService {
   @visibleForTesting
   bool ownsConversationSpeechLease(VoiceConversationSpeechLease lease) =>
       identical(_activeConversationSpeechLease, lease);
+
+  /// Keep the same rate across native streaming, buffered fallback and
+  /// subsequent fragments of the current reply.
+  ReplyPlaybackSpeed captureConversationReplyPlaybackSpeed() {
+    if (_activeConversationSpeechLease == null) {
+      return _replyPlaybackSpeed.value;
+    }
+    return _conversationReplySpeed ??= _replyPlaybackSpeed.value;
+  }
+
+  void resetConversationReplyPlaybackSpeed(VoiceConversationSpeechLease lease) {
+    if (ownsConversationSpeechLease(lease)) _conversationReplySpeed = null;
+  }
 
   /// Encola exclusivamente si [lease] sigue perteneciendo a la conversación
   /// visible. La comprobación y la inserción son síncronas entre sí.
@@ -2098,6 +2162,11 @@ class VoiceService {
         generation: _speechGeneration,
         strictServerRoute: !local && nativeVoiceActive,
         responseEngine: effectiveConversationTtsEngine,
+        playbackSpeed: local
+            ? ReplyPlaybackSpeed.normal
+            : conversationLease == null
+            ? _replyPlaybackSpeed.value
+            : captureConversationReplyPlaybackSpeed(),
         conversationLease: conversationLease,
       ),
     );
@@ -2162,6 +2231,7 @@ class VoiceService {
         ) &&
         _speechQueue.first.strictServerRoute == first.strictServerRoute &&
         _speechQueue.first.responseEngine == first.responseEngine &&
+        _speechQueue.first.playbackSpeed == first.playbackSpeed &&
         buf.length + 1 + _speechQueue.first.text.length <= _maxChunkChars) {
       buf.write(' ');
       buf.write(_speechQueue.removeAt(0).text);
@@ -2172,6 +2242,7 @@ class VoiceService {
       generation: first.generation,
       strictServerRoute: first.strictServerRoute,
       responseEngine: first.responseEngine,
+      playbackSpeed: first.playbackSpeed,
       conversationLease: first.conversationLease,
     );
   }
@@ -2229,9 +2300,14 @@ class VoiceService {
             // del agente NUNCA se registra.
             '${item.local ? ' text="$t"' : ''}',
           );
-          await engine
-              .speak(t)
-              .timeout(item.local ? _localSpeechTimeout : _responseTimeout(t));
+          await _speakReply(engine, t, item.playbackSpeed).timeout(
+            item.local
+                ? _localSpeechTimeout
+                : replyPlaybackWatchdog(
+                    _responseTimeout(t),
+                    item.playbackSpeed,
+                  ),
+          );
           debugPrint('[hermes-voice] phrase finished');
         } on TimeoutException {
           // El motor se colgó (p.ej. el servicio TextToSpeech de Android se
@@ -2254,7 +2330,9 @@ class VoiceService {
             await sys.dispose();
             return;
           }
-          await sys.speak(t).timeout(_responseTimeout(t));
+          await _speakReply(sys, t, item.playbackSpeed).timeout(
+            replyPlaybackWatchdog(_responseTimeout(t), item.playbackSpeed),
+          );
           debugPrint('[hermes-voice] fallback OK');
         } on TimeoutException {
           await _resetTtsEngine(local: true);
@@ -2707,7 +2785,10 @@ class VoiceService {
       final available = await engine.available();
       if (!_pendingServerStt.contains(engine)) {
         await engine.dispose();
-        return const SttCheck(SttStatus.needsServerConfig, SttEngineKind.server);
+        return const SttCheck(
+          SttStatus.needsServerConfig,
+          SttEngineKind.server,
+        );
       }
       if (!available) {
         // Distingue "sin micro" (servidor OK) de "servidor no responde".
@@ -2870,7 +2951,9 @@ class VoiceService {
         !_sttNativeVoice &&
         (_sttKind == SttEngineKind.sherpaLive ||
             _sttKind == SttEngineKind.whisper)) {
-      debugPrint('[voice-stab] cancelDictation: stopping capture while keeping the model loaded');
+      debugPrint(
+        '[voice-stab] cancelDictation: stopping capture while keeping the model loaded',
+      );
       try {
         await engine.stop();
       } catch (_) {
@@ -3052,6 +3135,7 @@ class VoiceService {
     _readAloudSession.dispose();
     voiceConsent.dispose();
     bargeInEnabled.dispose();
+    _replyPlaybackSpeed.dispose();
     speaking.dispose();
     micLevel.dispose();
     microphoneCapturing.dispose();

@@ -210,6 +210,13 @@ class MainActivity : FlutterFragmentActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "getSdkInt" -> result.success(Build.VERSION.SDK_INT)
+                "getTtsDefaultRate" -> result.success(
+                    Settings.Secure.getInt(
+                        contentResolver,
+                        Settings.Secure.TTS_DEFAULT_RATE,
+                        100,
+                    ),
+                )
                 "getInstallerPackage" -> {
                     val installer =
                         try {

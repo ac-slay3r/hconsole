@@ -56,6 +56,7 @@ class VoiceStage extends StatelessWidget {
   final VoiceStageLabels labels;
   final HermesBlobatarFaceVisual faceVisual;
   final ValueListenable<double>? micLevel;
+  final Widget? playbackSpeedControl;
   final VoidCallback? onFinishListening;
   final VoidCallback? onPause;
   final VoidCallback? onResume;
@@ -71,6 +72,7 @@ class VoiceStage extends StatelessWidget {
     required this.labels,
     required this.faceVisual,
     this.micLevel,
+    this.playbackSpeedControl,
     this.onFinishListening,
     this.onPause,
     this.onResume,
@@ -212,6 +214,7 @@ class VoiceStage extends StatelessWidget {
   }
 
   bool get _hasInlineActions =>
+      playbackSpeedControl != null ||
       (state == VoiceStageState.listening && onFinishListening != null) ||
       ((state == VoiceStageState.paused || state == VoiceStageState.waiting) &&
           onResume != null) ||
@@ -293,6 +296,14 @@ class VoiceStage extends StatelessWidget {
           onPressed: onPause!,
           tone: _VoiceActionTone.secondary,
           accent: accent,
+        ),
+      );
+    }
+    if (playbackSpeedControl case final control?) {
+      actions.add(
+        KeyedSubtree(
+          key: const ValueKey('voice-stage-playback-speed'),
+          child: control,
         ),
       );
     }

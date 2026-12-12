@@ -1064,6 +1064,9 @@ class LocalVoiceConversationController extends ChangeNotifier
           _invalidateNarrationPlayback(invalidateOperation: false);
         }
         narration.reset();
+        if (_conversationSpeechLease case final lease?) {
+          voice.resetConversationReplyPlaybackSpeed(lease);
+        }
         _cancelNativeSpeechFeed();
         _nativeSpeechStreamSentRawLength = 0;
         _nativeSpeechStreamSentCursor = 0;

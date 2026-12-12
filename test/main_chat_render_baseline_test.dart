@@ -23,6 +23,7 @@ import 'package:hermes_android/core/services/ssh_manager.dart';
 import 'package:hermes_android/core/services/ssh_session_service.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
+import 'package:hermes_android/core/services/voice/reply_playback_speed.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/core/widgets/markdown_table.dart';
 import 'package:hermes_android/main.dart';
@@ -255,7 +256,7 @@ void main() {
     });
   });
 
-  Future<void> pumpChat(
+  Future<NotificationService> pumpChat(
     WidgetTester tester, {
     ApiClient? api,
     bool withDesktop = true,
@@ -273,7 +274,8 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     final connectionManager = await ConnectionManager.create(prefs);
     final secureStorage = SecureStorage();
-    final activeChats = ActiveChatService();
+    final notifications = NotificationService(prefs);
+    final activeChats = ActiveChatService(notifications: notifications);
     final connection = _connection();
     final gateway = withDesktop ? _IdleGateway() : null;
     final chat = activeChats.attach(
@@ -303,7 +305,7 @@ void main() {
         sshSessions: SshSessionService(
           SshManager(secureStorage, connectionManager),
         ),
-        notifications: NotificationService(prefs),
+        notifications: notifications,
         activeChats: activeChats,
       ),
     );
@@ -324,12 +326,122 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pump(const Duration(seconds: 1));
+    return notifications;
   }
 
   Future<void> unmount(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
   }
+
+  Future<void> settleRoute(WidgetTester tester) async {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+  }
+
+  testWidgets('playback speed picker preserves foreground chat ownership', (
+    tester,
+  ) async {
+    final notifications = await pumpChat(tester);
+    const sessionId = 'sess-md-baseline';
+    expect(notifications.visibleSessionId, sessionId);
+    final control = find.byKey(const ValueKey('reply-playback-speed-button'));
+    final options = find.byKey(const ValueKey('reply-playback-speed-options'));
+    final navigator = Navigator.of(tester.element(find.byType(ChatScreen)));
+    await tester.ensureVisible(control);
+    await settleRoute(tester);
+    await tester.tap(control.hitTestable());
+    await settleRoute(tester);
+    expect(options.hitTestable(), findsOneWidget);
+    expect(notifications.visibleSessionId, sessionId);
+    await tester.binding.handlePopRoute();
+    await settleRoute(tester);
+    expect(options, findsNothing);
+    expect(notifications.visibleSessionId, sessionId);
+    expect(
+      find.descendant(of: control, matching: find.text('1×')),
+      findsOneWidget,
+    );
+
+    await tester.tap(control.hitTestable());
+    await settleRoute(tester);
+    expect(options.hitTestable(), findsOneWidget);
+    expect(notifications.visibleSessionId, sessionId);
+    final choice = find.descendant(of: options, matching: find.text('1.5×'));
+    await tester.tap(choice.hitTestable());
+    await settleRoute(tester);
+    expect(options, findsNothing);
+    expect(notifications.visibleSessionId, sessionId);
+    expect(
+      find.descendant(of: control, matching: find.text('1.5×')),
+      findsOneWidget,
+    );
+
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Another page')),
+        ),
+      ),
+    );
+    await settleRoute(tester);
+    expect(find.text('Another page').hitTestable(), findsOneWidget);
+    expect(notifications.visibleSessionId, isNull);
+    navigator.pop();
+    await settleRoute(tester);
+    expect(notifications.visibleSessionId, sessionId);
+    await unmount(tester);
+  });
+
+  testWidgets('a page pushed over the open speed picker takes ownership', (
+    tester,
+  ) async {
+    final notifications = await pumpChat(tester);
+    const sessionId = 'sess-md-baseline';
+    final control = find.byKey(const ValueKey('reply-playback-speed-button'));
+    final options = find.byKey(const ValueKey('reply-playback-speed-options'));
+    final navigator = Navigator.of(tester.element(find.byType(ChatScreen)));
+    await tester.ensureVisible(control);
+    await settleRoute(tester);
+    await tester.tap(control.hitTestable());
+    await settleRoute(tester);
+    expect(options.hitTestable(), findsOneWidget);
+    expect(notifications.visibleSessionId, sessionId);
+    final picker = ModalRoute.of<ReplyPlaybackSpeed>(tester.element(options))!;
+
+    Future<void> coverPicker() async {
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('Another page')),
+          ),
+        ),
+      );
+      await settleRoute(tester);
+      expect(find.text('Another page').hitTestable(), findsOneWidget);
+      expect(notifications.visibleSessionId, isNull);
+    }
+
+    await coverPicker();
+    navigator.pop();
+    await settleRoute(tester);
+    expect(options.hitTestable(), findsOneWidget);
+    expect(notifications.visibleSessionId, sessionId);
+
+    await coverPicker();
+    navigator.removeRoute(picker, ReplyPlaybackSpeed.doubleSpeed);
+    await settleRoute(tester);
+    expect(notifications.visibleSessionId, isNull);
+    navigator.pop();
+    await settleRoute(tester);
+    expect(options, findsNothing);
+    expect(notifications.visibleSessionId, sessionId);
+    expect(
+      find.descendant(of: control, matching: find.text('1×')),
+      findsOneWidget,
+    );
+    await unmount(tester);
+  });
 
   HermesThemeColors colorsOf(WidgetTester tester) =>
       Theme.of(tester.element(find.byType(ChatScreen))).hermes;
@@ -502,6 +614,12 @@ void main() {
     );
     // Fixture messages (including the Spanish Markdown) are not UI copy.
     expect(_spanContaining(tester, 'Resumen del despliegue'), isNotNull);
+    final speed = find.byKey(const ValueKey('reply-playback-speed-button'));
+    expect(speed.hitTestable(), findsOneWidget);
+    expect(
+      find.descendant(of: speed, matching: find.text('1×')),
+      findsOneWidget,
+    );
     await expectLater(
       chat,
       matchesGoldenFile('goldens/main_chat_baseline.png'),

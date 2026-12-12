@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart'
+    show MethodCall, MethodChannel, PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
 import 'package:hermes_android/core/services/voice/hermes_pcm_stream.dart';
 import 'package:hermes_android/core/services/voice/hermes_speech_stream.dart';
+import 'package:hermes_android/core/services/voice/reply_playback_speed.dart';
 import 'package:hermes_android/core/services/voice/voice_latency_trace.dart';
 
 class _FakeSpeechSocket implements HermesSpeechSocket {
@@ -227,6 +229,108 @@ Future<void> _waitFor(bool Function() predicate) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final (name, speed, rejectRate) in const [
+    (
+      'default playback speed leaves the configure payload unchanged',
+      null,
+      false,
+    ),
+    (
+      'playback speed is local to the generation-scoped configure call',
+      ReplyPlaybackSpeed.oneHalf,
+      false,
+    ),
+    (
+      'rejected playback speed falls back before PCM reaches Android',
+      ReplyPlaybackSpeed.oneHalf,
+      true,
+    ),
+  ]) {
+    test(name, () async {
+      const channel = MethodChannel('test/hermes_speech_playback_speed');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        if (call.method == 'configure' && rejectRate) {
+          throw PlatformException(code: 'pcm_configure_failed');
+        }
+        if (call.method == 'write') {
+          return {'acceptedBytes': 2, 'mayHavePlayed': true};
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final socket = _FakeSpeechSocket();
+      final client = HermesSpeechStreamClient(
+        dashboardBaseUrl: 'https://hermes.example',
+        auth: () async => const DashboardWebSocketAuth(
+          queryName: 'ticket',
+          credential: 'single-use-ticket',
+        ),
+        sinkFactory: () => MethodChannelHermesPcmStreamSink(
+          channel: channel,
+          generation: 4200,
+        ),
+        connector: (uri, headers) {
+          expect(uri.queryParameters, {'ticket': 'single-use-ticket'});
+          expect(headers, isEmpty);
+          return socket;
+        },
+      );
+      final session = speed == null
+          ? await client.open()
+          : await client.open(playbackSpeed: speed);
+      addTearDown(session.cancel);
+      await session.append('Hello');
+      socket.controller.add(
+        jsonEncode({'type': 'start', 'sample_rate': 24000, 'channels': 1}),
+      );
+      await socket.emit(Uint8List.fromList([1, 0]));
+
+      expect(calls.first.method, 'configure');
+      expect(calls.first.arguments, {
+        'generation': 4200,
+        'sample_rate': 24000,
+        'channels': 1,
+        if (speed != null) 'playback_speed': 1.5,
+      });
+      if (rejectRate) {
+        expect(await session.done, HermesSpeechStreamOutcome.fallback);
+        expect(await session.firstPcmAccepted, isFalse);
+        expect(calls.map((call) => call.method), ['configure', 'stop']);
+        expect(socket.sent, [
+          {'text': 'Hello'},
+        ]);
+      } else {
+        expect(await session.firstPcmAccepted, isTrue);
+        await session.pause();
+        await session.resume();
+        final done = session.finish();
+        await socket.emit(jsonEncode({'type': 'end'}));
+        expect(await done, HermesSpeechStreamOutcome.played);
+        expect(calls.map((call) => call.method), [
+          'configure',
+          'write',
+          'pause',
+          'resume',
+          'finish',
+        ]);
+        for (final call in calls.skip(1)) {
+          final args = call.arguments as Map;
+          expect(args['generation'], 4200);
+          expect(args, isNot(contains('playback_speed')));
+        }
+        expect(socket.sent, [
+          {'text': 'Hello'},
+          {'done': true},
+        ]);
+      }
+    });
+  }
 
   test('first PCM is written before end and finish drains once', () async {
     final socket = _FakeSpeechSocket();

@@ -29,6 +29,7 @@ import '../widgets/general_dock_shell.dart';
 import '../widgets/hermes_ui.dart';
 import '../widgets/hermes_app_bar.dart';
 import '../widgets/hermes_premium_ui.dart';
+import '../widgets/reply_playback_speed_control.dart';
 import '../widgets/server_voice_control_surface.dart';
 import '../widgets/voice_disclosure_dialog.dart';
 
@@ -3012,6 +3013,12 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                                 disabled: const {},
                                 onChanged: _selectTtsChoice,
                               ),
+                              if (_voice case final voice?)
+                                ReplyPlaybackSpeedControl(
+                                  speed: voice.replyPlaybackSpeed,
+                                  onChanged: voice.setReplyPlaybackSpeed,
+                                  asSettingsRow: true,
+                                ),
                               if (_s.ttsEngine == TtsEngineKind.onnx) ...[
                                 _disclaimer(colors, s.voiceNeuralDisclaimer),
                                 _onnxVoiceManager(colors, s),

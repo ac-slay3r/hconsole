@@ -18,6 +18,8 @@ import 'tokens.dart';
 ///   is given, centred otherwise.
 /// * Scrim; tap-out dismisses when [barrierDismissible].
 /// * IME and safe-area aware; scrollables inside clamp (no bounce).
+/// * With [onCoveringPageChanged], uses a popup instead of a page route and
+///   reports when a real page covers the popup or returns to it.
 Future<T?> showHermesSurface<T>({
   required BuildContext context,
   required WidgetBuilder builder,
@@ -29,6 +31,7 @@ Future<T?> showHermesSurface<T>({
   bool useRootNavigator = false,
   GlobalKey? anchorKey,
   Rect? originRect,
+  ValueChanged<bool>? onCoveringPageChanged,
 }) {
   assert(maxWidth > 0);
   assert(maxHeightFactor > 0 && maxHeightFactor <= 1);
@@ -41,20 +44,84 @@ Future<T?> showHermesSurface<T>({
       origin = box.localToGlobal(Offset.zero) & box.size;
     }
   }
-  return Navigator.of(context, rootNavigator: useRootNavigator).push<T>(
-    _HermesSurfaceRoute<T>(
-      builder: builder,
-      focusScopeNode: focusScopeNode,
-      surfaceKey: surfaceKey,
-      maxWidth: maxWidth,
-      maxHeightFactor: maxHeightFactor,
-      barrierDismissible: barrierDismissible,
-      systemDismissible: systemDismissible,
-      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-      reduceMotion: reduceMotion,
-      origin: origin,
+  final barrierLabel = MaterialLocalizations.of(
+    context,
+  ).modalBarrierDismissLabel;
+  final barrierColor = Colors.black.withValues(alpha: 0.5);
+  final duration = reduceMotion
+      ? Duration.zero
+      : const Duration(milliseconds: 200);
+  final reverseDuration = reduceMotion
+      ? Duration.zero
+      : const Duration(milliseconds: 150);
+  Widget page(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) => PopScope(
+    canPop: systemDismissible,
+    child: FocusScope(
+      node: focusScopeNode,
+      child: HermesModalScrollScope(
+        child: _HermesSurfaceFrame(
+          surfaceKey: surfaceKey,
+          maxWidth: maxWidth,
+          maxHeightFactor: maxHeightFactor,
+          reduceMotion: reduceMotion,
+          origin: origin,
+          child: Builder(builder: builder),
+        ),
+      ),
     ),
   );
+
+  Widget transitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (reduceMotion) return child;
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return FadeTransition(
+      opacity: curved,
+      child: ScaleTransition(
+        scale: Tween<double>(
+          begin: origin == null ? 0.97 : 0.92,
+          end: 1,
+        ).animate(curved),
+        child: child,
+      ),
+    );
+  }
+
+  final route = onCoveringPageChanged == null
+      ? _HermesSurfaceRoute<T>(
+          focusScopeNode: focusScopeNode,
+          pageBuilder: page,
+          transitionsBuilder: transitions,
+          barrierDismissible: barrierDismissible,
+          barrierLabel: barrierLabel,
+          barrierColor: barrierColor,
+          transitionDuration: duration,
+          reverseTransitionDuration: reverseDuration,
+        )
+      : _HermesPopupSurfaceRoute<T>(
+          focusScopeNode: focusScopeNode,
+          pageBuilder: page,
+          transitionBuilder: transitions,
+          barrierDismissible: barrierDismissible,
+          barrierLabel: barrierLabel,
+          barrierColor: barrierColor,
+          transitionDuration: duration,
+          reverseTransitionDuration: reverseDuration,
+          onCoveringPageChanged: onCoveringPageChanged,
+        );
+  return Navigator.of(context, rootNavigator: useRootNavigator).push<T>(route);
 }
 
 /// Global rect of the widget that owns [context] (for anchored surfaces).
@@ -64,77 +131,82 @@ Rect? hermesOriginOf(BuildContext context) {
   return box.localToGlobal(Offset.zero) & box.size;
 }
 
-class _HermesSurfaceRoute<T> extends PageRouteBuilder<T> {
+class _HermesSurfaceRoute<T> extends PageRouteBuilder<T>
+    with _HermesSurfaceFocus<T> {
   _HermesSurfaceRoute({
-    required WidgetBuilder builder,
-    required FocusScopeNode focusScopeNode,
-    required Key surfaceKey,
-    required double maxWidth,
-    required double maxHeightFactor,
+    required this.focusScopeNode,
+    required super.pageBuilder,
+    required super.transitionsBuilder,
     required super.barrierDismissible,
-    required bool systemDismissible,
-    required String barrierLabel,
-    required bool reduceMotion,
-    required Rect? origin,
-  }) : _focusScopeNode = focusScopeNode,
-       super(
-         opaque: false,
-         barrierColor: Colors.black.withValues(alpha: 0.5),
-         barrierLabel: barrierLabel,
-         maintainState: true,
-         transitionDuration: reduceMotion
-             ? Duration.zero
-             : const Duration(milliseconds: 200),
-         reverseTransitionDuration: reduceMotion
-             ? Duration.zero
-             : const Duration(milliseconds: 150),
-         pageBuilder: (context, animation, secondaryAnimation) => PopScope(
-           canPop: systemDismissible,
-           child: FocusScope(
-             node: focusScopeNode,
-             child: HermesModalScrollScope(
-               child: _HermesSurfaceFrame(
-                 surfaceKey: surfaceKey,
-                 maxWidth: maxWidth,
-                 maxHeightFactor: maxHeightFactor,
-                 reduceMotion: reduceMotion,
-                 origin: origin,
-                 child: Builder(builder: builder),
-               ),
-             ),
-           ),
-         ),
-         transitionsBuilder: (context, animation, secondaryAnimation, child) {
-           if (reduceMotion) return child;
-           final curved = CurvedAnimation(
-             parent: animation,
-             curve: Curves.easeOutCubic,
-             reverseCurve: Curves.easeInCubic,
-           );
-           return FadeTransition(
-             opacity: curved,
-             child: ScaleTransition(
-               scale: Tween<double>(
-                 begin: origin == null ? 0.97 : 0.92,
-                 end: 1,
-               ).animate(curved),
-               child: child,
-             ),
-           );
-         },
-       );
+    required super.barrierLabel,
+    required super.barrierColor,
+    required super.transitionDuration,
+    required super.reverseTransitionDuration,
+  }) : super(opaque: false, maintainState: true);
 
-  final FocusScopeNode _focusScopeNode;
+  @override
+  final FocusScopeNode focusScopeNode;
+}
+
+class _HermesPopupSurfaceRoute<T> extends RawDialogRoute<T>
+    with _HermesSurfaceFocus<T> {
+  _HermesPopupSurfaceRoute({
+    required this.focusScopeNode,
+    required super.pageBuilder,
+    required super.transitionBuilder,
+    required super.barrierDismissible,
+    required super.barrierLabel,
+    required super.barrierColor,
+    required super.transitionDuration,
+    required this.reverseTransitionDuration,
+    required this.onCoveringPageChanged,
+  });
+
+  final ValueChanged<bool> onCoveringPageChanged;
+  bool _coveredByPage = false;
+
+  @override
+  final FocusScopeNode focusScopeNode;
+  @override
+  final Duration reverseTransitionDuration;
+
+  @override
+  void didChangeNext(Route<dynamic>? nextRoute) {
+    super.didChangeNext(nextRoute);
+    // Page-only observers cannot see a push from a popup.
+    if (nextRoute is PageRoute && !_coveredByPage) {
+      _coveredByPage = true;
+      onCoveringPageChanged(true);
+    } else if (nextRoute == null && isCurrent) {
+      _returnToPopup();
+    }
+  }
+
+  @override
+  void didPopNext(Route<dynamic> nextRoute) {
+    super.didPopNext(nextRoute);
+    _returnToPopup();
+  }
+
+  void _returnToPopup() {
+    if (!_coveredByPage) return;
+    _coveredByPage = false;
+    onCoveringPageChanged(false);
+  }
+}
+
+mixin _HermesSurfaceFocus<T> on ModalRoute<T> {
+  FocusScopeNode get focusScopeNode;
 
   @override
   bool didPop(T? result) {
-    _focusScopeNode.unfocus(disposition: UnfocusDisposition.scope);
+    focusScopeNode.unfocus(disposition: UnfocusDisposition.scope);
     return super.didPop(result);
   }
 
   @override
   void dispose() {
-    _focusScopeNode.dispose();
+    focusScopeNode.dispose();
     super.dispose();
   }
 }
@@ -369,12 +441,14 @@ Future<T?> showHermesOptions<T>({
   int searchThreshold = 8,
   double maxWidth = 420,
   bool Function(T a, T b)? equals,
+  ValueChanged<bool>? onCoveringPageChanged,
 }) => showHermesSurface<T>(
   context: context,
   surfaceKey: surfaceKey,
   anchorKey: anchorKey,
   originRect: originRect,
   maxWidth: maxWidth,
+  onCoveringPageChanged: onCoveringPageChanged,
   builder: (context) => HermesOptionList<T>(
     options: options,
     selected: selected,
