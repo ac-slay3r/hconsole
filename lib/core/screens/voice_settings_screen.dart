@@ -11,6 +11,7 @@ import '../config/flavor.dart';
 import '../widgets/hermes_notice.dart';
 import 'instance_edit_screen.dart';
 import 'local_voice_clone_screen.dart';
+import 'local_voice_profiles_screen.dart';
 import '../services/connection_manager.dart';
 import '../services/voice/conversation/native_voice.dart';
 import '../services/voice/hermes_speech_stream.dart';
@@ -1722,6 +1723,22 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
       title: s.localCloneMyVoices,
       subtitle: s.localCloneScope,
       children: [
+        HermesSecondaryButton(
+          label: s.localVoiceProfilesTitle,
+          icon: Icons.tune_rounded,
+          onTap: () {
+            if (ModalRoute.of(context)?.isCurrent != true) return;
+            unawaited(
+              Navigator.of(context).push<void>(
+                MaterialPageRoute<void>(
+                  builder: (_) => LocalVoiceProfilesScreen(
+                    studio: voice.localVoiceProfiles,
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
         HermesSecondaryButton(
           label: s.localCloneTitle,
           icon: Icons.arrow_forward_rounded,

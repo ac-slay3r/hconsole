@@ -13,6 +13,7 @@ import '../secure_storage.dart';
 import 'conversation/native_voice.dart';
 import 'conversation/voice_consent_store.dart';
 import 'device_memory_profile.dart';
+import 'device_voice_profile_studio.dart';
 import 'hermes_speech_stream.dart';
 import 'stt_hermes_server.dart';
 import 'read_aloud_session.dart';
@@ -22,6 +23,10 @@ import 'local_voice_clone_model.dart';
 import 'local_voice_clone_sample.dart';
 import 'local_voice_clone_store.dart';
 import 'local_voice_clone_synth.dart';
+import 'local_voice_profile.dart';
+import 'local_voice_profile_audio.dart';
+import 'local_voice_profile_selection.dart';
+import 'local_voice_profile_store.dart';
 import 'speech_renderer.dart';
 import 'spoken_text.dart';
 import 'stt_engine.dart';
@@ -263,8 +268,16 @@ class VoiceService {
   bool _readStopInProgress = false;
   ReplyPlaybackSpeed _readPlaybackSpeed = ReplyPlaybackSpeed.normal;
   bool _readUsesLocalClone = false;
+  String? _readVoiceProfileId;
   TtsEngine? _readLocalClone;
+  @visibleForTesting
+  TtsEngine Function(String profileId)? debugVoiceProfileTtsFactory;
   final _cloneStore = LocalVoiceCloneStore();
+  late final _voiceProfileStore = LocalVoiceProfileStore(
+    rootProvider: _cloneStore.root,
+  );
+  late final _voiceProfileSelection = LocalVoiceProfileSelection(_prefs);
+  DeviceVoiceProfileStudio? _voiceProfileStudio;
   static const _cloneRemovalPendingKey = 'local_voice_clone_removal_pending';
   // SharedPreferences changes its local cache before the platform responds,
   // including on false and on throw. Publish only acknowledged mutations.
@@ -273,7 +286,8 @@ class VoiceService {
   late bool _cloneRemovalPending =
       _prefs.getBool(_cloneRemovalPendingKey) == true;
   bool get localCloneSelectedForReadAloud =>
-      _cloneSelected || _cloneRemovalPending;
+      _voiceProfileSelection.id != null || _legacyLocalCloneSelected;
+  bool get _legacyLocalCloneSelected => _cloneSelected || _cloneRemovalPending;
   LocalVoiceCloneModel? _cloneModel;
   LocalVoiceCloneController? _localVoiceClone;
   LocalClonePlaybackEngine? _clonePreview;
@@ -440,6 +454,51 @@ class VoiceService {
   LocalVoiceCloneController get localVoiceClone =>
       _localVoiceClone ??= _createLocalVoiceCloneController();
 
+  VoiceProfileStudio get localVoiceProfiles =>
+      _voiceProfileStudio ??= DeviceVoiceProfileStudio(
+        store: _voiceProfileStore,
+        selection: _voiceProfileSelection,
+        checkModel: () async => (await _localCloneModel()).installed,
+        readLegacyReference: _cloneStore.loadReference,
+        prepareAudio: _prepareVoiceProfileAudio,
+        canOwnAudio: _canOwnVoiceProfileAudio,
+        synthesize: _synthesizeVoiceProfile,
+        playPreview: (engine) => previewTts(engine, 'Local preview'),
+      );
+
+  bool _canOwnVoiceProfileAudio() =>
+      !_disposed &&
+      !_voiceConversationActive &&
+      !microphoneCapturing.value &&
+      !(_localVoiceClone?.isRecording ?? false);
+
+  Future<void> _prepareVoiceProfileAudio() async {
+    if (!_canOwnVoiceProfileAudio()) {
+      throw StateError('Voice profile audio is unavailable.');
+    }
+    await _stopLocalClonePreview();
+    await stopAndDiscardReadAloud();
+    await _readStopBarrier;
+    if (!_canOwnVoiceProfileAudio()) {
+      throw StateError('Voice profile audio is unavailable.');
+    }
+  }
+
+  Future<Uint8List> _synthesizeVoiceProfile(
+    LocalVoiceCloneSynth synth,
+    Uint8List reference,
+    String text,
+    bool Function() valid,
+  ) async {
+    final model = await (await _localCloneModel()).requireInstalled();
+    if (!valid()) throw const LocalVoiceCloneSynthesisCancelled();
+    return synth.synthesize(
+      modelDirectory: model,
+      referenceWav: reference,
+      text: text,
+    );
+  }
+
   Future<LocalVoiceCloneModel> _localCloneModel() async {
     final existing = _cloneModel;
     if (existing != null) return existing;
@@ -455,9 +514,12 @@ class VoiceService {
       downloadModel: (progress) async =>
           (await _localCloneModel()).install(onProgress: progress),
       checkSavedVoice: () async =>
-          localCloneSelectedForReadAloud ||
+          _legacyLocalCloneSelected ||
           await _cloneStore.loadReference() != null,
-      isVoiceSelected: () => _cloneSelected && !_cloneRemovalPending,
+      isVoiceSelected: () =>
+          _voiceProfileSelection.id == null &&
+          _cloneSelected &&
+          !_cloneRemovalPending,
       isRemovalPending: () => _cloneRemovalPending,
       saveVoice: (reference) async {
         if (_cloneRemovalPending) {
@@ -472,6 +534,8 @@ class VoiceService {
           }
           _cloneSelected = true;
         }
+        await _voiceProfileSelection.restore();
+        await stopAndDiscardReadAloud();
       },
       deleteVoice: () async {
         await stopAndDiscardReadAloud();
@@ -479,7 +543,7 @@ class VoiceService {
         // A durable guard keeps manual playback local across restarts if
         // either persistence operation fails. Do not consume the clip until
         // clearing its selection has been acknowledged.
-        if (localCloneSelectedForReadAloud) {
+        if (_legacyLocalCloneSelected) {
           if (!_cloneRemovalPending) {
             if (!await _prefs.setBool(_cloneRemovalPendingKey, true)) {
               throw StateError('Could not begin removing the on-device voice');
@@ -500,14 +564,17 @@ class VoiceService {
         }
       },
       prepareRecording: () async {
-        if (_voiceConversationActive || microphoneCapturing.value) {
+        if (_voiceConversationActive ||
+            microphoneCapturing.value ||
+            (_voiceProfileStudio?.captureOwned ?? false)) {
           throw StateError('Stop the current microphone session first');
         }
         await stopAndDiscardReadAloud();
         await _readStopBarrier;
         if (_disposed ||
             _voiceConversationActive ||
-            microphoneCapturing.value) {
+            microphoneCapturing.value ||
+            (_voiceProfileStudio?.captureOwned ?? false)) {
           throw StateError('Microphone capture is unavailable');
         }
       },
@@ -522,8 +589,12 @@ class VoiceService {
     );
   }
 
-  LocalClonePlaybackEngine _localClonePlayback({Uint8List? previewReference}) {
+  LocalClonePlaybackEngine _localClonePlayback({
+    Uint8List? previewReference,
+    String? profileId,
+  }) {
     var reference = previewReference;
+    var tuning = const VoiceProfileTuning();
     return LocalClonePlaybackEngine(
       synthesize: (text, cancellation) async {
         final synth = LocalVoiceCloneSynth();
@@ -535,22 +606,35 @@ class VoiceService {
           }),
         );
         final model = await (await _localCloneModel()).requireInstalled();
+        if (reference == null && profileId != null) {
+          final profile = await _voiceProfileStore.getProfile(profileId);
+          tuning = profile.tuning;
+          reference = await _voiceProfileStore.loadReference(profileId);
+        }
         final sample = reference ??= await _cloneStore.loadReference();
         if (cancelled || _disposed) {
           throw const LocalVoiceCloneSynthesisCancelled();
         }
         if (sample == null) throw const LocalCloneReadAloudException();
-        return synth.synthesize(
+        final wav = await synth.synthesize(
           modelDirectory: model,
           referenceWav: sample,
           text: text,
         );
+        if (cancelled || _disposed) {
+          throw const LocalVoiceCloneSynthesisCancelled();
+        }
+        if (tuning.isNeutral) return wav;
+        return LocalVoiceProfileAudio.tune(wav, tuning);
       },
     );
   }
 
   Future<void> _previewLocalClone(Uint8List reference, String text) async {
-    if (_disposed || _voiceConversationActive || microphoneCapturing.value) {
+    if (_disposed ||
+        _voiceConversationActive ||
+        microphoneCapturing.value ||
+        (_voiceProfileStudio?.captureOwned ?? false)) {
       throw StateError('Local preview is unavailable');
     }
     final engine = _localClonePlayback(previewReference: reference);
@@ -561,7 +645,7 @@ class VoiceService {
       if (!identical(_clonePreview, engine) || _disposed) {
         throw const LocalVoiceCloneSynthesisCancelled();
       }
-      await previewTts(engine, text, timeout: const Duration(seconds: 150));
+      await previewTts(engine, text);
     } finally {
       if (identical(_clonePreview, engine)) _clonePreview = null;
       await engine.dispose();
@@ -1814,6 +1898,7 @@ class VoiceService {
         );
         return;
       }
+      if (_voiceProfileWriteInProgress) return;
       if (current.isResumable &&
           _settings.readAloudStopBehavior ==
               ReadAloudStopBehavior.pauseAndResume) {
@@ -1821,6 +1906,7 @@ class VoiceService {
         return;
       }
     }
+    if (_voiceProfileWriteInProgress) return;
     _startReadAloud(
       messageKey: messageKey,
       revision: revision,
@@ -1828,6 +1914,10 @@ class VoiceService {
       origin: ReadAloudOrigin.manual,
     );
   }
+
+  bool get _voiceProfileWriteInProgress =>
+      _voiceProfileSelection.changing ||
+      (_voiceProfileStudio?.changingPlayback ?? false);
 
   /// Auto-leer comparte exactamente el mismo propietario y gates que el botón.
   /// Un evento `done` repetido para la misma revisión no duplica la locución.
@@ -1878,6 +1968,9 @@ class VoiceService {
     final speed = _readPlaybackSpeed = _replyPlaybackSpeed.value;
     final useLocalClone = _readUsesLocalClone =
         origin == ReadAloudOrigin.manual && localCloneSelectedForReadAloud;
+    final voiceProfileId = _readVoiceProfileId = useLocalClone
+        ? _voiceProfileSelection.id
+        : null;
     final epoch = _readAloudSession.begin(
       messageKey: messageKey,
       revision: _readRevision(revision),
@@ -1892,8 +1985,14 @@ class VoiceService {
     );
 
     late final Future<void> task;
-    task = _driveReadAloud(epoch, cancellation, speed, useLocalClone)
-        .whenComplete(() {
+    task =
+        _driveReadAloud(
+          epoch,
+          cancellation,
+          speed,
+          useLocalClone,
+          voiceProfileId,
+        ).whenComplete(() {
           if (identical(_readTask, task)) _readTask = null;
           _syncSpeaking();
           _scheduleHeavyModelIdleRelease();
@@ -1911,8 +2010,12 @@ class VoiceService {
     final speed = _readPlaybackSpeed;
     // A chat tap can take over an automatic session without losing its cursor.
     // System controls keep the session's existing route.
-    if (useLocalCloneForTap) _readUsesLocalClone = true;
+    if (useLocalCloneForTap) {
+      _readUsesLocalClone = true;
+      _readVoiceProfileId = _voiceProfileSelection.id;
+    }
     final useLocalClone = _readUsesLocalClone;
+    final voiceProfileId = _readVoiceProfileId;
     final epoch = _readAloudSession.resume(
       origin: useLocalCloneForTap ? ReadAloudOrigin.manual : null,
     );
@@ -1923,8 +2026,14 @@ class VoiceService {
       '${_readAloudSession.snapshot.chunks.length}',
     );
     late final Future<void> task;
-    task = _driveReadAloud(epoch, cancellation, speed, useLocalClone)
-        .whenComplete(() {
+    task =
+        _driveReadAloud(
+          epoch,
+          cancellation,
+          speed,
+          useLocalClone,
+          voiceProfileId,
+        ).whenComplete(() {
           if (identical(_readTask, task)) _readTask = null;
           _syncSpeaking();
           _scheduleHeavyModelIdleRelease();
@@ -2018,6 +2127,7 @@ class VoiceService {
     Completer<void> cancellation,
     ReplyPlaybackSpeed speed,
     bool useLocalClone,
+    String? voiceProfileId,
   ) async {
     TtsEngine? ownedClone;
     try {
@@ -2053,8 +2163,12 @@ class VoiceService {
       }
       final TtsEngine engine;
       if (useLocalClone) {
-        final factory = debugLocalCloneTtsFactory ?? _localClonePlayback;
-        engine = ownedClone = _readLocalClone = factory();
+        engine = ownedClone = _readLocalClone =
+            (voiceProfileId == null
+                ? null
+                : debugVoiceProfileTtsFactory?.call(voiceProfileId)) ??
+            debugLocalCloneTtsFactory?.call() ??
+            _localClonePlayback(profileId: voiceProfileId);
       } else {
         final result = await _awaitReadOrCancel(_ttsEngine(), cancellation);
         if (result.cancelled || !_readAloudSession.isCurrent(epoch)) return;
@@ -2086,12 +2200,13 @@ class VoiceService {
                     .toInt(),
               );
         if (!_readAloudSession.isCurrent(epoch)) return;
+        final speech = _speakReply(engine, chunk.text, speed);
         final speechResult = await _awaitReadOrCancel(
-          _speakReply(
-            engine,
-            chunk.text,
-            speed,
-          ).timeout(replyPlaybackWatchdog(timeout, speed)),
+          // The local engine bounds preparation and measured WAV playback
+          // separately. A text-length deadline cannot cover both phases.
+          engine is LocalClonePlaybackEngine
+              ? speech
+              : speech.timeout(replyPlaybackWatchdog(timeout, speed)),
           cancellation,
         );
         if (speechResult.cancelled || !_readAloudSession.isCurrent(epoch)) {
@@ -2668,7 +2783,10 @@ class VoiceService {
     _activeTtsPreviews++;
     _syncSpeaking();
     try {
-      await engine.speak(text).timeout(timeout);
+      final speech = engine.speak(text);
+      await (engine is LocalClonePlaybackEngine
+          ? speech
+          : speech.timeout(timeout));
     } on TimeoutException {
       debugPrint('[hermes-voice] TTS test timed out');
       try {
@@ -3331,6 +3449,7 @@ class VoiceService {
       disposeTtsForVoiceExit(),
       disposeSttForVoiceExit(),
       if (_localVoiceClone case final clone?) clone.close(),
+      if (_voiceProfileStudio case final studio?) studio.close(),
     ]);
     _readAloudSession.dispose();
     voiceConsent.dispose();

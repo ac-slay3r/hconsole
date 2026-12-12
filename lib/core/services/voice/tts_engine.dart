@@ -18,6 +18,7 @@ import '../../utils/private_http_client.dart';
 
 import 'package:path_provider/path_provider.dart';
 
+import 'local_voice_profile_audio.dart';
 import 'neural_tts_worker.dart';
 import 'reply_playback_speed.dart';
 
@@ -113,12 +114,23 @@ Future<_TtsPlaybackOutcome> _playAndWait({
   required Future<void> Function() play,
   required Duration timeout,
   required ReplyPlaybackSpeed playbackSpeed,
+  bool timeoutIncludesStartup = false,
 }) async {
   if (!operations.isCurrent(operation)) return _TtsPlaybackOutcome.cancelled;
   final outcome = Completer<_TtsPlaybackOutcome>();
   Object? completionError;
   StackTrace? completionStack;
   Timer? safetyTimer;
+  final startupTimeout = timeoutIncludesStartup
+      ? Completer<_TtsPlaybackOutcome>()
+      : null;
+  void startWatchdog() {
+    safetyTimer = Timer(timeout, () {
+      startupTimeout?.complete(_TtsPlaybackOutcome.timedOut);
+      if (!outcome.isCompleted) outcome.complete(_TtsPlaybackOutcome.timedOut);
+    });
+  }
+
   late final StreamSubscription<void> subscription;
   subscription = playback.onComplete.listen(
     (_) {
@@ -133,6 +145,7 @@ Future<_TtsPlaybackOutcome> _playAndWait({
     },
   );
   try {
+    if (timeoutIncludesStartup) startWatchdog();
     Object? playError;
     StackTrace? playStack;
     final playSettled =
@@ -142,7 +155,10 @@ Future<_TtsPlaybackOutcome> _playAndWait({
             await (player as RateAwareTtsAudioPlayback).setPlaybackRate(
               playbackSpeed.multiplier,
             );
-            if (!operations.isCurrent(operation)) return;
+            if (!operations.isCurrent(operation) ||
+                startupTimeout?.isCompleted == true) {
+              return;
+            }
           }
           await play();
         }).then<bool>(
@@ -153,15 +169,16 @@ Future<_TtsPlaybackOutcome> _playAndWait({
             return true;
           },
         );
-    final cancelledWhileStarting = await Future.any<bool>([
-      playSettled.then((_) => false),
-      operation.cancelled.then((_) => true),
+    final startupOutcome = await Future.any<_TtsPlaybackOutcome?>([
+      playSettled.then((_) => null),
+      operation.cancelled.then((_) => _TtsPlaybackOutcome.cancelled),
+      if (startupTimeout != null) startupTimeout.future,
     ]);
-    if (cancelledWhileStarting) {
+    if (startupOutcome != null) {
       // El plugin puede terminar `play` más tarde; observar ese Future evita un
       // error asíncrono suelto, pero nunca vuelve a unirlo a esta operación.
       playSettled.ignore();
-      return _TtsPlaybackOutcome.cancelled;
+      return startupOutcome;
     }
     if (playError != null) {
       Error.throwWithStackTrace(playError!, playStack ?? StackTrace.current);
@@ -169,9 +186,7 @@ Future<_TtsPlaybackOutcome> _playAndWait({
     if (!operations.isCurrent(operation)) {
       return _TtsPlaybackOutcome.cancelled;
     }
-    safetyTimer = Timer(timeout, () {
-      if (!outcome.isCompleted) outcome.complete(_TtsPlaybackOutcome.timedOut);
-    });
+    if (!timeoutIncludesStartup) startWatchdog();
     operation.cancelled.then((_) {
       if (!outcome.isCompleted) outcome.complete(_TtsPlaybackOutcome.cancelled);
     });
@@ -284,6 +299,12 @@ class _AudioPlayerTtsPlayback
 /// In-memory WAV playback for a user-selected local clone. A player belongs
 /// to exactly one utterance, so a cancelled start cannot affect its successor.
 class LocalClonePlaybackEngine implements RateAwareTtsEngine {
+  // Bound preparation independently: loading, synthesis (itself capped at
+  // 120 seconds), and any tuning must finish before the playback clock starts.
+  static const _preparationTimeout = Duration(seconds: 150);
+  // Shared allowance for rate setup, player startup, and completion delivery.
+  static const _playbackMargin = Duration(seconds: 10);
+
   LocalClonePlaybackEngine({
     required this.synthesize,
     TtsAudioPlaybackFactory? playbackFactory,
@@ -306,26 +327,37 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
     final retiring = _releaseCurrentPlayer();
     TtsAudioPlayback? player;
     try {
-      final audio = await Future.any<Uint8List?>([
-        Future<Uint8List>.sync(() => synthesize(text, operation.cancelled)),
-        operation.cancelled.then((_) => null),
-      ]);
+      final audio =
+          await Future.any<Uint8List?>([
+            Future<Uint8List>.sync(() => synthesize(text, operation.cancelled)),
+            operation.cancelled.then((_) => null),
+          ]).timeout(
+            _preparationTimeout,
+            onTimeout: () {
+              operation.cancel();
+              throw TimeoutException('Local voice preparation timed out');
+            },
+          );
       if (audio == null || !_operations.isCurrent(operation)) return;
       if (audio.isEmpty) throw StateError('No audio from local voice');
+      final duration = LocalVoiceProfileAudio.wavDuration(audio);
       await retiring;
       if (!_operations.isCurrent(operation)) return;
       final playing = _playbackFactory();
       player = _player = playing;
+      final rate = playing is RateAwareTtsAudioPlayback
+          ? playbackSpeed.multiplier
+          : 1.0;
       final outcome = await _playAndWait(
         playback: playing,
         operations: _operations,
         operation: operation,
         play: () => playing.playBytes(audio, mimeType: 'audio/wav'),
-        timeout: replyPlaybackWatchdog(
-          const Duration(seconds: 60),
-          playbackSpeed,
-        ),
+        timeout:
+            Duration(microseconds: (duration.inMicroseconds / rate).ceil()) +
+            _playbackMargin,
         playbackSpeed: playbackSpeed,
+        timeoutIncludesStartup: true,
       );
       if (outcome == _TtsPlaybackOutcome.timedOut) {
         throw TimeoutException('Local voice playback timed out');

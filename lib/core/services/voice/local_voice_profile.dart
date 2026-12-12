@@ -1,0 +1,143 @@
+import 'dart:typed_data';
+
+/// Persisted per-profile playback adjustments. Neutral leaves the audio intact.
+class VoiceProfileTuning {
+  const VoiceProfileTuning({
+    this.pace = 1,
+    this.pitchSemitones = 0,
+    this.pauseScale = 1,
+    this.outputDb = 0,
+  });
+
+  final double pace;
+  final double pitchSemitones;
+  final double pauseScale;
+  final double outputDb;
+
+  static const minPace = 0.85;
+  static const maxPace = 1.2;
+  static const minPitch = -2.0;
+  static const maxPitch = 2.0;
+  static const minPause = 0.5;
+  static const maxPause = 1.75;
+  static const minOutputDb = -9.0;
+  static const maxOutputDb = 6.0;
+
+  bool get isNeutral => this == const VoiceProfileTuning();
+
+  bool get isValid =>
+      _valid(pace, minPace, maxPace) &&
+      _valid(pitchSemitones, minPitch, maxPitch) &&
+      _valid(pauseScale, minPause, maxPause) &&
+      _valid(outputDb, minOutputDb, maxOutputDb);
+
+  static bool _valid(double value, double min, double max) =>
+      value.isFinite && value >= min && value <= max;
+
+  @override
+  bool operator ==(Object other) =>
+      other is VoiceProfileTuning &&
+      pace == other.pace &&
+      pitchSemitones == other.pitchSemitones &&
+      pauseScale == other.pauseScale &&
+      outputDb == other.outputDb;
+
+  @override
+  int get hashCode => Object.hash(pace, pitchSemitones, pauseScale, outputDb);
+}
+
+/// Listing metadata only. The separately loaded reference never lives here.
+class LocalVoiceProfile {
+  const LocalVoiceProfile({
+    required this.id,
+    required this.name,
+    required this.transcript,
+    required this.tuning,
+  });
+
+  final String id;
+  final String name;
+
+  /// What the user says they read in the original, not a transcription result.
+  final String transcript;
+  final VoiceProfileTuning tuning;
+}
+
+/// Acoustic measurements, not identity or a voice-match score.
+class VoiceProfileMetrics {
+  const VoiceProfileMetrics({
+    required this.durationSeconds,
+    required this.pauseSeconds,
+    required this.levelDbfs,
+    this.medianPitchHz,
+    this.lowPitchHz,
+    this.highPitchHz,
+    this.scriptWordsPerMinute,
+  });
+
+  final double durationSeconds;
+  final double pauseSeconds;
+  final double levelDbfs;
+  final double? medianPitchHz;
+  final double? lowPitchHz;
+  final double? highPitchHz;
+  final double? scriptWordsPerMinute;
+}
+
+/// The actual in-memory WAV used for each measurement and playback.
+class VoiceProfilePreview {
+  const VoiceProfilePreview({required this.wav, required this.metrics});
+
+  final Uint8List wav;
+  final VoiceProfileMetrics metrics;
+}
+
+class VoiceProfileComparison {
+  const VoiceProfileComparison({
+    required this.original,
+    required this.clone,
+    required this.tuned,
+    required this.sameWords,
+  });
+
+  final VoiceProfilePreview original;
+  final VoiceProfilePreview clone;
+  final VoiceProfilePreview tuned;
+  final bool sameWords;
+}
+
+/// UI seam. Implementations keep reference bytes, preview text and audio local.
+abstract interface class VoiceProfileStudio {
+  Future<bool> modelInstalled();
+  Future<List<LocalVoiceProfile>> listProfiles();
+  String? get activeProfileId;
+  Future<Uint8List> loadReference(String id);
+  Future<Uint8List?> loadExistingCloneReference();
+
+  Future<LocalVoiceProfile> createProfile({
+    required String name,
+    required String transcript,
+    required Uint8List reference,
+    required VoiceProfileTuning tuning,
+  });
+  Future<void> updateProfile(
+    LocalVoiceProfile profile, {
+    bool applyToActive = false,
+  });
+  Future<void> deleteProfile(String id);
+  Future<void> useProfile(String id);
+  Future<void> usePreviousVoice();
+
+  Future<void> startRecording();
+  Future<Uint8List?> stopRecording();
+  Future<void> cancelRecording();
+
+  Future<VoiceProfileComparison> compare({
+    required Uint8List reference,
+    required String referenceTranscript,
+    required String text,
+    required VoiceProfileTuning tuning,
+  });
+  Future<void> play(Uint8List wav, {double attenuationDb = 0});
+  Future<void> stop();
+}
