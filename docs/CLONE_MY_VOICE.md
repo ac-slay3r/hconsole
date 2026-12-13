@@ -8,11 +8,19 @@ The optional download retrieves model data only. hconsole records or reads the v
 
 Keep multiple versions of your voice in **My Voices**. If you already have a Clone My Voice recording, **Import Clone My Voice reference** copies it to a new draft without changing the old recording or your selection. **Remove saved clone** is separate and does not delete any profiles you already saved from that recording. The model stays installed. Removing an inactive profile deletes its stored copy, not the source file.
 
+**Guided recording** checks for clipping, quiet speech, and excessive silence. Record takes A and B, then audition both clones saying the same new text. The matched preview levels are only for listening. Choose a take and save it explicitly; only the chosen original is kept, and it is not activated.
+
 Enter the words in your reference if you know them. **Use the original words** copies them into the audition field; otherwise, try any text. **Compare voices** generates one clone and produces a tuned version of that same take. Listen to **Original**, **Clone**, and **Tuned**. The display measures duration, internal pauses, signal level and pitch when sufficiently reliable. Script-based words per minute appears only when the original and audition text match; it does not confirm what you said. The metrics are not a voice match or identity score. Matching preview levels only attenuates louder auditions and never changes the measurements or save.
 
 Adjust pace, pitch, pauses and output level, then compare again before saving. Chat shows the active voice beside reply speed; select it to switch voices or open My Voices. **Use previous voice** clears the studio selection, and **Reset to neutral** clears modulation for the draft. Reply speed remains a separate playback setting. Original reference audio is never tuned in place; generated previews and replies are not saved to the profile.
 
+When the scripts match and the clips contain enough measurable speech, **Try closer timing and pitch** offers small draft-only corrections to speaking pace, median pitch, and pauses. The timing estimate excludes the clip edges and measured internal gaps. Recompare and listen before saving. This helps match delivery, not identity. **Tone** offers **Neutral**, **Warm**, **Clear**, and **Soft S sounds**; it shapes generated playback without changing the reference.
+
 **Use profile for Auto Read** and **Use profile for Live Voice replies** are separate and off by default. Auto Read still requires automatic reading to be enabled in Chat. Supported handset Voice mode speaks only after it receives the final reply. Paired Hermes server voice does not play reply audio while the Live Voice profile option is on. If an enabled mode has no available profile, it does not fall back to standard or cloud speech. Dictation, the microphone recognition route, and Hermes pairing do not change. The original standalone clone remains manual-only; save its copied reference as a profile to use the additional modes.
+
+Choose independent saved profiles under **Read Aloud voice**, **Auto Read voice**, and **Live Voice reply voice**. **Use shared voice** keeps the existing preference for that mode. **Restore shared Read Aloud voice** removes only the manual override; the shared profile stays selected. **Use previous voice** clears the shared selection itself. Choosing a profile does not turn Auto Read or Live Voice narration on.
+
+**Say it like this** edits pronunciations for all saved voice profiles. **Profile pronunciation** on a profile card edits just that voice. An exact profile rule takes priority over an identical shared phrase. Listen to a draft without saving or selecting a voice; saving changes only synthesized speech. Chat text, dictation, other TTS providers, and the original comparison recording do not change. Compare raw voice fidelity separately from pronunciation auditions.
 
 ## Model attribution
 

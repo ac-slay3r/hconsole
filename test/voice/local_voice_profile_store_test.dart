@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -37,6 +38,142 @@ void main() {
   Directory library() => Directory('${root.path}/voice-profiles');
   File entry(String id) => File('${library().path}/$id.profile');
   File stage() => File('${library().path}/.profile.pending');
+
+  Future<void> writeHvp1(String id, Map<String, Object?> extra) async {
+    await library().create(recursive: true);
+    final json = utf8.encode(
+      jsonEncode({
+        'name': 'Existing',
+        'transcript': 'Synthetic fixture.',
+        'pace': 1.1,
+        'pitchSemitones': -1,
+        'pauseScale': 0.75,
+        'outputDb': -2,
+        ...extra,
+      }),
+    );
+    final header = ByteData(8)
+      ..setUint32(0, 0x48565031)
+      ..setUint32(4, json.length);
+    await entry(
+      id,
+    ).writeAsBytes([...header.buffer.asUint8List(), ...json, ...voiceWav()]);
+  }
+
+  test('legacy HVP1 decodes unchanged and has the default sound', () async {
+    final id = 'a' * 32;
+    await writeHvp1(id, {});
+    final before = await entry(id).readAsBytes();
+    final profile = await store.getProfile(id);
+    const tuning = VoiceProfileTuning(
+      pace: 1.1,
+      pitchSemitones: -1,
+      pauseScale: 0.75,
+      outputDb: -2,
+    );
+    expect(profile.name, 'Existing');
+    expect(profile.transcript, 'Synthetic fixture.');
+    expect(profile.tuning, tuning);
+    expect(await store.loadReference(id), voiceWav());
+    expect(await entry(id).readAsBytes(), before);
+  });
+
+  test('HVP1 distinguishes an explicit sound from legacy tuning', () async {
+    final legacy = 'a' * 32;
+    final styled = 'b' * 32;
+    await writeHvp1(legacy, {});
+    await writeHvp1(styled, {'sound': 'warm'});
+    expect(
+      (await store.getProfile(styled)).tuning,
+      isNot((await store.getProfile(legacy)).tuning),
+    );
+  });
+
+  test(
+    'HVP1 rejects a present invalid sound without changing the file',
+    () async {
+      final id = 'a' * 32;
+      for (final sound in [null, 1, 'Warm', 'futureSound', []]) {
+        await writeHvp1(id, {'sound': sound});
+        final before = await entry(id).readAsBytes();
+        await expectLater(
+          store.getProfile(id),
+          failsWith('Could not read the saved voice profile.'),
+        );
+        expect(await entry(id).readAsBytes(), before);
+      }
+    },
+  );
+
+  test(
+    'reopened same-name profiles keep their sound and independent edits',
+    () async {
+      final reopened = LocalVoiceProfileStore(rootProvider: () async => root);
+      final reference = voiceWav(withMetadata: true);
+      final profiles = <LocalVoiceProfile>[];
+      for (final (sound, wire) in [
+        (VoiceProfileSound.neutral, null),
+        (VoiceProfileSound.warm, 'warm'),
+        (VoiceProfileSound.clear, 'clear'),
+        (VoiceProfileSound.softS, 'softS'),
+      ]) {
+        final tuning = VoiceProfileTuning(
+          pace: 1.1,
+          pitchSemitones: -1,
+          pauseScale: 0.75,
+          outputDb: -2,
+          sound: sound,
+        );
+        final saved = await create(reference: reference, tuning: tuning);
+        profiles.add(saved);
+        final read = await reopened.getProfile(saved.id);
+        expect(read.tuning, tuning);
+        expect(read.tuning.hashCode, tuning.hashCode);
+        final onDisk = await entry(saved.id).readAsBytes();
+        final metadataEnd = 8 + ByteData.sublistView(onDisk).getUint32(4);
+        final metadata =
+            jsonDecode(utf8.decode(onDisk.sublist(8, metadataEnd)))
+                as Map<String, dynamic>;
+        if (wire == null) {
+          expect(metadata, isNot(contains('sound')));
+        } else {
+          expect(metadata['sound'], wire);
+        }
+      }
+      expect(
+        (await reopened.listProfiles()).map((p) => p.id),
+        unorderedEquals(profiles.map((p) => p.id)),
+      );
+      // Duplicate via create: the new entry owns the copied tuning and WAV.
+      final original = profiles[1];
+      final duplicate = await create(
+        reference: await reopened.loadReference(original.id),
+        tuning: original.tuning,
+      );
+      expect(duplicate.id, isNot(original.id));
+      expect(
+        (await reopened.getProfile(duplicate.id)).tuning.sound,
+        VoiceProfileSound.warm,
+      );
+
+      final edited = original.tuning.copyWith(sound: VoiceProfileSound.softS);
+      expect(edited.copyWith(sound: VoiceProfileSound.warm), original.tuning);
+      expect(edited.copyWith(pace: 1).sound, VoiceProfileSound.softS);
+      await reopened.updateProfile(
+        LocalVoiceProfile(
+          id: duplicate.id,
+          name: duplicate.name,
+          transcript: duplicate.transcript,
+          tuning: edited,
+        ),
+      );
+      expect((await store.getProfile(duplicate.id)).tuning, edited);
+      expect((await store.getProfile(original.id)).tuning, original.tuning);
+      expect(await store.loadReference(duplicate.id), voiceWav());
+      expect(await store.loadReference(original.id), voiceWav());
+      expect(reference, voiceWav(withMetadata: true));
+    },
+  );
 
   test('saves a canonical reference and edits only the metadata', () async {
     final legacy = File('${root.path}/reference.wav');

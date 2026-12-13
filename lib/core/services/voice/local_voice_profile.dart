@@ -1,5 +1,18 @@
 import 'dart:typed_data';
 
+/// Tone shaping for the generated playback copy, not the retained reference.
+enum VoiceProfileSound {
+  neutral('neutral'),
+  warm('warm'),
+  clear('clear'),
+  softS('softS');
+
+  const VoiceProfileSound(this.storageKey);
+
+  /// Stable HVP1 metadata value, not a display label.
+  final String storageKey;
+}
+
 /// Persisted per-profile playback adjustments. Neutral leaves the audio intact.
 class VoiceProfileTuning {
   const VoiceProfileTuning({
@@ -7,12 +20,14 @@ class VoiceProfileTuning {
     this.pitchSemitones = 0,
     this.pauseScale = 1,
     this.outputDb = 0,
+    this.sound = VoiceProfileSound.neutral,
   });
 
   final double pace;
   final double pitchSemitones;
   final double pauseScale;
   final double outputDb;
+  final VoiceProfileSound sound;
 
   static const minPace = 0.85;
   static const maxPace = 1.2;
@@ -24,6 +39,20 @@ class VoiceProfileTuning {
   static const maxOutputDb = 6.0;
 
   bool get isNeutral => this == const VoiceProfileTuning();
+
+  VoiceProfileTuning copyWith({
+    double? pace,
+    double? pitchSemitones,
+    double? pauseScale,
+    double? outputDb,
+    VoiceProfileSound? sound,
+  }) => VoiceProfileTuning(
+    pace: pace ?? this.pace,
+    pitchSemitones: pitchSemitones ?? this.pitchSemitones,
+    pauseScale: pauseScale ?? this.pauseScale,
+    outputDb: outputDb ?? this.outputDb,
+    sound: sound ?? this.sound,
+  );
 
   bool get isValid =>
       _valid(pace, minPace, maxPace) &&
@@ -40,10 +69,12 @@ class VoiceProfileTuning {
       pace == other.pace &&
       pitchSemitones == other.pitchSemitones &&
       pauseScale == other.pauseScale &&
-      outputDb == other.outputDb;
+      outputDb == other.outputDb &&
+      sound == other.sound;
 
   @override
-  int get hashCode => Object.hash(pace, pitchSemitones, pauseScale, outputDb);
+  int get hashCode =>
+      Object.hash(pace, pitchSemitones, pauseScale, outputDb, sound);
 }
 
 /// Listing metadata only. The separately loaded reference never lives here.
@@ -69,6 +100,7 @@ class VoiceProfileMetrics {
     required this.durationSeconds,
     required this.pauseSeconds,
     required this.levelDbfs,
+    this.speechSeconds,
     this.medianPitchHz,
     this.lowPitchHz,
     this.highPitchHz,
@@ -78,6 +110,9 @@ class VoiceProfileMetrics {
   final double durationSeconds;
   final double pauseSeconds;
   final double levelDbfs;
+
+  /// Time inside the detected speech span, excluding measured internal gaps.
+  final double? speechSeconds;
   final double? medianPitchHz;
   final double? lowPitchHz;
   final double? highPitchHz;

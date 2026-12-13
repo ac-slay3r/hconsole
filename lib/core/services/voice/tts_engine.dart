@@ -115,8 +115,11 @@ Future<_TtsPlaybackOutcome> _playAndWait({
   required Duration timeout,
   required ReplyPlaybackSpeed playbackSpeed,
   bool timeoutIncludesStartup = false,
+  bool Function()? ownsPlayback,
 }) async {
-  if (!operations.isCurrent(operation)) return _TtsPlaybackOutcome.cancelled;
+  bool isCurrent() =>
+      operations.isCurrent(operation) && (ownsPlayback?.call() ?? true);
+  if (!isCurrent()) return _TtsPlaybackOutcome.cancelled;
   final outcome = Completer<_TtsPlaybackOutcome>();
   Object? completionError;
   StackTrace? completionStack;
@@ -149,28 +152,26 @@ Future<_TtsPlaybackOutcome> _playAndWait({
     Object? playError;
     StackTrace? playStack;
     final playSettled =
-        Future<void>.sync(() async {
+        Future<_TtsPlaybackOutcome?>.sync(() async {
           final player = playback;
           if (player is RateAwareTtsAudioPlayback) {
             await (player as RateAwareTtsAudioPlayback).setPlaybackRate(
               playbackSpeed.multiplier,
             );
-            if (!operations.isCurrent(operation) ||
-                startupTimeout?.isCompleted == true) {
-              return;
-            }
+          }
+          if (!isCurrent()) return _TtsPlaybackOutcome.cancelled;
+          if (startupTimeout?.isCompleted == true) {
+            return _TtsPlaybackOutcome.timedOut;
           }
           await play();
-        }).then<bool>(
-          (_) => true,
-          onError: (Object error, StackTrace stackTrace) {
-            playError = error;
-            playStack = stackTrace;
-            return true;
-          },
-        );
+          return null;
+        }).onError((Object error, StackTrace stackTrace) {
+          playError = error;
+          playStack = stackTrace;
+          return null;
+        });
     final startupOutcome = await Future.any<_TtsPlaybackOutcome?>([
-      playSettled.then((_) => null),
+      playSettled,
       operation.cancelled.then((_) => _TtsPlaybackOutcome.cancelled),
       if (startupTimeout != null) startupTimeout.future,
     ]);
@@ -183,7 +184,7 @@ Future<_TtsPlaybackOutcome> _playAndWait({
     if (playError != null) {
       Error.throwWithStackTrace(playError!, playStack ?? StackTrace.current);
     }
-    if (!operations.isCurrent(operation)) {
+    if (!isCurrent()) {
       return _TtsPlaybackOutcome.cancelled;
     }
     if (!timeoutIncludesStartup) startWatchdog();
@@ -308,11 +309,13 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
   LocalClonePlaybackEngine({
     required this.synthesize,
     TtsAudioPlaybackFactory? playbackFactory,
+    this._ownsPlayback,
   }) : _playbackFactory = playbackFactory ?? _AudioPlayerTtsPlayback.new;
 
   final Future<Uint8List> Function(String text, Future<void> cancelled)
   synthesize;
   final TtsAudioPlaybackFactory _playbackFactory;
+  final bool Function()? _ownsPlayback;
   final _operations = _TtsOperationGate();
   TtsAudioPlayback? _player;
   Future<void> _cleanup = Future<void>.value();
@@ -323,10 +326,12 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
     ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
   }) async {
     final operation = _operations.begin();
-    if (!_operations.isCurrent(operation)) return;
+    bool isCurrent() =>
+        _operations.isCurrent(operation) && (_ownsPlayback?.call() ?? true);
     final retiring = _releaseCurrentPlayer();
     TtsAudioPlayback? player;
     try {
+      if (!isCurrent()) return;
       final audio =
           await Future.any<Uint8List?>([
             Future<Uint8List>.sync(() => synthesize(text, operation.cancelled)),
@@ -338,11 +343,11 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
               throw TimeoutException('Local voice preparation timed out');
             },
           );
-      if (audio == null || !_operations.isCurrent(operation)) return;
+      if (audio == null || !isCurrent()) return;
       if (audio.isEmpty) throw StateError('No audio from local voice');
       final duration = LocalVoiceProfileAudio.wavDuration(audio);
       await retiring;
-      if (!_operations.isCurrent(operation)) return;
+      if (!isCurrent()) return;
       final playing = _playbackFactory();
       player = _player = playing;
       final rate = playing is RateAwareTtsAudioPlayback
@@ -358,12 +363,13 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
             _playbackMargin,
         playbackSpeed: playbackSpeed,
         timeoutIncludesStartup: true,
+        ownsPlayback: _ownsPlayback,
       );
       if (outcome == _TtsPlaybackOutcome.timedOut) {
         throw TimeoutException('Local voice playback timed out');
       }
     } catch (_) {
-      if (!_operations.isCurrent(operation)) return;
+      if (!isCurrent()) return;
       rethrow;
     } finally {
       _operations.finish(operation);

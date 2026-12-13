@@ -103,7 +103,7 @@ Future<Uint8List> _runTuning(_TuningJob job) =>
 
 Uint8List _tunePcm(_TuningJob job) {
   final (transfer, pcm, tuning) = job;
-  return _modulate(
+  return _renderTuned(
     pcm.read(transfer.materialize().asUint8List()),
     pcm.rate,
     tuning,
@@ -138,7 +138,7 @@ VoiceProfileComparison _comparePcm(_ComparisonJob job) {
   final clonePreview = preview(cloneWav, cloneSamples, clonePcm.rate);
   var tunedPreview = clonePreview;
   if (!tuning.isNeutral) {
-    final tunedWav = _modulate(
+    final tunedWav = _renderTuned(
       cloneSamples,
       clonePcm.rate,
       tuning,
@@ -153,6 +153,119 @@ VoiceProfileComparison _comparePcm(_ComparisonJob job) {
     tuned: tunedPreview,
     sameWords: same,
   );
+}
+
+// Both preview and reply use this render. Keep the pre-existing neutral-sound
+// gain path exactly as it was, including its rounding and PCM saturation.
+Uint8List _renderTuned(
+  Int16List source,
+  int rate,
+  VoiceProfileTuning tuning, {
+  int maxSeconds = _maxSeconds,
+}) {
+  if (tuning.sound == VoiceProfileSound.neutral) {
+    return _modulate(source, rate, tuning, maxSeconds: maxSeconds);
+  }
+  // Tempo, pitch and pauses are edited first. Combine the sound effect and
+  // final gain before quantization so boosts need not hard-clip. _modulate
+  // returns a new canonical WAV even when there are no timing edits.
+  final wav = _modulate(
+    source,
+    rate,
+    tuning.copyWith(outputDb: 0),
+    maxSeconds: maxSeconds,
+  );
+  _shapeSound(ByteData.sublistView(wav, 44), rate, tuning);
+  return wav;
+}
+
+void _shapeSound(ByteData pcm, int rate, VoiceProfileTuning tuning) {
+  const ceiling = 32112.0; // 98% of PCM16 full scale.
+  final first = pcm.getInt16(0, Endian.little).toDouble();
+  // Two constant-state passes: find the peak, then render with one uniform
+  // attenuation only if needed. No additional clip-sized buffer, flat-topped
+  // waveform or fast broadband gain change from peak protection.
+  var filter = _soundFilter(tuning.sound, rate, first);
+  var peak = 0.0;
+  for (var i = 0; i < pcm.lengthInBytes; i += 2) {
+    peak = math.max(peak, filter(pcm.getInt16(i, Endian.little)).abs());
+  }
+  var gain = math.pow(10, tuning.outputDb / 20).toDouble();
+  if (peak * gain > ceiling) gain = ceiling / peak;
+  filter = _soundFilter(tuning.sound, rate, first);
+  for (var i = 0; i < pcm.lengthInBytes; i += 2) {
+    final sample = filter(pcm.getInt16(i, Endian.little));
+    pcm.setInt16(i, _pcm16(sample * gain), Endian.little);
+  }
+}
+
+double Function(int) _soundFilter(
+  VoiceProfileSound sound,
+  int rate,
+  double first,
+) {
+  switch (sound) {
+    case VoiceProfileSound.neutral:
+      return (sample) => sample.toDouble();
+    case VoiceProfileSound.warm:
+      final body = _SoundLowPass(350, rate, first);
+      final treble = _SoundLowPass(2800, rate, first);
+      return (sample) =>
+          sample +
+          0.34 * body.next(sample) -
+          0.18 * (sample - treble.next(sample));
+    case VoiceProfileSound.clear:
+      final body = _SoundLowPass(900, rate, first);
+      final presence = _SoundLowPass(4200, rate, first);
+      return (sample) {
+        final low = body.next(sample);
+        return sample + 0.54 * (presence.next(sample) - low) - 0.17 * low;
+      };
+    case VoiceProfileSound.softS:
+      final shelf = _SoundLowPass(3900, rate, first);
+      final detector = _SoundLowPass(3900, rate, 0);
+      double alpha(double seconds) => 1 - math.exp(-1 / (rate * seconds));
+      final envelope = alpha(0.004);
+      final attack = alpha(0.002);
+      final release = alpha(0.040);
+      var highEnergy = 0.0;
+      var inputEnergy = 0.0;
+      var reduction = 0.0;
+      return (sample) {
+        final high = sample - shelf.next(sample);
+        final s = high - detector.next(high);
+        highEnergy += envelope * (s * s - highEnergy);
+        inputEnergy += envelope * (sample * sample - inputEnergy);
+        // Trigger on the high-band share, not on loud voiced sections. The
+        // one-pole treble cut is smoothly un/mixed and never exceeds 58%.
+        final share = highEnergy / (inputEnergy + 32 * 32);
+        final target = 0.58 * ((share - 0.12) / 0.34).clamp(0.0, 1.0);
+        reduction +=
+            (target - reduction) * (target > reduction ? attack : release);
+        return sample - reduction * high;
+      };
+  }
+}
+
+// Bilinear one-pole low pass. Cutoffs are below Nyquist at every validated
+// rate, and the initial state avoids a transient on a nonzero first sample.
+final class _SoundLowPass {
+  _SoundLowPass(int hz, int rate, this._state) : _g = _coefficient(hz, rate);
+
+  final double _g;
+  double _state;
+
+  static double _coefficient(int hz, int rate) {
+    final tangent = math.tan(math.pi * hz / rate);
+    return tangent / (1 + tangent);
+  }
+
+  double next(num sample) {
+    final delta = _g * (sample - _state);
+    final low = _state + delta;
+    _state = low + delta;
+    return low;
+  }
 }
 
 // Punctuation and capitalization are not evidence of different scripts.

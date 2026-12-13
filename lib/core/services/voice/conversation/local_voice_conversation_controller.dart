@@ -1765,6 +1765,21 @@ class LocalVoiceConversationController extends ChangeNotifier
         if (useProfile && !playbackIsCurrent()) return;
         if (accepted) {
           if (!useProfile) confirmPlayback();
+        } else if (useProfile &&
+            voice.isLiveVoiceReplyPlaybackRevoked(route!)) {
+          // An acknowledged opt-out drops this reply, including retry. The
+          // local route stays pinned so it can never acquire provider output.
+          narration.silence();
+          if (_runtime.state.playbackOwner == VoicePlaybackOwner.preparing) {
+            _failPlaybackPreparation(playbackToken, rearm: true);
+          } else {
+            await _finishPlaybackAfterPhysicalDrain(
+              operation,
+              playbackToken,
+              acousticTail: true,
+            );
+          }
+          return;
         } else {
           // Una cola que rechaza el lote no lo ha aceptado ni reproducido. La
           // valla era provisional: vuelve al cursor para que Pause/Play (o una

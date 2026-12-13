@@ -254,6 +254,13 @@ class LocalVoiceProfileStore {
         pitchSemitones: (metadata['pitchSemitones'] as num).toDouble(),
         pauseScale: (metadata['pauseScale'] as num).toDouble(),
         outputDb: (metadata['outputDb'] as num).toDouble(),
+        // HVP1 entries predating sound have no field. A present invalid value
+        // is malformed tuning, just like an invalid pace or pitch.
+        sound: metadata.containsKey('sound')
+            ? VoiceProfileSound.values.firstWhere(
+                (value) => value.storageKey == metadata['sound'],
+              )
+            : VoiceProfileSound.neutral,
       );
       _validateMetadata(name, transcript, tuning);
       return await read(
@@ -297,6 +304,8 @@ class LocalVoiceProfileStore {
         'pitchSemitones': profile.tuning.pitchSemitones,
         'pauseScale': profile.tuning.pauseScale,
         'outputDb': profile.tuning.outputDb,
+        if (profile.tuning.sound != VoiceProfileSound.neutral)
+          'sound': profile.tuning.sound.storageKey,
       }),
     );
     if (metadata.length > _maxMetadataBytes) throw StateError(_saveError);

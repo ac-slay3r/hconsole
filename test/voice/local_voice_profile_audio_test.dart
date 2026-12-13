@@ -16,12 +16,105 @@ void main() {
       final wav = voiceWav(withMetadata: true);
       final before = Uint8List.fromList(wav);
       expect(
+        const VoiceProfileTuning(sound: VoiceProfileSound.neutral),
+        neutral,
+      );
+      expect(
         await LocalVoiceProfileAudio.tune(wav, neutral),
         orderedEquals(before),
       );
       expect(wav, orderedEquals(before));
     },
   );
+
+  for (final rate in [16000, 24000, 44100, 48000]) {
+    test('Warm and Clear have distinct measured bands at $rate Hz', () async {
+      final wav = _wav(rate, (i) {
+        return (7500 * _sin(200, i, rate) +
+                3500 * _sin(2600, i, rate) +
+                2200 * _sin(6300, i, rate))
+            .round();
+      }, rate: rate);
+      final warm = await LocalVoiceProfileAudio.tune(
+        wav,
+        const VoiceProfileTuning(sound: VoiceProfileSound.warm),
+      );
+      final clear = await LocalVoiceProfileAudio.tune(
+        wav,
+        const VoiceProfileTuning(sound: VoiceProfileSound.clear),
+      );
+      double delta(Uint8List output, int hz) =>
+          _bandDelta(wav, output, hz, rate: rate);
+      expect(delta(warm, 200), greaterThan(1.3));
+      expect(delta(warm, 6300), lessThan(-0.7));
+      expect(delta(clear, 200), lessThan(-0.8));
+      expect(delta(clear, 2600), greaterThan(1.2));
+      expect(delta(clear, 2600), greaterThan(delta(warm, 2600) + 1.5));
+      expect(delta(clear, 2600), greaterThan(delta(clear, 6300)));
+    });
+
+    test(
+      'Soft S tames bright bursts more than voiced audio at $rate Hz',
+      () async {
+        final wav = _wav(rate, (i) {
+          final bright = i >= rate ~/ 2;
+          return ((bright ? 3200 : 9500) * _sin(200, i, rate) +
+                  (bright ? 12300 : 850) * _sin(6300, i, rate))
+              .round();
+        }, rate: rate);
+        final output = await LocalVoiceProfileAudio.tune(
+          wav,
+          const VoiceProfileTuning(sound: VoiceProfileSound.softS),
+        );
+        double delta(int hz, int offset) =>
+            _bandDelta(wav, output, hz, rate: rate, offset: offset);
+        expect(delta(6300, rate ~/ 5), closeTo(0, 0.2));
+        expect(delta(6300, rate * 7 ~/ 10), inInclusiveRange(-7, -3));
+        expect(delta(200, rate * 7 ~/ 10), closeTo(0, 0.2));
+      },
+    );
+  }
+
+  for (final sound in VoiceProfileSound.values.skip(1)) {
+    test('$sound uses the same copy for comparison and replies', () async {
+      final wav = _fixture();
+      final snapshot = Uint8List.fromList(wav);
+      final reference = voiceWav(withMetadata: true);
+      final retained = Uint8List.fromList(reference);
+      final tuning = VoiceProfileTuning(sound: sound, outputDb: -1);
+      final comparison = await _compare(reference, wav, tuning: tuning);
+      final playback = await LocalVoiceProfileAudio.tune(wav, tuning);
+      expect(playback, isNot(orderedEquals(wav)));
+      expect(comparison.tuned.wav, orderedEquals(playback));
+      expect(comparison.clone.wav, orderedEquals(snapshot));
+      expect(comparison.original.wav, orderedEquals(retained));
+      expect(wav, orderedEquals(snapshot));
+      expect(reference, orderedEquals(retained));
+      expect(playback, hasLength(wav.length));
+      expect(
+        LocalVoiceProfileAudio.wavDuration(playback),
+        LocalVoiceProfileAudio.wavDuration(wav),
+      );
+      expect(_crossingPitch(playback), closeTo(_crossingPitch(wav), 0.05));
+    });
+
+    test('$sound bounds even a full-scale source with maximum gain', () async {
+      final wav = _wav(_rate, (i) {
+        return (32600 * _sin(200, i, _rate)).round();
+      });
+      final output = await LocalVoiceProfileAudio.tune(
+        wav,
+        VoiceProfileTuning(sound: sound, outputDb: 6),
+      );
+      final data = ByteData.sublistView(output, 44);
+      var peak = 0;
+      for (var i = 0; i < data.lengthInBytes; i += 2) {
+        peak = math.max(peak, data.getInt16(i, Endian.little).abs());
+      }
+      expect(peak, inInclusiveRange(31500, 32700));
+      expect(_crossingPitch(output), closeTo(200, 0.05));
+    });
+  }
 
   test('even neutral tuning rejects malformed and oversized PCM', () async {
     final badRiff = voiceWav()..[4] = 0;
@@ -66,6 +159,7 @@ void main() {
       final metrics = result.original.metrics;
       expect(metrics.durationSeconds, closeTo(1.65, 0.001));
       expect(metrics.pauseSeconds, closeTo(0.30, 0.011));
+      expect(metrics.speechSeconds, closeTo(1.05, 0.011));
       expect(metrics.medianPitchHz, closeTo(180, 2));
       expect(metrics.lowPitchHz, closeTo(180, 2));
       expect(metrics.highPitchHz, closeTo(180, 2));
@@ -354,6 +448,35 @@ void main() {
 }
 
 const _rate = 24000;
+
+double _sin(int hz, int sample, int rate) =>
+    math.sin(2 * math.pi * hz * sample / rate);
+
+// A coherent 200 ms window excludes filter transients and measures one band
+// independently of the implementation and the app's pitch estimator.
+double _bandDelta(
+  Uint8List input,
+  Uint8List output,
+  int hz, {
+  required int rate,
+  int? offset,
+}) {
+  double power(Uint8List wav) {
+    final data = ByteData.sublistView(wav, 44);
+    final start = offset ?? rate ~/ 5;
+    var real = 0.0;
+    var imaginary = 0.0;
+    for (var i = start; i < start + rate ~/ 5; i++) {
+      final value = data.getInt16(i * 2, Endian.little);
+      final phase = 2 * math.pi * hz * i / rate;
+      real += value * math.cos(phase);
+      imaginary += value * math.sin(phase);
+    }
+    return real * real + imaginary * imaginary;
+  }
+
+  return 10 * math.log(power(output) / power(input)) / math.ln10;
+}
 
 Uint8List _wav(int samples, int Function(int) signal, {int rate = _rate}) {
   final pcm = ByteData(samples * 2);

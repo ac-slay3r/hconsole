@@ -34,13 +34,24 @@ class ChatReadAloudVoicePreferences extends ValueNotifier<_VoiceLabel> {
     required this.studio,
     required this.usesPreviousLocalVoice,
     this.selectProfile,
-  }) : super((name: null, status: _VoiceStatus.loading));
+    this.manualDefaultId,
+    this.manualDefaultChanges,
+  }) : super((name: null, status: _VoiceStatus.loading)) {
+    manualDefaultChanges?.addListener(refresh);
+  }
 
   final VoiceProfileStudio studio;
   final bool Function() usesPreviousLocalVoice;
   final ChatReadAloudVoiceSelection? selectProfile;
+  final String? Function()? manualDefaultId;
+  final Listenable? manualDefaultChanges;
   Future<List<LocalVoiceProfile>>? _libraryRead;
   bool _disposed = false;
+
+  ({String? explicitId, String? inheritedId}) get _selection => (
+    explicitId: manualDefaultId?.call(),
+    inheritedId: studio.activeProfileId,
+  );
 
   _VoiceLabel get _previousLabel => (
     name: null,
@@ -54,38 +65,45 @@ class ChatReadAloudVoicePreferences extends ValueNotifier<_VoiceLabel> {
         _libraryRead = null;
       });
 
-  void _publish(String? id, List<LocalVoiceProfile> profiles) {
-    if (_disposed || studio.activeProfileId != id) return;
-    if (id == null) {
-      value = _previousLabel;
-      return;
-    }
+  _VoiceLabel _resolvedLabel(String? id, List<LocalVoiceProfile> profiles) {
+    if (id == null) return _previousLabel;
     for (final profile in profiles) {
       if (profile.id == id) {
-        value = (name: profile.name, status: null);
-        return;
+        return (name: profile.name, status: null);
       }
     }
-    value = (name: null, status: _VoiceStatus.unavailable);
+    return (name: null, status: _VoiceStatus.unavailable);
+  }
+
+  void _publish(
+    ({String? explicitId, String? inheritedId}) selection,
+    List<LocalVoiceProfile> profiles,
+  ) {
+    if (_disposed || _selection != selection) return;
+    value = _resolvedLabel(
+      selection.explicitId ?? selection.inheritedId,
+      profiles,
+    );
   }
 
   Future<void> refresh() async {
     if (_disposed) return;
-    final id = studio.activeProfileId;
-    if (id == null) {
-      _publish(null, const []);
+    final selection = _selection;
+    if (selection.explicitId == null && selection.inheritedId == null) {
+      _publish(selection, const []);
       return;
     }
     try {
-      _publish(id, await _readLibrary());
+      _publish(selection, await _readLibrary());
     } catch (_) {
-      _publish(id, const []);
+      _publish(selection, const []);
     }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    manualDefaultChanges?.removeListener(refresh);
     super.dispose();
   }
 }
@@ -118,13 +136,15 @@ class _ChatReadAloudVoiceControlState extends State<ChatReadAloudVoiceControl> {
     final strings = Strings.of(context);
     final coveringPageChanged = widget.onCoveringPageChanged;
     final navigator = Navigator.of(context);
-    final activeId = studio.activeProfileId;
+    final selection = preferences._selection;
+    final activeId = selection.explicitId ?? selection.inheritedId;
     var covered = false;
     bool ownsResult() =>
         mounted &&
         !covered &&
         identical(preferences, widget.preferences) &&
         ownerRoute.isCurrent;
+    bool ownsChoice() => ownsResult() && preferences._selection == selection;
 
     setState(() => _busy = true);
     try {
@@ -132,7 +152,7 @@ class _ChatReadAloudVoiceControlState extends State<ChatReadAloudVoiceControl> {
       final library = preferences._readLibrary().then<List<LocalVoiceProfile>?>(
         (result) {
           profiles = result;
-          preferences._publish(activeId, result);
+          preferences._publish(selection, result);
           return result;
         },
         // Consume the error even if the route is already gone when I/O ends.
@@ -159,9 +179,20 @@ class _ChatReadAloudVoiceControlState extends State<ChatReadAloudVoiceControl> {
               if (activeId != null || snapshot.hasData)
                 HermesOption<_VoiceChoice>(
                   value: _restore,
-                  label: activeId == null
+                  label: selection.explicitId != null
+                      ? strings.chatReadAloudUseInheritedVoice
+                      : activeId == null
                       ? _voiceLabel(preferences._previousLabel, strings)
                       : strings.localVoiceProfilesPrevious,
+                  subtitle: selection.explicitId == null
+                      ? null
+                      : _voiceLabel(
+                          preferences._resolvedLabel(
+                            selection.inheritedId,
+                            profiles,
+                          ),
+                          strings,
+                        ),
                 ),
               HermesOption<_VoiceChoice>(
                 value: _manage,
@@ -195,24 +226,22 @@ class _ChatReadAloudVoiceControlState extends State<ChatReadAloudVoiceControl> {
         );
         return;
       }
-      if (studio.activeProfileId != activeId || choice.profileId == activeId) {
-        return;
-      }
+      if (!ownsChoice() || choice.profileId == activeId) return;
       final id = choice.profileId;
       if (id != null && !profiles.any((profile) => profile.id == id)) return;
       final selectProfile = preferences.selectProfile;
       if (selectProfile != null) {
-        final saved = await selectProfile(
-          id,
-          isCurrent: () => ownsResult() && studio.activeProfileId == activeId,
-        );
-        if (!saved) return;
+        final saved = await selectProfile(id, isCurrent: ownsChoice);
+        if (!saved) {
+          if (ownsChoice()) throw StateError('Voice selection was not saved.');
+          return;
+        }
       } else if (id == null) {
         await studio.usePreviousVoice();
       } else {
         await studio.useProfile(id);
       }
-      preferences._publish(id, profiles);
+      preferences._publish(preferences._selection, profiles);
     } catch (_) {
       if (mounted && ownsResult()) {
         HermesNotice.of(context).showSnackBar(

@@ -4438,7 +4438,26 @@ class _ChatScreenState extends State<ChatScreen>
           ChatReadAloudVoicePreferences(
             studio: voice.localVoiceProfiles,
             usesPreviousLocalVoice: () => voice.localCloneSelectedForReadAloud,
-            selectProfile: voice.selectLocalReplyPlaybackProfile,
+            manualDefaultId: () => voice.defaultPlaybackProfileId(
+              PlaybackProfileRoute.manualReadAloud,
+            ),
+            manualDefaultChanges: voice.playbackProfileChoices,
+            selectProfile: (id, {required isCurrent}) {
+              const route = PlaybackProfileRoute.manualReadAloud;
+              // Preserve the legacy restore action when the manual route is
+              // already inherited. Saved choices only set the manual default.
+              if (id == null && voice.defaultPlaybackProfileId(route) == null) {
+                return voice.selectLocalReplyPlaybackProfile(
+                  null,
+                  isCurrent: isCurrent,
+                );
+              }
+              return voice.setDefaultPlaybackProfile(
+                route,
+                id,
+                isCurrent: isCurrent,
+              );
+            },
           );
       unawaited(preferences.refresh());
     }

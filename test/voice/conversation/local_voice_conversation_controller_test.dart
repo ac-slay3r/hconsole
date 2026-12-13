@@ -893,7 +893,6 @@ void main() {
       await _waitFor(() => h.controller.userPaused);
       expect(h.controller.note, contains('Play to retry'));
       expect(failedPlayer.disposals, 1);
-      expect(await h.voice.setUseLocalProfileForLiveVoice(false), isTrue);
       expect(
         await h.voice.setReplyPlaybackSpeed(ReplyPlaybackSpeed.oneHalf),
         isTrue,
@@ -908,6 +907,44 @@ void main() {
       expect(h.voice.prewarmed, isEmpty);
     },
   );
+
+  test('Live Voice skips a revoked failed reply and listens again', () async {
+    SharedPreferences.setMockInitialValues({
+      'app_locale': 'en',
+      localVoiceProfileActiveKey: 'profile-a',
+      'voice_local_profile_live_voice': true,
+    });
+    final h = await _harness();
+    addTearDown(h.close);
+    final failed = _ProfileSpeech()..fails = true;
+    final fresh = _ProfileSpeech();
+    final selections = <String>[];
+    h.voice.debugVoiceProfileTtsFactory = (id) {
+      selections.add(id);
+      return selections.length == 1 ? failed : fresh;
+    };
+    h.voice.captures.single.add(const SttResult('First prompt', true));
+    await _waitFor(
+      () => h.gateway.runBodies.length == 1 && h.chat.currentRunId != null,
+    );
+    await h.gateway.complete(1, 'Revoked answer.');
+    await _waitFor(() => h.controller.userPaused);
+    expect(await h.voice.setUseLocalProfileForLiveVoice(false), isTrue);
+    expect(await h.voice.setUseLocalProfileForLiveVoice(true), isTrue);
+    h.controller.retry();
+    await _waitFor(() => h.voice.captures.length == 2);
+    expect(selections, ['profile-a']);
+
+    h.voice.captures.last.add(const SttResult('Next prompt', true));
+    await _waitFor(
+      () => h.gateway.runBodies.length == 2 && h.chat.currentRunId != null,
+    );
+    await h.gateway.complete(2, 'Fresh answer.');
+    await _waitFor(() => h.voice.captures.length == 3);
+    expect(fresh.spoken, [('Fresh answer.', ReplyPlaybackSpeed.normal)]);
+    expect(h.voice.spoken, isEmpty);
+    expect(h.voice.prewarmed, isEmpty);
+  });
 
   test('Stop-and-talk retires a blocked local Live Voice reply', () async {
     SharedPreferences.setMockInitialValues({

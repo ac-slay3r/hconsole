@@ -1,13 +1,19 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data' show Endian;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/screens/local_voice_profiles_screen.dart';
+import 'package:hermes_android/core/screens/voice_pronunciation_editor.dart';
 import 'package:hermes_android/core/services/secure_storage.dart';
 import 'package:hermes_android/core/services/voice/local_voice_clone_controller.dart';
 import 'package:hermes_android/core/services/voice/local_voice_profile.dart';
+import 'package:hermes_android/core/services/voice/local_voice_profile_store.dart';
 import 'package:hermes_android/core/services/voice/model_download.dart';
+
 import 'package:hermes_android/core/services/voice/voice_service.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/core/widgets/hermes_ui.dart';
@@ -66,12 +72,16 @@ class _Studio implements VoiceProfileStudio {
   final attenuation = <double>[];
   final updates = <bool>[];
   final comparisons = <VoiceProfileTuning>[];
+  final comparisonCalls =
+      <({Uint8List reference, String transcript, String text})>[];
   final original = Uint8List.fromList([1, 11]);
   final clone = Uint8List.fromList([2, 22]);
   final tuned = Uint8List.fromList([3, 33]);
   final legacy = Uint8List.fromList([4, 44]);
   Completer<VoiceProfileComparison>? compareGate;
+  VoiceProfileComparison Function(Uint8List)? comparisonForReference;
   Completer<void>? startGate;
+  Uint8List? recordedWav;
   int starts = 0;
   int cancels = 0;
   int stops = 0;
@@ -94,6 +104,7 @@ class _Studio implements VoiceProfileStudio {
           durationSeconds: 2.5,
           pauseSeconds: pause,
           levelDbfs: level,
+          speechSeconds: identical(wav, original) ? 1.9 : 1.5,
           medianPitchHz: 150,
           lowPitchHz: 100,
           highPitchHz: 200,
@@ -162,7 +173,7 @@ class _Studio implements VoiceProfileStudio {
   }
 
   @override
-  Future<Uint8List?> stopRecording() async => original;
+  Future<Uint8List?> stopRecording() async => recordedWav ?? original;
   @override
   Future<void> cancelRecording() async => cancels++;
   @override
@@ -173,7 +184,13 @@ class _Studio implements VoiceProfileStudio {
     required VoiceProfileTuning tuning,
   }) async {
     comparisons.add(tuning);
+    comparisonCalls.add((
+      reference: reference,
+      transcript: referenceTranscript,
+      text: text,
+    ));
     return compareGate?.future ??
+        comparisonForReference?.call(reference) ??
         result(sameWords: referenceTranscript == text);
   }
 
@@ -235,7 +252,8 @@ Future<void> _reveal(WidgetTester tester, Finder finder) async {
       (widget) =>
           widget is ListView &&
           (widget.key == const ValueKey('voice-profiles-editor') ||
-              widget.key == const ValueKey('voice-profiles-library')),
+              widget.key == const ValueKey('voice-profiles-library') ||
+              widget.key == const ValueKey('guided-voice-recording')),
     );
     final scrollable = find
         .descendant(of: page, matching: find.byType(Scrollable))
@@ -302,7 +320,179 @@ void _resume(WidgetTester tester) {
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
 }
 
+Uint8List _guidedWav(int count, int Function(int) sample) {
+  final pcm = ByteData(count * 2);
+  for (var i = 0; i < count; i++) {
+    pcm.setInt16(i * 2, sample(i), Endian.little);
+  }
+  return voiceWav(pcm: pcm.buffer.asUint8List());
+}
+
+Future<void> _finishGuided(WidgetTester tester, String take) async {
+  final record = find.widgetWithText(
+    HermesSecondaryButton,
+    'Record take $take',
+  );
+  await _reveal(tester, record);
+  expect(tester.widget<HermesSecondaryButton>(record).onTap, isNotNull);
+  await _tap(tester, 'Record take $take');
+  await _tap(tester, 'Stop recording', settle: false);
+  // In a short viewport, keep this slot mounted while its status changes.
+  await _reveal(tester, find.text('Take $take'));
+  // The real local quality worker runs outside the widget test's fake clock.
+  await tester.runAsync(() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    while (find.text('Checking recording…').evaluate().isNotEmpty &&
+        DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await tester.pump();
+    }
+  });
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  testWidgets('guided recording flags clipping, low level and long silence', (
+    tester,
+  ) async {
+    final studio = _Studio()
+      ..recordedWav = _guidedWav(24000 * 3, (i) {
+        if (i < 8) return 32767;
+        if (i < 36000) return 0;
+        return (125 * math.sin(i * 2 * math.pi / 120)).round();
+      });
+    await _open(tester, studio);
+    await _tap(tester, 'Guided recording');
+    expect(studio.starts, 0);
+    await _finishGuided(tester, 'A');
+    await _reveal(tester, find.textContaining('Clipping detected'));
+    await _reveal(tester, find.textContaining('Low or little speech'));
+    await _reveal(tester, find.textContaining('Long quiet span'));
+    expect(studio.profiles, isEmpty);
+    expect(studio.activeProfileId, isNull);
+  });
+
+  testWidgets(
+    'guided A/B serializes neutral unseen previews and saves the chosen original without activation',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 560));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final studio = _Studio()..activeProfileId = 'previous';
+      final first = _guidedWav(
+        24000,
+        (i) => (5700 * math.sin(i * 2 * math.pi / 120)).round(),
+      );
+      final second = _guidedWav(
+        26400,
+        (i) => (6500 * math.sin(i * 2 * math.pi / 110)).round(),
+      );
+      final gate = Completer<VoiceProfileComparison>();
+      studio.comparisonForReference = (_) => studio.result();
+      await _open(tester, studio, textScale: 1.7);
+      await _tap(tester, 'Guided recording');
+      studio.recordedWav = first;
+      await _finishGuided(tester, 'A');
+      studio.recordedWav = second;
+      await _finishGuided(tester, 'B');
+      await _tap(tester, 'Both takes read the full script');
+      studio.compareGate = gate;
+      await _tap(tester, 'Generate A/B previews', settle: false);
+      expect(studio.comparisonCalls, hasLength(1));
+      expect(studio.played, isEmpty);
+      expect(studio.profiles, isEmpty);
+      studio.compareGate = null;
+      final a = studio._preview(studio.tuned, -12, .2);
+      gate.complete(
+        VoiceProfileComparison(
+          original: studio.result().original,
+          clone: a,
+          tuned: a,
+          sameWords: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(studio.comparisons, List.filled(2, const VoiceProfileTuning()));
+      final (callA, callB) = (
+        studio.comparisonCalls[0],
+        studio.comparisonCalls[1],
+      );
+      expect(callA.text, callB.text);
+      expect(callA.text, isNot(callA.transcript));
+      expect(callA.transcript, callB.transcript);
+      expect(callA.reference, orderedEquals(first));
+      expect(callB.reference, orderedEquals(second));
+      await _enter(tester, 'guided-voice-profile-name', 'Picked take');
+      expect(await _primaryEnabled(tester, 'Save chosen take'), isFalse);
+      final chooseB = find.widgetWithText(
+        HermesSecondaryButton,
+        'Choose take B',
+      );
+      await _reveal(tester, chooseB);
+      expect(tester.widget<HermesSecondaryButton>(chooseB).onTap, isNull);
+      await _tap(tester, 'Play preview A');
+      await _tap(tester, 'Play preview B');
+      expect(studio.played, [same(studio.tuned), same(studio.clone)]);
+      expect(studio.attenuation, [0, -8]);
+      await _tap(tester, 'Choose take B');
+      expect(studio.profiles, isEmpty);
+      expect(studio.activeProfileId, 'previous');
+      await _tap(tester, 'Save chosen take');
+      final profile = studio.profiles.single;
+      expect(profile.name, 'Picked take');
+      expect(profile.transcript, callB.transcript);
+      expect(profile.tuning, const VoiceProfileTuning());
+      expect(studio.references[profile.id], orderedEquals(second));
+      expect(studio.activeProfileId, 'previous');
+      await _reveal(tester, find.text('Picked take'));
+      expect(find.text('Play preview B'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('guided cancel drops a late A preview without starting B', (
+    tester,
+  ) async {
+    final studio = _Studio()
+      ..activeProfileId = 'previous'
+      ..recordedWav = _guidedWav(24000, (i) => i.isEven ? 2000 : -2000);
+    await _open(tester, studio);
+    await _tap(tester, 'Guided recording');
+    await _finishGuided(tester, 'A');
+    await _finishGuided(tester, 'B');
+    await _tap(tester, 'Both takes read the full script');
+    final gate = studio.compareGate = Completer<VoiceProfileComparison>();
+    await _tap(tester, 'Generate A/B previews', settle: false);
+    expect(studio.comparisonCalls, hasLength(1));
+    final stops = studio.stops;
+    await _tap(tester, 'Cancel');
+    expect(studio.stops, greaterThan(stops));
+    gate.complete(studio.result());
+    await tester.pumpAndSettle();
+    expect(studio.comparisonCalls, hasLength(1));
+    expect(find.text('Play preview A'), findsNothing);
+    await _reveal(tester, find.text('Generate A/B previews'));
+    expect(studio.played, isEmpty);
+    expect(studio.profiles, isEmpty);
+    expect(studio.activeProfileId, 'previous');
+  });
+
+  testWidgets('guided Back cancels a pending microphone start', (tester) async {
+    final studio = _Studio()..startGate = Completer<void>();
+    await _open(tester, studio);
+    await _tap(tester, 'Guided recording');
+    await _tap(tester, 'Record take A', settle: false);
+    expect(studio.starts, 1);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(studio.cancels, 1);
+    studio.startGate!.complete();
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Guided recording');
+    await _reveal(tester, find.text('Record take A'));
+    expect(studio.profiles, isEmpty);
+  });
+
   testWidgets(
     'Auto Read and Live Voice opt-ins are acknowledged independently',
     (tester) async {
@@ -329,6 +519,166 @@ void main() {
       expect(reopened.useLocalProfileForLiveVoice, isTrue);
     },
   );
+
+  testWidgets(
+    'manual override reset names the shared voice, not the previous voice',
+    (tester) async {
+      const sharedId = '11111111111111111111111111111111';
+      const manualId = '22222222222222222222222222222222';
+      SharedPreferences.setMockInitialValues({
+        'voice_saved_profile_manual_read_aloud_v1': manualId,
+        'voice_local_profile_auto_read': true,
+      });
+      final voice = VoiceService(
+        await SharedPreferences.getInstance(),
+        SecureStorage(),
+      );
+      addTearDown(voice.dispose);
+      final studio = _Studio()
+        ..activeProfileId = sharedId
+        ..profiles.addAll(const [
+          LocalVoiceProfile(
+            id: sharedId,
+            name: 'Shared clone',
+            transcript: '',
+            tuning: VoiceProfileTuning(),
+          ),
+          LocalVoiceProfile(
+            id: manualId,
+            name: 'Manual clone',
+            transcript: '',
+            tuning: VoiceProfileTuning(),
+          ),
+        ]);
+      await _open(tester, studio, replyVoice: voice);
+      await _tap(tester, 'Restore shared Read Aloud voice');
+      expect(
+        voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud),
+        isNull,
+      );
+      expect(studio.activeProfileId, sharedId);
+      expect(voice.useLocalProfileForAutoRead, isTrue);
+      await _tap(tester, 'Use previous voice');
+      expect(studio.activeProfileId, isNull);
+      expect(voice.useLocalProfileForAutoRead, isTrue);
+    },
+  );
+
+  testWidgets('per-mode default is acknowledged without opting in', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final voice = VoiceService(prefs, SecureStorage());
+    addTearDown(voice.dispose);
+    final root = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('voice-mode-ui-'),
+    ))!;
+    addTearDown(() => root.delete(recursive: true));
+    const channel = MethodChannel('hermes/local_voice_clone');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => root.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final store = LocalVoiceProfileStore(rootProvider: () async => root);
+    final profile = (await tester.runAsync(
+      () => store.createProfile(
+        name: 'Calm Take',
+        transcript: 'Matching words',
+        reference: voiceWav(pcm: List.filled(48000, 1)),
+        tuning: const VoiceProfileTuning(),
+      ),
+    ))!;
+    final studio = _Studio()..profiles.add(profile);
+    await _open(tester, studio, replyVoice: voice);
+    await _tap(tester, 'Auto Read voice');
+    final calm = find.descendant(
+      of: find.byKey(const ValueKey('voice-mode-options')),
+      matching: find.text(profile.name),
+    );
+    expect(calm.hitTestable(), findsOneWidget);
+    await tester.tap(calm.hitTestable());
+    await tester.pumpAndSettle();
+    // The store reads an actual WAV; allow both the real I/O and pending
+    // fake-zone platform acknowledgements to drain, not just animation frames.
+    for (
+      var i = 0;
+      i < 60 &&
+          voice.defaultPlaybackProfileId(PlaybackProfileRoute.autoRead) !=
+              profile.id;
+      i++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 15)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    expect(
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.autoRead),
+      profile.id,
+    );
+    expect(
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud),
+      isNull,
+    );
+    expect(
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.liveVoice),
+      isNull,
+    );
+    expect(voice.useLocalProfileForAutoRead, isFalse);
+    expect(studio.activeProfileId, isNull);
+    await _tap(tester, 'Use profile for Auto Read');
+    expect(voice.useLocalProfileForAutoRead, isTrue);
+    expect(voice.useLocalProfileForLiveVoice, isFalse);
+  });
+
+  testWidgets('My Voices opens global and exact-profile pronunciation scopes', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final voice = VoiceService(
+      await SharedPreferences.getInstance(),
+      SecureStorage(),
+    );
+    addTearDown(voice.dispose);
+    final studio = _Studio()
+      ..profiles.add(
+        const LocalVoiceProfile(
+          id: 'saved-profile',
+          name: 'Calm voice',
+          transcript: 'Reference',
+          tuning: VoiceProfileTuning(),
+        ),
+      );
+    await _open(tester, studio, replyVoice: voice);
+    await _tap(tester, 'Say it like this');
+    final editor = find.byType(VoicePronunciationEditor);
+    expect(tester.widget<VoicePronunciationEditor>(editor).profileId, isNull);
+    expect(
+      tester.widget<VoicePronunciationEditor>(editor).store,
+      same(voice.voicePronunciationStore),
+    );
+    expect(
+      tester.widget<VoicePronunciationEditor>(editor).playPreview,
+      isNotNull,
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Profile pronunciation');
+    expect(
+      tester.widget<VoicePronunciationEditor>(editor).profileId,
+      'saved-profile',
+    );
+    expect(
+      tester.widget<VoicePronunciationEditor>(editor).profileName,
+      'Calm voice',
+    );
+    expect(studio.activeProfileId, isNull);
+    expect(
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud),
+      isNull,
+    );
+  });
 
   testWidgets('model download is opt-in, shows progress and retries failure', (
     tester,
@@ -580,15 +930,20 @@ void main() {
       await _tap(tester, 'Clone');
       expect(studio.played.last, same(studio.clone));
       expect(studio.attenuation.last, -6);
-      expect(find.text('Try longer pauses'), findsNothing);
+      expect(find.text('Try closer timing and pitch'), findsNothing);
       await _tap(tester, 'Use the original words');
       await _tap(tester, 'Compare voices');
-      await _tap(tester, 'Try longer pauses');
+      await _tap(tester, 'Try closer timing and pitch');
+      final pace = find.byKey(const ValueKey('voice-profile-pace'));
+      await _reveal(tester, pace);
+      expect(tester.widget<Slider>(pace).value, closeTo(0.92, 0.001));
+      expect(studio.profiles, isEmpty);
+      expect(studio.activeProfileId, isNull);
+      expect(await _primaryEnabled(tester, 'Save preset'), isFalse);
       final pauses = find.byKey(const ValueKey('voice-profile-pause'));
       await _reveal(tester, pauses);
-      expect(tester.widget<Slider>(pauses).value, VoiceProfileTuning.maxPause);
+      expect(tester.widget<Slider>(pauses).value, 1.25);
       expect(await _primaryEnabled(tester, 'Save preset'), isFalse);
-      final pace = find.byKey(const ValueKey('voice-profile-pace'));
       await _reveal(tester, pace);
       tester.widget<Slider>(pace).onChanged!(1.15);
       await tester.pumpAndSettle();
@@ -605,6 +960,34 @@ void main() {
       expect(studio.activeProfileId, isNull);
     },
   );
+
+  testWidgets('tone selection stays on the draft and survives timing edits', (
+    tester,
+  ) async {
+    final studio = _Studio();
+    await _open(tester, studio);
+    await _tap(tester, 'New profile');
+    await _enter(tester, 'voice-profile-name', 'Warm voice');
+    await _tap(tester, 'Import Clone My Voice reference');
+    await _enter(tester, 'voice-profile-transcript', 'Use a matching line');
+    await _tap(tester, 'Use the original words');
+    await _tap(tester, 'Tone');
+    await _tap(tester, 'Warm');
+    final pace = find.byKey(const ValueKey('voice-profile-pace'));
+    await _reveal(tester, pace);
+    tester.widget<Slider>(pace).onChanged!(1.05);
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Compare voices');
+    expect(studio.comparisons.last.sound, VoiceProfileSound.warm);
+    await _tap(tester, 'Try closer timing and pitch');
+    expect(studio.profiles, isEmpty);
+    expect(studio.activeProfileId, isNull);
+    await _tap(tester, 'Compare voices');
+    expect(studio.comparisons.last.sound, VoiceProfileSound.warm);
+    await _tap(tester, 'Save preset');
+    expect(studio.profiles.single.tuning.sound, VoiceProfileSound.warm);
+    expect(studio.activeProfileId, isNull);
+  });
 
   testWidgets('active tuning is explicit and its reference stays immutable', (
     tester,
@@ -683,6 +1066,10 @@ void main() {
       await _tap(tester, 'Stop recording');
       await _tap(tester, 'I read the guided line');
       await _tap(tester, 'Compare voices');
+      expect(
+        studio.comparisonCalls.last.transcript,
+        studio.comparisonCalls.last.text,
+      );
       final wpm = find.text('Script-matched words per minute');
       await _reveal(tester, wpm);
       expect(find.text('123'), findsNWidgets(3));

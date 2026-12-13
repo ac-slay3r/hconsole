@@ -8,12 +8,14 @@ import 'local_voice_profile_audio.dart';
 import 'local_voice_profile_selection.dart';
 import 'local_voice_profile_store.dart';
 import 'tts_engine.dart';
+import 'voice_pronunciation_store.dart';
 
 /// Coordinates one screen's local audio operations. Neither the client nor a
 /// Gateway connection is supplied to the studio.
 class DeviceVoiceProfileStudio implements VoiceProfileStudio {
   DeviceVoiceProfileStudio({
     required this.store,
+    this.pronunciationStore,
     required this.selection,
     required this.checkModel,
     required this.readLegacyReference,
@@ -24,6 +26,7 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
   });
 
   final LocalVoiceProfileStore store;
+  final VoicePronunciationStore? pronunciationStore;
   final LocalVoiceProfileSelection selection;
   final Future<bool> Function() checkModel;
   final Future<Uint8List?> Function() readLegacyReference;
@@ -122,7 +125,9 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
     if (activeProfileId == id) {
       throw StateError('Switch voices before deleting the active one.');
     }
-    await store.deleteProfile(id);
+    final rules = pronunciationStore;
+    if (rules == null) throw StateError('Could not delete the voice profile.');
+    await rules.removeProfile(id, () => store.deleteProfile(id));
   });
 
   @override

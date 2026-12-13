@@ -235,7 +235,9 @@ TextStyle? _leafStyle(InlineSpan root, String leafText) {
   return found;
 }
 
-void main() {
+void main() => registerMainChatRenderTests();
+
+void registerMainChatRenderTests({bool manualVoiceOnly = false}) {
   TestWidgetsFlutterBinding.ensureInitialized();
   final secureStore = <String, String>{};
   late Directory support;
@@ -273,10 +275,21 @@ void main() {
           },
         );
     mockChannel('dexterous.com/flutter/local_notifications');
+    var foregroundRunning = false;
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('flutter_foreground_task/methods'),
-          (call) async => call.method == 'isRunningService' ? false : null,
+          (call) async {
+            switch (call.method) {
+              case 'startService':
+                foregroundRunning = true;
+              case 'stopService':
+                foregroundRunning = false;
+              case 'isRunningService':
+                return foregroundRunning;
+            }
+            return null;
+          },
         );
     mockChannel('flutter_foreground_task/background');
     support = Directory.systemTemp.createTempSync('main-chat-baseline-');
@@ -403,13 +416,16 @@ void main() {
     );
   }
 
-  Future<LocalVoiceProfile> seedVoice(WidgetTester tester) async {
+  Future<LocalVoiceProfile> seedVoice(
+    WidgetTester tester, {
+    String name = 'Synthetic studio voice',
+  }) async {
     return (await tester.runAsync(() async {
       final store = LocalVoiceProfileStore(
         rootProvider: () async => Directory('${support.path}/private-voice'),
       );
       return store.createProfile(
-        name: 'Synthetic studio voice',
+        name: name,
         transcript: 'Private synthetic transcript',
         reference: voiceWav(),
         tuning: const VoiceProfileTuning(),
@@ -436,25 +452,116 @@ void main() {
     await pumpUntilVoiceIo(tester, () => drained);
   }
 
-  testWidgets('Chat identifies the standard Read Aloud voice beside speed', (
-    tester,
-  ) async {
-    final notifications = await pumpChat(tester);
-    final speed = find.byKey(const ValueKey('reply-playback-speed-button'));
-    final voice = find.byKey(const ValueKey('chat-read-aloud-voice-button'));
-    await tester.ensureVisible(speed);
-    await settleRoute(tester);
-    expect(speed.hitTestable(), findsOneWidget);
-    expect(voice.hitTestable(), findsOneWidget);
-    expect(
-      find.descendant(of: voice, matching: find.text('Standard voice')),
-      findsOneWidget,
+  if (!manualVoiceOnly) {
+    testWidgets('Chat identifies the standard Read Aloud voice beside speed', (
+      tester,
+    ) async {
+      final notifications = await pumpChat(tester);
+      final speed = find.byKey(const ValueKey('reply-playback-speed-button'));
+      final voice = find.byKey(const ValueKey('chat-read-aloud-voice-button'));
+      await tester.ensureVisible(speed);
+      await settleRoute(tester);
+      expect(speed.hitTestable(), findsOneWidget);
+      expect(voice.hitTestable(), findsOneWidget);
+      expect(
+        find.descendant(of: voice, matching: find.text('Standard voice')),
+        findsOneWidget,
+      );
+      expect(voiceRootReads, 0);
+      expect(tester.getTopLeft(speed).dy, tester.getTopLeft(voice).dy);
+      expect(notifications.visibleSessionId, 'sess-md-baseline');
+      await unmount(tester);
+    });
+  }
+  if (manualVoiceOnly) {
+    testWidgets(
+      'Chat picker changes the manual default, not the legacy voice',
+      (tester) async {
+        const manualKey = 'voice_saved_profile_manual_read_aloud_v1';
+        final legacy = await seedVoice(tester, name: 'Inherited fixture');
+        final prior = await seedVoice(tester, name: 'Manual fixture');
+        final next = await seedVoice(tester, name: 'Next manual fixture');
+        await pumpChat(
+          tester,
+          voicePrefs: {
+            localVoiceProfileActiveKey: legacy.id,
+            manualKey: prior.id,
+          },
+        );
+        final voice = find.byKey(
+          const ValueKey('chat-read-aloud-voice-button'),
+        );
+        Finder label(String name) =>
+            find.descendant(of: voice, matching: find.text(name));
+        final app = tester.state<HermesAppState>(find.byType(HermesApp));
+        final current = _ChatReadAloudEngine();
+        final replacement = _ChatReadAloudEngine();
+        addTearDown(() {
+          for (final engine in [current, replacement]) {
+            if (!engine.finish.isCompleted) engine.finish.complete();
+          }
+        });
+        final played = <String>[];
+        app.voice.debugVoiceProfileTtsFactory = (id) {
+          played.add(id);
+          return id == prior.id ? current : replacement;
+        };
+        app.voice.prepareReadAloudPlayback = () async => true;
+        await waitForVoiceText(tester, label(prior.name));
+        await tester.ensureVisible(voice);
+        await settleRoute(tester);
+        await tester.tap(find.byTooltip('Read aloud').hitTestable());
+        await settleRoute(tester);
+        expect(played, [prior.id]);
+        final stops = current.stops;
+        final owner = app.voice.readAloud.value.messageKey;
+
+        await tester.tap(voice.hitTestable());
+        await settleRoute(tester);
+        await waitForVoiceText(tester, find.text(next.name));
+        await tester.tap(find.text(next.name).hitTestable());
+        await pumpUntilVoiceIo(
+          tester,
+          () => label(next.name).evaluate().isNotEmpty,
+        );
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString(manualKey), next.id);
+        expect(prefs.getString(localVoiceProfileActiveKey), legacy.id);
+        expect(app.voice.useLocalProfileForAutoRead, isFalse);
+        expect(app.voice.useLocalProfileForLiveVoice, isFalse);
+        expect(current.stops, stops);
+        expect(app.voice.readAloud.value.messageKey, owner);
+        expect(app.voice.readAloud.value.isActive, isTrue);
+        expect(played, [prior.id]);
+
+        await tester.tap(find.byTooltip('Pause reading').hitTestable());
+        await settleRoute(tester);
+        await tester.tap(find.byTooltip('Continue reading').hitTestable());
+        await settleRoute(tester);
+        expect(played, [prior.id, next.id]);
+        await app.voice.stopAndDiscardReadAloud();
+        current.finish.complete();
+        replacement.finish.complete();
+
+        await tester.tap(voice.hitTestable());
+        await settleRoute(tester);
+        final inherit = find.text('Use previously configured voice');
+        await waitForVoiceText(tester, inherit);
+        await tester.tap(inherit.hitTestable());
+        await pumpUntilVoiceIo(
+          tester,
+          () => label(legacy.name).evaluate().isNotEmpty,
+        );
+        expect(prefs.getString(manualKey), isNull);
+        expect(prefs.getString(localVoiceProfileActiveKey), legacy.id);
+        await drainVoiceReads(tester);
+        await unmount(tester);
+        await tester.pump(const Duration(seconds: 1));
+      },
     );
-    expect(voiceRootReads, 0);
-    expect(tester.getTopLeft(speed).dy, tester.getTopLeft(voice).dy);
-    expect(notifications.visibleSessionId, 'sess-md-baseline');
-    await unmount(tester);
-  });
+
+    return;
+  }
 
   testWidgets(
     'Chat voice picker rejects a result delivered from under a page',
@@ -556,11 +663,17 @@ void main() {
       );
       expect(notifications.visibleSessionId, isNull);
 
+      await tester.binding.setSurfaceSize(const Size(800, 420));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pump();
       final restore = find.descendant(
         of: page,
         matching: find.text('Use previous voice'),
       );
-      await waitForVoiceText(tester, restore);
+      final libraryScroll = find.descendant(
+        of: find.byKey(const ValueKey('voice-profiles-library')),
+        matching: find.byType(Scrollable),
+      );
       expect(prefs.getString(localVoiceProfileActiveKey), profile.id);
       final automatic = _ChatReadAloudEngine();
       addTearDown(() {
@@ -581,12 +694,31 @@ void main() {
         of: restore,
         matching: find.byType(HermesSecondaryButton),
       );
+      // The first library read inserts rows above Restore. At compact height
+      // this can move a previously visible restore button out of the viewport.
+      // Wait for the library-ready New profile row, then scroll to Restore.
+      final newProfile = find.descendant(
+        of: page,
+        matching: find.text('New profile'),
+      );
+      final scrollState = tester.state<ScrollableState>(libraryScroll);
       await pumpUntilVoiceIo(tester, () {
-        final controls = tester.widgetList<HermesSecondaryButton>(
-          restoreButton,
+        if (newProfile.evaluate().isNotEmpty) return true;
+        final position = scrollState.position;
+        final next = (position.pixels + 120).clamp(
+          0.0,
+          position.maxScrollExtent,
         );
-        return controls.any((button) => button.onTap != null);
+        position.jumpTo(next > position.pixels ? next : 0);
+        return false;
       });
+      expect(newProfile, findsOneWidget);
+      await tester.scrollUntilVisible(
+        restore,
+        120,
+        scrollable: libraryScroll,
+        maxScrolls: 30,
+      );
       expect(
         tester.widget<HermesSecondaryButton>(restoreButton).onTap,
         isNotNull,
@@ -611,6 +743,8 @@ void main() {
       await tester.binding.handlePopRoute();
       await settleRoute(tester);
       expect(page, findsNothing);
+      await tester.binding.setSurfaceSize(null);
+      await tester.pump();
       expect(chat, findsOneWidget);
       expect(notifications.visibleSessionId, 'sess-md-baseline');
 
@@ -620,6 +754,9 @@ void main() {
         find.descendant(of: speed, matching: find.text('1×')),
         findsOneWidget,
       );
+      await tester.ensureVisible(voice);
+      await settleRoute(tester);
+      expect(voice.hitTestable(), findsOneWidget);
       await tester.tap(voice.hitTestable());
       await settleRoute(tester);
       await waitForVoiceText(

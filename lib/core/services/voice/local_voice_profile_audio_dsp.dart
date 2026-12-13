@@ -4,11 +4,16 @@ VoiceProfileMetrics _measure(Int16List samples, int rate, int? words) {
   final activity = _scan(samples, rate);
   final pitches = _pitch(samples, rate, activity.threshold);
   final duration = samples.length / rate;
+  final pauseSamples = activity.pauses.fold<int>(
+    0,
+    (n, gap) => n + gap.$2 - gap.$1,
+  );
+  final speechSamples = activity.end - activity.first - pauseSamples;
   final rms = math.sqrt(activity.energy / samples.length);
   return VoiceProfileMetrics(
     durationSeconds: duration,
-    pauseSeconds:
-        activity.pauses.fold<int>(0, (n, gap) => n + gap.$2 - gap.$1) / rate,
+    pauseSeconds: pauseSamples / rate,
+    speechSeconds: speechSamples > 0 ? speechSamples / rate : null,
     // Silence is reported at the finite one-LSB measurement floor.
     levelDbfs: 20 * math.log(math.max(1.0, rms) / 32768) / math.ln10,
     medianPitchHz: pitches == null ? null : _percentile(pitches, 0.5),
