@@ -79,23 +79,6 @@ Map<String, String> currentGatewayPlatformStates(Map<String, dynamic>? status) {
   return result;
 }
 
-/// Reserva inferior que necesita una lista scrolleable para que el dock
-/// flotante no le tape el final.
-///
-/// El dock se pinta como overlay (ver `GeneralDockShell`: un `Stack` con el
-/// `body` debajo y el `Dock` encima) y NO reserva hueco por sí mismo. Ajustes
-/// no aplicaba ninguna reserva, así que su última sección ("Acerca de")
-/// quedaba detrás del dock (confirmado en dispositivo real). El cálculo es el
-/// mismo que ya usa Inicio: alto de la barra (48) + su separación del borde
-/// (12) + el `lift` máximo del estilo "Flotante" (6) + el inset seguro
-/// inferior del sistema + un margen de aire.
-///
-/// Con el interruptor global "Usar dock flotante" apagado el dock no existe,
-/// así que no se reserva nada: dejar el hueco muerto sería el bug opuesto.
-@visibleForTesting
-double dockScrollReservation(BuildContext context, {required bool useDock}) =>
-    useDock ? 48 + 12 + 6 + MediaQuery.paddingOf(context).bottom + 16 : 0;
-
 /// Presentación de la fila de temas en Ajustes. Mantenerla pura evita que un
 /// id personalizado pase por `presetById` y se anuncie falsamente como Amber.
 final class SettingsThemePresentation {
@@ -194,23 +177,12 @@ class SettingsScreen extends StatelessWidget {
         connection: conn,
         connManager: connManager,
         includeSettingsAction: false,
-        // El dock se pinta ENCIMA de este cuerpo, así que la lista tiene que
-        // reservar su hueco o la última sección ("Acerca de") queda detrás de
-        // la barra. `ListenableBuilder` es necesario porque el interruptor
-        // "Usar dock flotante" vive en esta misma pantalla: al apagarlo la
-        // reserva debe desaparecer sin salir y volver a entrar.
-        body: ListenableBuilder(
-          listenable: DockPreferencesController.instance.listenable,
-          builder: (context, _) => ListView(
-            padding: EdgeInsets.fromLTRB(
-              16,
-              0,
-              16,
-              dockScrollReservation(
-                context,
-                useDock: DockPreferencesController.instance.value.useDock,
-              ),
-            ),
+        body: SafeArea(
+          top: false,
+          left: false,
+          right: false,
+          child: ListView(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
             children: [
               // Orden de secciones: de lo esencial (a qué instancia hablas) a lo
               // avanzado, con voz y notificaciones como apartados propios en vez

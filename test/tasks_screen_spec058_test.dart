@@ -6,11 +6,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/models/kanban.dart';
 import 'package:hermes_android/core/screens/tasks_screen.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
+import 'package:hermes_android/core/services/dock_preferences_store.dart';
 import 'package:hermes_android/core/services/kanban_client.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   final connection = SavedConnection(
@@ -52,6 +54,165 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  Future<List<String>> pumpDockedTasks(
+    WidgetTester tester, {
+    bool hasTask = true,
+  }) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
+    tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 24);
+    addTearDown(tester.view.reset);
+    SharedPreferences.setMockInitialValues({});
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    final dock = DockPreferencesController.instance;
+    await dock.ensureLoaded();
+    await dock.setUseDock(true);
+    addTearDown(() => dock.setUseDock(true));
+    final creates = <String>[];
+    final dashboard = DashboardClient(
+      host: '127.0.0.1',
+      manualToken: 'test-only',
+      httpClientOverride: MockClient((request) async {
+        switch (request.url.path) {
+          case '/api/plugins/kanban/board':
+            return http.Response(
+              jsonEncode({
+                'columns': [
+                  if (hasTask)
+                    {
+                      'name': 'todo',
+                      'tasks': [
+                        {'id': 'task-1', 'title': 'Seed', 'status': 'todo'},
+                      ],
+                    },
+                ],
+              }),
+              200,
+            );
+          case '/api/plugins/kanban/profiles':
+            return http.Response('{"profiles":[]}', 200);
+          case '/api/plugins/kanban/tasks':
+            if (request.method == 'POST') {
+              creates.add(jsonDecode(request.body)['title'] as String);
+            }
+            return http.Response('{}', 200);
+          default:
+            return http.Response('{}', 404);
+        }
+      }),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.fromId('dark'),
+        localizationsDelegates: Strings.localizationsDelegates,
+        supportedLocales: Strings.supportedLocales,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: TasksScreen(
+          connection: connection,
+          connManager: manager,
+          clientOverride: KanbanClient(connection, dashboardClient: dashboard),
+          eventStreamOverride: const Stream.empty(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return creates;
+  }
+
+  testWidgets('Tasks only leaves extra list padding for a visible FAB', (
+    tester,
+  ) async {
+    await pumpDockedTasks(tester);
+    final list = find.ancestor(
+      of: find.text('Seed'),
+      matching: find.byType(ListView),
+    );
+    double padding() => tester
+        .widget<ListView>(list)
+        .padding!
+        .resolve(TextDirection.ltr)
+        .bottom;
+    final fab = find.byType(FloatingActionButton);
+    expect(fab, findsNothing);
+    expect(padding(), 16);
+
+    final dock = DockPreferencesController.instance;
+    await dock.setUseDock(false);
+    await tester.pumpAndSettle();
+    expect(fab.hitTestable(), findsOneWidget);
+    expect(padding(), greaterThan(100));
+  });
+
+  testWidgets(
+    'empty Tasks body scrolls its actions above the dock at large type',
+    (tester) async {
+      await pumpDockedTasks(tester, hasTask: false);
+      expect(tester.takeException(), isNull);
+      final help = find.text('How it works');
+      expect(help, findsOneWidget);
+      final scroll = find.ancestor(
+        of: help,
+        matching: find.byType(SingleChildScrollView),
+      );
+      await tester.drag(scroll, const Offset(0, -900));
+      await tester.pumpAndSettle();
+      expect(help.hitTestable(), findsOneWidget);
+      expect(
+        tester.getRect(help).bottom,
+        lessThanOrEqualTo(
+          tester
+              .getRect(find.byKey(const ValueKey('general-mode-floating-dock')))
+              .top,
+        ),
+      );
+    },
+  );
+
+  testWidgets('dock quick-create scrolls to Create with large type and IME', (
+    tester,
+  ) async {
+    final creates = await pumpDockedTasks(tester);
+    await tester.tap(find.byKey(const ValueKey('general-mode-dock-create')));
+    await tester.pumpAndSettle();
+    final field = find.byType(TextField);
+    await tester.enterText(field, 'Keep this title');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 410);
+    tester.view.padding = const FakeViewPadding(top: 24);
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final create = find.widgetWithText(FilledButton, 'Create');
+    expect(create, findsOneWidget);
+    expect(
+      create.hitTestable(),
+      findsNothing,
+      reason: 'fixture must require scrolling',
+    );
+    final menu = find.ancestor(
+      of: create,
+      matching: find.byType(SingleChildScrollView),
+    );
+    await tester.drag(menu, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    expect(create.hitTestable(), findsOneWidget);
+    expect(tester.getRect(create).bottom, lessThanOrEqualTo(230));
+    await tester.tap(create);
+    tester.view.viewInsets = const FakeViewPadding();
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
+    await tester.pumpAndSettle();
+    expect(creates, ['Keep this title']);
+    expect(field, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'detalle hidrata, mantiene error abierto y reintenta en la hoja',

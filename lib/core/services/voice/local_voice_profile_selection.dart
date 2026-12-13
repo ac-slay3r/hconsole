@@ -16,13 +16,16 @@ class LocalVoiceProfileSelection {
   final SharedPreferences _prefs;
   bool _changing = false;
   String? _id;
+  int _revision = 0;
   bool get changing => _changing;
   String? get id => _id;
+  int get revision => _revision;
 
   Future<void> select(String id) async {
     if (id.isEmpty) throw ArgumentError('Missing voice profile ID');
     if (_changing) throw StateError('Voice profile selection is busy');
     if (_id == id) return;
+    _revision++;
     _changing = true;
     try {
       if (!await _prefs.setString(localVoiceProfileActiveKey, id)) {
@@ -37,6 +40,7 @@ class LocalVoiceProfileSelection {
   Future<void> restore() async {
     if (_changing) throw StateError('Voice profile selection is busy');
     if (_id == null) return;
+    _revision++;
     _changing = true;
     try {
       if (!await _prefs.remove(localVoiceProfileActiveKey)) {

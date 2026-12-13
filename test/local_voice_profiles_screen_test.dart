@@ -4,16 +4,62 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/screens/local_voice_profiles_screen.dart';
+import 'package:hermes_android/core/services/secure_storage.dart';
+import 'package:hermes_android/core/services/voice/local_voice_clone_controller.dart';
 import 'package:hermes_android/core/services/voice/local_voice_profile.dart';
+import 'package:hermes_android/core/services/voice/model_download.dart';
+import 'package:hermes_android/core/services/voice/voice_service.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/core/widgets/hermes_ui.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'voice/local_voice_clone_wav_fixture.dart';
+
+class _CloneFixture {
+  _CloneFixture({this.installed = false, this.saved = false, this.selected});
+
+  bool installed;
+  bool saved;
+  final bool Function()? selected;
+  bool failRemoval = false;
+  int removals = 0;
+  int installs = 0;
+  int downloadCancels = 0;
+  late void Function(double) progress;
+  Completer<void> download = Completer<void>();
+  Completer<void>? checkGate;
+  late final controller = LocalVoiceCloneController(
+    checkModel: () async {
+      await checkGate?.future;
+      return installed;
+    },
+    downloadModel: (onProgress) async {
+      installs++;
+      progress = onProgress;
+      await download.future;
+    },
+    cancelModelInstall: () => downloadCancels++,
+    checkSavedVoice: () async => saved,
+    isVoiceSelected: selected,
+    saveVoice: (_) async => fail('The studio replaced the old clone'),
+    deleteVoice: () async {
+      removals++;
+      if (failRemoval) throw StateError('/private/reference.wav');
+      saved = false;
+    },
+    record: () async => fail('The legacy controller recorded audio'),
+    finishRecording: () async => fail('The legacy controller recorded audio'),
+    playPreview: (_, _) async => fail('The legacy controller played audio'),
+    cancelPreview: () async {},
+    closeRecorder: () async {},
+  );
+}
 
 class _Studio implements VoiceProfileStudio {
   final profiles = <LocalVoiceProfile>[];
   final references = <String, Uint8List>{};
+  bool unreadableLibrary = false;
   @override
   String? activeProfileId;
   final played = <Uint8List>[];
@@ -30,6 +76,7 @@ class _Studio implements VoiceProfileStudio {
   int cancels = 0;
   int stops = 0;
   int deletes = 0;
+  int legacyReads = 0;
   int _serial = 0;
 
   VoiceProfileComparison result({bool sameWords = false}) =>
@@ -57,11 +104,19 @@ class _Studio implements VoiceProfileStudio {
   @override
   Future<bool> modelInstalled() async => true;
   @override
-  Future<List<LocalVoiceProfile>> listProfiles() async => [...profiles];
+  Future<List<LocalVoiceProfile>> listProfiles() async {
+    if (unreadableLibrary) throw StateError('unreadable profile');
+    return [...profiles];
+  }
+
   @override
   Future<Uint8List> loadReference(String id) async => references[id]!;
   @override
-  Future<Uint8List?> loadExistingCloneReference() async => legacy;
+  Future<Uint8List?> loadExistingCloneReference() async {
+    legacyReads++;
+    return legacy;
+  }
+
   @override
   Future<LocalVoiceProfile> createProfile({
     required String name,
@@ -135,8 +190,11 @@ class _Studio implements VoiceProfileStudio {
 Future<void> _open(
   WidgetTester tester,
   _Studio studio, {
+  LocalVoiceCloneController? cloneController,
+  VoiceService? replyVoice,
   Future<Uint8List?> Function()? pickWav,
   double textScale = 1,
+  bool settle = true,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -154,8 +212,12 @@ Future<void> _open(
           builder: (context) => TextButton(
             onPressed: () => Navigator.of(context).push<void>(
               MaterialPageRoute<void>(
-                builder: (_) =>
-                    LocalVoiceProfilesScreen(studio: studio, pickWav: pickWav),
+                builder: (_) => LocalVoiceProfilesScreen(
+                  studio: studio,
+                  cloneController: cloneController,
+                  replyVoice: replyVoice,
+                  pickWav: pickWav,
+                ),
               ),
             ),
             child: const Text('Open profiles'),
@@ -164,7 +226,7 @@ Future<void> _open(
       ),
     ),
   );
-  await _tap(tester, 'Open profiles');
+  await _tap(tester, 'Open profiles', settle: settle);
 }
 
 Future<void> _reveal(WidgetTester tester, Finder finder) async {
@@ -241,6 +303,238 @@ void _resume(WidgetTester tester) {
 }
 
 void main() {
+  testWidgets(
+    'Auto Read and Live Voice opt-ins are acknowledged independently',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final voice = VoiceService(prefs, SecureStorage());
+      addTearDown(voice.dispose);
+      final studio = _Studio()..activeProfileId = 'saved-profile';
+      await _open(tester, studio, replyVoice: voice);
+      await _tap(tester, 'Use profile for Auto Read');
+      expect(voice.useLocalProfileForAutoRead, isTrue);
+      expect(voice.useLocalProfileForLiveVoice, isFalse);
+      await _tap(tester, 'Use profile for Live Voice replies');
+      expect(voice.useLocalProfileForLiveVoice, isTrue);
+      expect(voice.useLocalProfileForAutoRead, isTrue);
+      await _tap(tester, 'Use profile for Auto Read');
+      expect(voice.useLocalProfileForAutoRead, isFalse);
+      expect(voice.useLocalProfileForLiveVoice, isTrue);
+      expect(studio.activeProfileId, 'saved-profile');
+      await tester.pumpWidget(const SizedBox.shrink());
+      final reopened = VoiceService(prefs, SecureStorage());
+      addTearDown(reopened.dispose);
+      expect(reopened.useLocalProfileForAutoRead, isFalse);
+      expect(reopened.useLocalProfileForLiveVoice, isTrue);
+    },
+  );
+
+  testWidgets('model download is opt-in, shows progress and retries failure', (
+    tester,
+  ) async {
+    final clone = _CloneFixture();
+    addTearDown(clone.controller.close);
+    final studio = _Studio();
+    await _open(tester, studio, cloneController: clone.controller);
+    expect(clone.installs, 0);
+    expect(await _primaryEnabled(tester, 'New profile'), isFalse);
+    await _tap(tester, 'Download model', settle: false);
+    expect(clone.installs, 1);
+    clone.progress(.42);
+    await tester.pump();
+    expect(find.text('42%'), findsOneWidget);
+    expect(await _primaryEnabled(tester, 'New profile'), isFalse);
+    clone.download.completeError(StateError('/sensitive/local/path'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('/sensitive/local/path'), findsNothing);
+    clone.download = Completer<void>();
+    await _tap(tester, 'Retry download', settle: false);
+    expect(clone.installs, 2);
+    clone.installed = true;
+    clone.download.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Model ready'), findsOneWidget);
+    await _tap(tester, 'New profile');
+    expect(find.text('Record my voice').hitTestable(), findsOneWidget);
+    expect(studio.starts, 0);
+  });
+
+  testWidgets('reopening My Voices recovers after a shared model check', (
+    tester,
+  ) async {
+    final check = Completer<void>();
+    final clone = _CloneFixture(installed: true)..checkGate = check;
+    addTearDown(clone.controller.close);
+    await _open(
+      tester,
+      _Studio(),
+      cloneController: clone.controller,
+      settle: false,
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(clone.controller.isBusy, isTrue);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Open profiles');
+    expect(find.text('Checking for the voice model…'), findsOneWidget);
+    check.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Model ready'), findsOneWidget);
+    expect(await _primaryEnabled(tester, 'New profile'), isTrue);
+  });
+
+  testWidgets('Cancel download waits for cleanup before retry is allowed', (
+    tester,
+  ) async {
+    final clone = _CloneFixture();
+    addTearDown(clone.controller.close);
+    await _open(tester, _Studio(), cloneController: clone.controller);
+    await _tap(tester, 'Download model', settle: false);
+    final retiredProgress = clone.progress;
+    clone.progress(.9);
+    await tester.pump();
+    await _tap(tester, 'Cancel download', settle: false);
+    expect(clone.downloadCancels, 1);
+    expect(find.text('Canceling download…'), findsOneWidget);
+    clone.progress(.97);
+    await tester.pump();
+    expect(find.text('97%'), findsNothing);
+    expect(find.text('Retry download'), findsNothing);
+    expect(await _primaryEnabled(tester, 'New profile'), isFalse);
+
+    clone.download.completeError(const ModelDownloadCancelled());
+    await tester.pumpAndSettle();
+    await _reveal(tester, find.text('Model download canceled.'));
+    expect(clone.controller.isBusy, isFalse);
+    expect(clone.controller.error, isNull);
+    expect(find.text('Model ready'), findsNothing);
+    retiredProgress(.61);
+    await tester.pump();
+    expect(find.text('61%'), findsNothing);
+    clone.download = Completer<void>();
+    await _tap(tester, 'Retry download', settle: false);
+    expect(clone.installs, 2);
+    retiredProgress(.77);
+    await tester.pump();
+    expect(find.text('77%'), findsNothing);
+    clone.installed = true;
+    clone.download.complete();
+    await tester.pumpAndSettle();
+    expect(await _primaryEnabled(tester, 'New profile'), isTrue);
+    expect(clone.downloadCancels, 1);
+  });
+
+  testWidgets('activating a draft cannot create or update a saved profile', (
+    tester,
+  ) async {
+    final studio = _Studio();
+    await _open(tester, studio);
+    await _tap(tester, 'New profile');
+    await _enter(tester, 'voice-profile-name', 'Saved but not active');
+    await _tap(tester, 'Import Clone My Voice reference');
+    await _tap(tester, 'Compare voices');
+    await _tap(tester, 'Use for Read Aloud');
+    expect(studio.profiles, isEmpty);
+    expect(studio.activeProfileId, isNull);
+
+    await _tap(tester, 'Save preset');
+    final profile = studio.profiles.single;
+    expect(studio.activeProfileId, isNull);
+    await _enter(tester, 'voice-profile-name', 'Unsaved name');
+    await _tap(tester, 'Use for Read Aloud');
+    expect(studio.profiles.single.name, profile.name);
+    expect(studio.activeProfileId, isNull);
+    await _tap(tester, 'Save preset');
+    expect(studio.activeProfileId, isNull);
+
+    await _tap(tester, 'Use for Read Aloud');
+    expect(studio.activeProfileId, profile.id);
+    expect(studio.profiles.single.name, 'Unsaved name');
+    expect(studio.updates, [false]);
+  });
+
+  testWidgets('legacy clone is preserved, restored and separately removable', (
+    tester,
+  ) async {
+    final studio = _Studio();
+    final clone = _CloneFixture(
+      installed: true,
+      saved: true,
+      selected: () => studio.activeProfileId == null,
+    );
+    addTearDown(clone.controller.close);
+    await _open(tester, studio, cloneController: clone.controller);
+    await _reveal(tester, find.text('Your voice is used for Chat Read Aloud.'));
+    await _tap(tester, 'New profile');
+    expect(studio.legacyReads, 0);
+    expect(studio.profiles, isEmpty);
+    await _enter(tester, 'voice-profile-name', 'Keeps the original');
+    await _tap(tester, 'Import Clone My Voice reference');
+    expect(studio.legacyReads, 1);
+    await _tap(tester, 'Compare voices');
+    await _tap(tester, 'Save preset');
+    final profile = studio.profiles.single;
+    expect(studio.activeProfileId, isNull);
+    expect(clone.saved, isTrue);
+    expect(clone.removals, 0);
+    expect(studio.references[profile.id], orderedEquals(studio.legacy));
+    expect(studio.references[profile.id], isNot(same(studio.legacy)));
+    await _tap(tester, 'Use for Read Aloud');
+    expect(studio.activeProfileId, profile.id);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Use previous voice');
+    expect(studio.activeProfileId, isNull);
+    await _reveal(tester, find.text('Your voice is used for Chat Read Aloud.'));
+    await _tap(tester, 'Use for Read Aloud');
+
+    await _tap(tester, 'Remove saved clone');
+    await _tap(tester, 'Keep voice');
+    expect(clone.removals, 0);
+    clone.failRemoval = true;
+    await _tap(tester, 'Remove saved clone');
+    await tester.tap(find.text('Remove saved clone').hitTestable().last);
+    await tester.pumpAndSettle();
+    expect(clone.removals, 1);
+    expect(clone.saved, isTrue);
+    await _reveal(tester, find.text('Couldn’t remove your voice. Try again.'));
+    expect(find.textContaining('/private/reference.wav'), findsNothing);
+    expect(
+      find.textContaining('Couldn’t check for the voice model'),
+      findsNothing,
+    );
+    clone.failRemoval = false;
+    await _tap(tester, 'Remove saved clone');
+    await tester.tap(find.text('Remove saved clone').hitTestable().last);
+    await tester.pumpAndSettle();
+    expect(clone.removals, 2);
+    expect(clone.saved, isFalse);
+    expect(studio.activeProfileId, profile.id);
+    expect(studio.profiles.single, profile);
+    expect(studio.references[profile.id], orderedEquals(studio.legacy));
+  });
+
+  testWidgets('an unreadable library does not trap the active selection', (
+    tester,
+  ) async {
+    final studio = _Studio()
+      ..activeProfileId = 'unreadable'
+      ..unreadableLibrary = true;
+    await _open(tester, studio);
+    expect(
+      find.text('Couldn’t load voice profiles. Try again.'),
+      findsOneWidget,
+    );
+    await _tap(tester, 'Use previous voice');
+    expect(studio.activeProfileId, isNull);
+    expect(
+      find.text('Couldn’t load voice profiles. Try again.'),
+      findsOneWidget,
+    );
+    expect(find.text('Use previous voice'), findsNothing);
+  });
+
   test('pause metric label qualifies the cutoff in both catalogs', () {
     expect(
       lookupStrings(const Locale('en')).localVoiceProfilesPauseTime,
@@ -257,10 +551,10 @@ void main() {
     (tester) async {
       final studio = _Studio();
       await _open(tester, studio);
-      expect(find.text('Voice Profiles'), findsOneWidget);
+      expect(find.text('My Voices'), findsOneWidget);
       await _tap(tester, 'New profile');
       await _enter(tester, 'voice-profile-name', 'Studio voice');
-      await _tap(tester, 'Copy Clone My Voice reference');
+      await _tap(tester, 'Import Clone My Voice reference');
       await _enter(
         tester,
         'voice-profile-transcript',
@@ -392,6 +686,8 @@ void main() {
       final wpm = find.text('Script-matched words per minute');
       await _reveal(tester, wpm);
       expect(find.text('123'), findsNWidgets(3));
+      await _tap(tester, 'Save preset');
+      expect(studio.activeProfileId, isNull);
       await _tap(tester, 'Use for Read Aloud');
       final profile = studio.profiles.single;
       expect(studio.activeProfileId, profile.id);
@@ -416,7 +712,7 @@ void main() {
     await _open(tester, studio);
     await _tap(tester, 'New profile');
     await _enter(tester, 'voice-profile-name', 'Held voice');
-    await _tap(tester, 'Copy Clone My Voice reference');
+    await _tap(tester, 'Import Clone My Voice reference');
     await _tap(tester, 'Compare voices', settle: false);
     await _tap(tester, 'Stop preview', settle: false);
     studio.compareGate!.complete(studio.result());
@@ -463,7 +759,7 @@ void main() {
     await tester.pumpAndSettle();
     gate.complete(voiceWav(pcm: [9, 0]));
     await tester.pumpAndSettle();
-    expect(find.text('Voice Profiles'), findsOneWidget);
+    expect(find.text('My Voices'), findsOneWidget);
     await _tap(tester, 'New profile');
     expect(find.text('Reference ready'), findsNothing);
   });

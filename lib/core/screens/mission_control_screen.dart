@@ -2394,36 +2394,27 @@ class _MissionControlScreenState extends State<MissionControlScreen>
             textScale: media.textScaler.scale(1),
             reducedMotion: media.disableAnimations,
           );
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              Padding(
-                padding: EdgeInsets.only(
-                  bottom: _surfaceCoordinator.scrollReservation,
-                ),
-                child: _buildBody(copy),
-              ),
-              AnimatedBuilder(
-                animation: _surfaceCoordinator,
-                builder: (context, _) => _surfaceCoordinator.dockVisible
-                    ? Dock(
-                        profileId: DockProfileId.bots,
-                        coordinator: _surfaceCoordinator,
-                        // Mismo inset que reserva el cuerpo de esta pantalla
-                        // (`scrollReservation`), para que dock y contenido no
-                        // discrepen.
-                        bottomInset: _surfaceCoordinator.bottomInset,
-                        showBackContext: dockShowsBack(context),
-                        onBack: () => Navigator.of(context).maybePop(),
-                        // El "+" de Bots no ejecuta una acción única: abre la
-                        // bandeja con estas dos órbitas de creación (capa
-                        // opcional del dock; el perfil General no la usa).
-                        createOrbits: _botDockCreateOrbits(copy),
-                        actions: _botDockActions(),
-                      )
-                    : const SizedBox.shrink(),
-              ),
-            ],
+          return ListenableBuilder(
+            listenable: _surfaceCoordinator,
+            child: SafeArea(
+              top: false,
+              left: false,
+              right: false,
+              child: _buildBody(copy),
+            ),
+            builder: (context, body) => Dock(
+              body: body,
+              bodyGap: ChatSurfaceCoordinator.contentGap,
+              visible: _surfaceCoordinator.dockVisible,
+              profileId: DockProfileId.bots,
+              coordinator: _surfaceCoordinator,
+              bottomInset: _surfaceCoordinator.bottomInset,
+              showBackContext: dockShowsBack(context),
+              onBack: () => Navigator.of(context).maybePop(),
+              // The Bots dock opens a two-action tray instead of navigating.
+              createOrbits: _botDockCreateOrbits(copy),
+              actions: _botDockActions(),
+            ),
           );
         },
       ),

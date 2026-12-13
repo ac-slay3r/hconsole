@@ -104,8 +104,11 @@ import 'package:hermes_android/core/services/ssh_manager.dart';
 import 'package:hermes_android/core/services/ssh_session_service.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
+
+import 'package:hermes_android/core/services/voice/read_aloud_session.dart';
 import 'package:hermes_android/core/services/voice/stt_engine.dart';
 import 'package:hermes_android/core/services/voice/stt_remote.dart';
+import 'package:hermes_android/core/services/voice/tts_engine.dart';
 import 'package:hermes_android/core/services/voice/conversation/native_voice.dart';
 import 'package:hermes_android/core/services/voice/voice_phase.dart';
 import 'package:hermes_android/core/widgets/attachment_card.dart';
@@ -473,6 +476,23 @@ class _ScreenServerSttEngine implements SttEngine {
 
   @override
   Future<void> dispose() => delegate.dispose();
+}
+
+class _ChatAutoReadPlayer implements TtsEngine {
+  final words = <String>[];
+  Completer<void>? hold;
+
+  @override
+  Future<void> speak(String text) async {
+    words.add(text);
+    await hold?.future;
+  }
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> dispose() async {}
 }
 
 class _UiRewindGateway
@@ -2487,6 +2507,7 @@ void main() {
     CompressionRestoreStore? compressionRestoreStore,
     FlutterSecureStorage? draftSecureStorage,
     VoidCallback? beforeChatPush,
+    Future<void> Function(ActiveChat)? beforeChatMount,
     Duration chatRouteTransition = const Duration(milliseconds: 350),
     bool registerActiveChatsTearDown = true,
     int transcriptPageSizeForTesting = 120,
@@ -2635,6 +2656,7 @@ void main() {
     // bootstrap haya asentado, inmediatamente antes de montar el sujeto.
     secureStore.addAll(seededV3Drafts);
     beforeChatPush?.call();
+    if (beforeChatMount != null) await beforeChatMount(chat);
     final ctx = tester.element(find.byType(Navigator).first);
     Navigator.of(ctx).push(
       MaterialPageRoute(
@@ -4995,6 +5017,185 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final change in [
+    'opt out',
+    'opt out then back in before terminal',
+    'restore previous voice',
+    'late opt-in',
+    'stop',
+    'stop while unmounted',
+    'reopen unchanged',
+  ]) {
+    testWidgets('Chat Auto Read fences a held reply after $change', (
+      tester,
+    ) async {
+      final gateway = _UiRewindGateway();
+      final startedLocal = change != 'late opt-in';
+      final chat = await pumpChat(
+        tester,
+        connection: _remoteConn('auto-read-held'),
+        desktopGateway: gateway,
+        initialStoredSessionId: 'sess-test',
+        acquireDesktopRuntimeBeforeMount: true,
+        initialPreferences: {
+          'voice_auto_speak': true,
+          'voice_tts_engine': 'elevenlabs',
+          'voice_local_profile_auto_read': startedLocal,
+          'local_voice_profile_active_for_read_aloud': 'synthetic-a',
+        },
+      );
+      final voice = tester.state<HermesAppState>(find.byType(HermesApp)).voice;
+      final standard = _ChatAutoReadPlayer();
+      final local = _ChatAutoReadPlayer();
+      var standardFactories = 0;
+      final localProfiles = <String>[];
+      voice.prepareReadAloudPlayback = () async => true;
+      voice.debugTtsFactory = () {
+        standardFactories++;
+        return standard;
+      };
+      voice.debugVoiceProfileTtsFactory = (id) {
+        localProfiles.add(id);
+        return local;
+      };
+
+      Future<void> send(String text) async {
+        await tester.enterText(find.byType(TextField), text);
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.tap(find.byKey(const ValueKey('send')));
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(gateway.submissions.last, text);
+        expect(chat.isStreaming, isTrue);
+      }
+
+      // A real Chat terminal reaches the local engine when its route is valid.
+      await send('Control prompt');
+      gateway.emit('message.complete', {'text': 'Control reply.'});
+      await tester.pump();
+      expect(local.words, startedLocal ? ['Control reply.'] : isEmpty);
+      expect(localProfiles, startedLocal ? ['synthetic-a'] : isEmpty);
+      expect(standard.words, startedLocal ? isEmpty : ['Control reply.']);
+      expect(standardFactories, startedLocal ? 0 : 1);
+
+      await send('Held prompt');
+      expect(gateway.submissions, ['Control prompt', 'Held prompt']);
+      switch (change) {
+        case 'opt out':
+          expect(await voice.setUseLocalProfileForAutoRead(false), isTrue);
+        case 'opt out then back in before terminal':
+          expect(await voice.setUseLocalProfileForAutoRead(false), isTrue);
+          expect(voice.useLocalProfileForAutoRead, isFalse);
+          expect(await voice.setUseLocalProfileForAutoRead(true), isTrue);
+          expect(voice.useLocalProfileForAutoRead, isTrue);
+        case 'restore previous voice':
+          await voice.localVoiceProfiles.usePreviousVoice();
+          expect(voice.localVoiceProfiles.activeProfileId, isNull);
+          expect(await voice.setUseLocalProfileForAutoRead(false), isTrue);
+        case 'late opt-in':
+          expect(await voice.setUseLocalProfileForAutoRead(true), isTrue);
+        case 'stop':
+          await voice.stopAndDiscardReadAloud();
+        case 'stop while unmounted':
+        case 'reopen unchanged':
+          final screen = tester.widget<ChatScreen>(find.byType(ChatScreen));
+          Navigator.of(tester.element(find.byType(ChatScreen))).pop();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(find.byType(ChatScreen), findsNothing);
+          expect(chat.isStreaming, isTrue);
+          if (change == 'stop while unmounted') {
+            await voice.stopAndDiscardReadAloud();
+          }
+          Navigator.of(
+            tester.element(find.byType(Navigator).first),
+          ).push(MaterialPageRoute(builder: (_) => screen));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+      }
+      gateway.emit('message.complete', {'text': 'Held final reply.'});
+      await tester.pump();
+      expect(chat.state, ChatPipelineState.completed);
+      expect(chat.assistantContent, 'Held final reply.');
+      expect(standardFactories, startedLocal ? 0 : 1);
+      expect(standard.words, startedLocal ? isEmpty : ['Control reply.']);
+      if (change == 'reopen unchanged') {
+        expect(localProfiles, ['synthetic-a', 'synthetic-a']);
+        expect(local.words, ['Control reply.', 'Held final reply.']);
+        return;
+      }
+      expect(localProfiles, startedLocal ? ['synthetic-a'] : isEmpty);
+      expect(local.words, startedLocal ? ['Control reply.'] : isEmpty);
+
+      if (change == 'opt out then back in before terminal') {
+        await send('New prompt after re-enabling');
+        gateway.emit('message.complete', {'text': 'New local reply.'});
+        await tester.pump();
+        expect(local.words, ['Control reply.', 'New local reply.']);
+        expect(standardFactories, 0);
+      }
+      if (!voice.useLocalProfileForAutoRead) {
+        await send('Fresh prompt after opting out');
+        gateway.emit('message.complete', {'text': 'Fresh standard reply.'});
+        await tester.pump();
+        expect(standard.words, ['Fresh standard reply.']);
+        expect(standardFactories, 1);
+      }
+      if (!startedLocal) {
+        final held = local.hold = Completer<void>();
+        try {
+          await send('Fresh prompt after opting in');
+          gateway.emit('message.complete', {'text': 'Fresh local reply.'});
+          await tester.pump();
+          expect(localProfiles, ['synthetic-a']);
+          expect(local.words, ['Fresh local reply.']);
+          expect(voice.readAloud.value.phase, ReadAloudPhase.playing);
+          await voice.localVoiceProfiles.usePreviousVoice();
+          expect(voice.localVoiceProfiles.activeProfileId, isNull);
+          expect(voice.readAloud.value.phase, ReadAloudPhase.playing);
+          expect(standardFactories, 1);
+        } finally {
+          held.complete();
+          await tester.pump();
+        }
+      }
+    });
+  }
+
+  testWidgets('Chat Auto Read does not capture a turn from before mount', (
+    tester,
+  ) async {
+    final gateway = _UiRewindGateway();
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: gateway,
+      connection: _remoteConn('auto-read-before-mount'),
+      initialStoredSessionId: 'sess-test',
+      acquireDesktopRuntimeBeforeMount: true,
+      initialPreferences: const {'voice_auto_speak': true},
+      beforeChatMount: (chat) async {
+        expect(
+          await chat.send(
+            fullText: 'Already running',
+            model: 'hermes-agent',
+            history: const [],
+          ),
+          isTrue,
+        );
+        expect(chat.isStreaming, isTrue);
+      },
+    );
+    final voice = tester.state<HermesAppState>(find.byType(HermesApp)).voice;
+    final output = _ChatAutoReadPlayer();
+    voice.prepareReadAloudPlayback = () async => true;
+    voice.debugTtsFactory = () => output;
+    expect(gateway.submissions, ['Already running']);
+    gateway.emit('message.complete', {'text': 'Already running reply.'});
+    await tester.pump();
+    expect(chat.state, ChatPipelineState.completed);
+    expect(chat.assistantContent, 'Already running reply.');
+    expect(output.words, isEmpty);
+  });
 
   testWidgets(
     'message.complete warning surfaces once without replacing final text',
@@ -9108,11 +9309,14 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('send')));
       await tester.pump();
       expect(find.byType(AlertDialog), findsNothing);
-      for (var frame = 0; frame < 40 && chat.queuedTurns.isEmpty; frame++) {
+      final queueIo = Stopwatch()..start();
+      // File materialization and the durable outbox share the host I/O loop.
+      while (chat.queuedTurns.isEmpty &&
+          queueIo.elapsed < const Duration(seconds: 15)) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 5)),
         );
-        await tester.pump(const Duration(milliseconds: 10));
+        await tester.pump();
       }
 
       expect(chat.queuedTurns, hasLength(1));
@@ -12677,6 +12881,23 @@ void main() {
         final sharedOwner = route == 'cold shared' || replacesOwner;
         final allowsArbitraryFiles = sharedOwner || route == 'offline';
         final expectedCards = allowsArbitraryFiles ? 5 : 3;
+        Future<void> waitForAttachmentIo(
+          String operation,
+          bool Function() completed,
+        ) async {
+          // File hashing/copying uses the real event loop. Let it finish without
+          // advancing the fake clock for draft saves or Gateway timeouts.
+          final elapsed = Stopwatch()..start();
+          do {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(Duration.zero);
+            if (completed()) return;
+          } while (elapsed.elapsed < const Duration(seconds: 15));
+          fail('$route: timed out waiting for $operation');
+        }
+
         // The draft mutation fence is process-wide; don't leave test-owned
         // writes queued in a fake clock zone for the next widget fixture.
         addTearDown(LocalConversationCleanupFence.resetForTesting);
@@ -12773,20 +12994,15 @@ void main() {
           negotiated = gateway.connectCalls > connectsBeforePick;
           gateway.ready.complete();
         }
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        // The oversized-file notice is emitted after the entire batch has
+        // been processed. Wait for that separately from the exact chip count.
+        final limitNotice = find.textContaining(
+          allowsArbitraryFiles ? '8 MB' : '256 KB',
         );
-        for (
-          var frame = 0;
-          frame < 240 &&
-              find.byType(AttachmentCard).evaluate().length < expectedCards;
-          frame++
-        ) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 5)),
-          );
-          await tester.pump(const Duration(milliseconds: 10));
-        }
+        await waitForAttachmentIo(
+          'picker batch to finish',
+          () => limitNotice.evaluate().isNotEmpty,
+        );
 
         expect(picker.requestedAllowMultiple, isTrue);
         expect(picker.requestedType, FileType.any);
@@ -12804,10 +13020,7 @@ void main() {
           find.text('long.txt'),
           allowsArbitraryFiles ? findsOneWidget : findsNothing,
         );
-        expect(
-          find.textContaining(allowsArbitraryFiles ? '8 MB' : '256 KB'),
-          findsOneWidget,
-        );
+        expect(limitNotice, findsOneWidget);
         if (gateway != null) expect(negotiated, isTrue);
         expect(chat.usesSharedQueueForComposer, sharedOwner);
         if (replacesOwner) {
@@ -12860,18 +13073,10 @@ void main() {
         await tester.tap(
           find.descendant(of: firstCard, matching: find.byIcon(Icons.close)),
         );
-        await tester.pump();
-        for (
-          var frame = 0;
-          frame < 40 &&
-              draftsDir.listSync().whereType<File>().length >= expectedCards;
-          frame++
-        ) {
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 5)),
-          );
-          await tester.pump(const Duration(milliseconds: 10));
-        }
+        await waitForAttachmentIo(
+          'private draft copy to be removed',
+          () => draftsDir.listSync().whereType<File>().length < expectedCards,
+        );
         expect(find.byType(AttachmentCard), findsNWidgets(expectedCards - 1));
         expect(
           draftsDir.listSync().whereType<File>(),
@@ -13028,16 +13233,19 @@ void main() {
       tester
           .widget<MenuItemButton>(find.byType(MenuItemButton).last)
           .onPressed!();
-      for (
-        var frame = 0;
-        frame < 40 && find.byType(AttachmentCard).evaluate().isEmpty;
-        frame++
-      ) {
+      await tester.pump();
+      final pickIo = Stopwatch()..start();
+      bool canSend() => tester
+          .widget<ConsoleComposer>(find.byType(ConsoleComposer))
+          .sendEnabled;
+      // A nonempty draft can send again only once the pick has retired.
+      while (!canSend() && pickIo.elapsed < const Duration(seconds: 15)) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 5)),
         );
-        await tester.pump(const Duration(milliseconds: 10));
+        await tester.pump();
       }
+      expect(canSend(), isTrue, reason: 'Attachment pick did not finish');
 
       expect(find.byType(AttachmentCard), findsOneWidget);
       expect(
@@ -13110,21 +13318,28 @@ void main() {
       tester,
       attachmentMaterializer: (attachment) async => attachment,
     );
+    // Keep Send eligible regardless of how many images the batch publishes.
+    // Chat disables it while the serialized attachment mutation is in flight.
+    await tester.enterText(find.byType(TextField), 'Gallery draft');
     await tester.tap(find.byKey(const ValueKey('composer-add')));
     await tester.pump();
+    bool canSend() => tester
+        .widget<ConsoleComposer>(find.byType(ConsoleComposer))
+        .sendEnabled;
+    expect(canSend(), isTrue);
     tester
         .widget<MenuItemButton>(find.byType(MenuItemButton).at(1))
         .onPressed!();
-    for (
-      var frame = 0;
-      frame < 120 && find.byType(AttachmentCard).evaluate().length < 10;
-      frame++
-    ) {
+    await tester.pump();
+    // Yield for real file hashing without advancing draft or Gateway timers.
+    final elapsed = Stopwatch()..start();
+    while (!canSend() && elapsed.elapsed < const Duration(seconds: 15)) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 5)),
       );
-      await tester.pump(const Duration(milliseconds: 10));
+      await tester.pump(Duration.zero);
     }
+    expect(canSend(), isTrue, reason: 'Gallery batch did not finish');
 
     expect(fake.requestedMultiOptions?.limit, 10);
     expect(find.byType(AttachmentCard), findsNWidgets(10));
@@ -21753,7 +21968,15 @@ void main() {
       );
 
       final edit = find.byIcon(Icons.edit_outlined);
-      await tester.ensureVisible(edit);
+      // The reply controls take their own row. Scroll the previous message into
+      // view instead of assuming the compact keyboard viewport built it.
+      await tester.scrollUntilVisible(
+        edit,
+        80,
+        scrollable: find
+            .descendant(of: chatListFinder(), matching: find.byType(Scrollable))
+            .first,
+      );
       await tester.pumpAndSettle();
       expect(edit.hitTestable(), findsOneWidget);
       await tester.tap(edit);

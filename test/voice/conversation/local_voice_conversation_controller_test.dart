@@ -12,7 +12,10 @@ import 'package:hermes_android/core/services/voice/conversation/full_duplex_barg
 import 'package:hermes_android/core/services/voice/conversation/local_voice_conversation_controller.dart';
 import 'package:hermes_android/core/services/voice/hermes_pcm_stream.dart';
 import 'package:hermes_android/core/services/voice/hermes_speech_stream.dart';
+import 'package:hermes_android/core/services/voice/local_voice_profile_selection.dart';
+import 'package:hermes_android/core/services/voice/reply_playback_speed.dart';
 import 'package:hermes_android/core/services/voice/stt_engine.dart';
+import 'package:hermes_android/core/services/voice/tts_engine.dart';
 import 'package:hermes_android/core/services/voice/voice_latency_trace.dart';
 import 'package:hermes_android/core/services/voice/voice_phase.dart';
 import 'package:hermes_android/core/services/voice/voice_service.dart';
@@ -46,6 +49,7 @@ class _FakeVoice extends VoiceService {
   bool holdSpeech = false;
   bool acceptSpeech = true;
   bool holdStopSpeaking = false;
+  bool useRealLocalPlaybackStop = false;
   bool releaseSpeechBeforeStopCompletes = false;
   bool captureReadyAutomatically = true;
   Object? waitSpeechError;
@@ -158,7 +162,7 @@ class _FakeVoice extends VoiceService {
   Future<void> stopSpeaking() async {
     stopSpeakingCalls++;
     voiceExitCalls.add('stopSpeaking');
-    if (nativeSpeechStreamingAvailable) {
+    if (nativeSpeechStreamingAvailable || useRealLocalPlaybackStop) {
       await super.stopSpeaking();
     }
     if (releaseSpeechBeforeStopCompletes) _interruptSpeech();
@@ -194,6 +198,29 @@ class _FakeVoice extends VoiceService {
     voiceExitCalls.add('disposeTts');
     await disposeTtsGate?.future;
   }
+}
+
+class _ProfileSpeech implements RateAwareTtsEngine {
+  final spoken = <(String, ReplyPlaybackSpeed)>[];
+  Completer<void>? hold;
+  bool fails = false;
+  int stops = 0;
+  int disposals = 0;
+
+  @override
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
+    spoken.add((text, playbackSpeed));
+    if (fails) throw StateError('Synthetic player failure');
+    await hold?.future;
+  }
+
+  @override
+  Future<void> stop() async => stops++;
+  @override
+  Future<void> dispose() async => disposals++;
 }
 
 class _ControllerSpeechSocket implements HermesSpeechSocket {
@@ -725,6 +752,200 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() => SharedPreferences.setMockInitialValues({'app_locale': 'es'}));
+
+  test(
+    'local Live Voice sends input normally and speaks only the final reply',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        'app_locale': 'en',
+        localVoiceProfileActiveKey: 'profile-a',
+        'voice_local_profile_live_voice': true,
+      });
+      final h = await _harness();
+      addTearDown(h.close);
+      final profile = _ProfileSpeech();
+      final selected = <String>[];
+      h.voice.debugVoiceProfileTtsFactory = (id) {
+        selected.add(id);
+        return profile;
+      };
+      final partialReached = h.chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.token,
+      );
+      h.voice.captures.single.add(const SttResult('Synthetic input', true));
+      await _waitFor(
+        () => h.gateway.runBodies.length == 1 && h.chat.currentRunId != null,
+      );
+      h.gateway.token(1, 'Provisional output must not play.');
+      await partialReached;
+      await pumpEventQueue();
+      expect(h.voice.spoken, isEmpty);
+      expect(h.voice.prewarmed, isEmpty);
+      expect(profile.spoken, isEmpty);
+
+      await h.gateway.complete(1, 'Corrected final answer.');
+      await _waitFor(() => h.voice.captures.length == 2);
+      expect(profile.spoken, [
+        ('Corrected final answer.', ReplyPlaybackSpeed.normal),
+      ]);
+      expect(selected, ['profile-a']);
+      expect(h.voice.spoken, isEmpty);
+      expect(h.voice.prewarmed, isEmpty);
+      expect(
+        h.gateway.runBodies.single.toString(),
+        contains('Synthetic input'),
+      );
+    },
+  );
+
+  test(
+    'paired native Live Voice never starts remote speech under local opt-in',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        'app_locale': 'en',
+        localVoiceProfileActiveKey: 'profile-a',
+        'voice_local_profile_live_voice': true,
+      });
+      final h = await _harness();
+      addTearDown(h.close);
+      var opens = 0;
+      final socket = _ControllerSpeechSocket();
+      final sink = _ControllerPcmSink();
+      _enableStreamingVoice(h.voice, socket, sink, onOpen: () => opens++);
+      final profile = _ProfileSpeech();
+      h.voice.debugVoiceProfileTtsFactory = (_) => profile;
+      final partialReached = h.chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.token,
+      );
+      h.voice.captures.single.add(
+        const SttResult('Native input still sent', true),
+      );
+      await _waitFor(
+        () => h.gateway.runBodies.length == 1 && h.chat.currentRunId != null,
+      );
+      h.gateway.token(1, 'Synthetic streamed reply.');
+      await partialReached;
+      await pumpEventQueue();
+      expect(opens, 0);
+      await h.gateway.complete(1, 'Synthetic final reply.');
+      await _waitFor(() => h.voice.captures.length == 2);
+      expect(opens, 0);
+      expect(socket.sent, isEmpty);
+      expect(h.voice.spoken, isEmpty);
+      expect(profile.spoken, isEmpty);
+      expect(
+        h.gateway.runBodies.single.toString(),
+        contains('Native input still sent'),
+      );
+    },
+  );
+
+  test(
+    'local Live Voice skips a terminal with no authoritative final text',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        'app_locale': 'en',
+        localVoiceProfileActiveKey: 'profile-a',
+        'voice_local_profile_live_voice': true,
+      });
+      final h = await _harness();
+      addTearDown(h.close);
+      final profile = _ProfileSpeech();
+      h.voice.debugVoiceProfileTtsFactory = (_) => profile;
+      final partialReached = h.chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.token,
+      );
+      h.voice.captures.single.add(const SttResult('Synthetic input', true));
+      await _waitFor(
+        () => h.gateway.runBodies.length == 1 && h.chat.currentRunId != null,
+      );
+      h.gateway.token(1, 'Not proof of a final answer.');
+      await partialReached;
+      await h.gateway.complete(1, '');
+      await _waitFor(() => h.voice.captures.length == 2);
+      expect(profile.spoken, isEmpty);
+      expect(h.voice.spoken, isEmpty);
+    },
+  );
+
+  test(
+    'local Live Voice retry preserves route and speed without provider fallback',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        'app_locale': 'en',
+        localVoiceProfileActiveKey: 'profile-a',
+        'voice_local_profile_live_voice': true,
+      });
+      final h = await _harness();
+      addTearDown(h.close);
+      final failedPlayer = _ProfileSpeech()..fails = true;
+      final retryPlayer = _ProfileSpeech();
+      final profileIds = <String>[];
+      h.voice.debugVoiceProfileTtsFactory = (id) {
+        profileIds.add(id);
+        return profileIds.length == 1 ? failedPlayer : retryPlayer;
+      };
+      h.voice.captures.single.add(const SttResult('Synthetic prompt', true));
+      await _waitFor(
+        () => h.gateway.runBodies.length == 1 && h.chat.currentRunId != null,
+      );
+      await h.gateway.complete(1, 'Synthetic answer.');
+      await _waitFor(() => h.controller.userPaused);
+      expect(h.controller.note, contains('Play to retry'));
+      expect(failedPlayer.disposals, 1);
+      expect(await h.voice.setUseLocalProfileForLiveVoice(false), isTrue);
+      expect(
+        await h.voice.setReplyPlaybackSpeed(ReplyPlaybackSpeed.oneHalf),
+        isTrue,
+      );
+      h.controller.retry();
+      await _waitFor(() => h.voice.captures.length == 2);
+      expect(retryPlayer.spoken, [
+        ('Synthetic answer.', ReplyPlaybackSpeed.normal),
+      ]);
+      expect(profileIds, ['profile-a', 'profile-a']);
+      expect(h.voice.spoken, isEmpty);
+      expect(h.voice.prewarmed, isEmpty);
+    },
+  );
+
+  test('Stop-and-talk retires a blocked local Live Voice reply', () async {
+    SharedPreferences.setMockInitialValues({
+      'app_locale': 'en',
+      localVoiceProfileActiveKey: 'profile-a',
+      'voice_local_profile_live_voice': true,
+    });
+    final h = await _harness();
+    addTearDown(h.close);
+    h.voice.useRealLocalPlaybackStop = true;
+    final pending = _ProfileSpeech()..hold = Completer<void>();
+    final fresh = _ProfileSpeech();
+    var instances = 0;
+    h.voice.debugVoiceProfileTtsFactory = (_) =>
+        ++instances == 1 ? pending : fresh;
+    h.voice.captures.single.add(const SttResult('Old synthetic prompt', true));
+    await _waitFor(
+      () => h.gateway.runBodies.length == 1 && h.chat.currentRunId != null,
+    );
+    await h.gateway.complete(1, 'Old synthetic answer.');
+    await _waitFor(() => pending.spoken.isNotEmpty);
+    h.controller.stopAndTalk();
+    await _waitFor(() => h.voice.captures.length == 2);
+    expect(pending.disposals, 1);
+    h.voice.captures.last.add(const SttResult('New prompt', true));
+    await _waitFor(
+      () => h.gateway.runBodies.length == 2 && h.chat.currentRunId != null,
+    );
+    await h.gateway.complete(2, 'New synthetic answer.');
+    await _waitFor(() => fresh.spoken.isNotEmpty);
+    pending.hold!.complete();
+    await _waitFor(() => h.voice.captures.length == 3);
+    expect(fresh.spoken, [
+      ('New synthetic answer.', ReplyPlaybackSpeed.normal),
+    ]);
+    expect(h.voice.spoken, isEmpty);
+    expect(h.voice.prewarmed, isEmpty);
+  });
 
   test(
     'Voice encola FIFO sin redirect ni steer y conserva submit idle',

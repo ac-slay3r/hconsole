@@ -6,9 +6,12 @@ import 'package:intl/intl.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../design/hermes_design.dart';
+import '../services/voice/local_voice_clone_controller.dart';
+import '../services/voice/local_voice_clone_model.dart';
 import '../services/voice/local_voice_clone_picker.dart';
 import '../services/voice/local_voice_clone_sample.dart';
 import '../services/voice/local_voice_profile.dart';
+import '../services/voice/voice_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/hermes_ui.dart'
     show
@@ -17,15 +20,21 @@ import '../widgets/hermes_ui.dart'
         HermesSecondaryButton,
         HermesSwitchTile;
 
-/// A device-local library for manual Chat Read Aloud voices.
+/// A device-local library for manual Chat Read Aloud voices. Settings and Chat
+/// can share this route by passing the same service-owned [studio] and
+/// [cloneController]. The route does not dispose either dependency.
 class LocalVoiceProfilesScreen extends StatefulWidget {
   const LocalVoiceProfilesScreen({
     super.key,
     required this.studio,
+    this.cloneController,
+    this.replyVoice,
     this.pickWav,
   });
 
   final VoiceProfileStudio studio;
+  final LocalVoiceCloneController? cloneController;
+  final VoiceService? replyVoice;
   final Future<Uint8List?> Function()? pickWav;
 
   @override
@@ -33,29 +42,108 @@ class LocalVoiceProfilesScreen extends StatefulWidget {
       _LocalVoiceProfilesScreenState();
 }
 
+enum _ModelWork { check, install }
+
 class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
   VoiceProfileStudio get _studio => widget.studio;
+  LocalVoiceCloneController? get _clone => widget.cloneController;
   bool _busy = true;
   bool _ready = false;
-  bool _model = false;
+  bool _fallbackModelReady = false;
+  bool _modelChecked = false;
+  bool _deferredModelCheck = false;
+  bool _observedDownload = false;
+  bool _legacyRemovalFailed = false;
+  bool _replyPreferenceBusy = false;
+  bool _replyPreferenceFailed = false;
+  _ModelWork? _modelWork;
+  _ModelWork? _failedModelWork;
   String? _error;
   List<LocalVoiceProfile> _profiles = const [];
+
+  bool get _model => _clone == null
+      ? _fallbackModelReady
+      : _modelChecked && _failedModelWork == null && _clone!.modelReady;
+  bool get _actionsBusy =>
+      _busy || _modelWork != null || (_clone?.isBusy ?? false);
+  bool get _current => mounted && ModalRoute.isCurrentOf(context) == true;
 
   @override
   void initState() {
     super.initState();
+    _clone?.addListener(_cloneChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_refresh());
+      if (!mounted) return;
+      unawaited(_refresh());
+      if (_clone case final clone?) {
+        if (clone.downloadProgress != null) {
+          // The shared controller may still be downloading from an earlier visit.
+          _cloneChanged();
+        } else if (clone.isBusy) {
+          _deferredModelCheck = true;
+        } else {
+          unawaited(_runModel(_ModelWork.check));
+        }
+      }
     });
+  }
+
+  void _cloneChanged() {
+    final clone = _clone!;
+    final check = _deferredModelCheck && !clone.isBusy;
+    setState(() {
+      if (clone.downloadProgress != null) {
+        _modelChecked = true;
+        _observedDownload = true;
+      } else if (_observedDownload && !clone.isBusy) {
+        _observedDownload = false;
+        _failedModelWork = clone.error == null ? null : _ModelWork.install;
+      }
+    });
+    if (check) {
+      _deferredModelCheck = false;
+      scheduleMicrotask(() {
+        if (mounted) unawaited(_runModel(_ModelWork.check));
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _clone?.removeListener(_cloneChanged);
+    super.dispose();
+  }
+
+  Future<void> _runModel(_ModelWork work) async {
+    final clone = _clone!;
+    if (!mounted || (work == _ModelWork.install && !_current)) return;
+    if (_modelWork != null || clone.isBusy) return;
+    setState(() => _modelWork = work);
+    try {
+      switch (work) {
+        case _ModelWork.check:
+          await clone.refresh();
+        case _ModelWork.install:
+          await clone.installModel();
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _modelChecked = true;
+          _modelWork = null;
+          _failedModelWork = clone.error == null ? null : work;
+        });
+      }
+    }
   }
 
   Future<void> _readLibrary() async {
     final profiles = await _studio.listProfiles();
-    final model = await _studio.modelInstalled();
+    final fallbackReady = _clone == null && await _studio.modelInstalled();
     if (!mounted) return;
     setState(() {
       _profiles = profiles;
-      _model = model;
+      _fallbackModelReady = fallbackReady;
       _ready = true;
     });
   }
@@ -78,21 +166,32 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
   }
 
   Future<void> _change(Future<void> Function() action) async {
-    if (_busy || ModalRoute.isCurrentOf(context) != true) return;
-    await _run(() async {
-      await action();
-      if (mounted) await _readLibrary();
-    }, Strings.of(context).localVoiceProfilesActionError);
+    if (_actionsBusy || !_current) return;
+    await _run(action, Strings.of(context).localVoiceProfilesActionError);
+    if (mounted && _error == null) await _refresh();
+  }
+
+  Future<void> _restorePreviousVoice() async {
+    if (_busy || !_current || _studio.activeProfileId == null) return;
+    // Restoring the previous route does not require an installed model.
+    await _run(
+      _studio.usePreviousVoice,
+      Strings.of(context).localVoiceProfilesActionError,
+    );
+    if (mounted && _error == null) await _refresh();
   }
 
   Future<void> _edit([LocalVoiceProfile? profile]) async {
-    if (_busy || ModalRoute.isCurrentOf(context) != true) return;
+    if (_actionsBusy || !_current || (profile == null && !_model)) return;
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => _ProfileEditor(
           studio: _studio,
           profile: profile,
           model: _model,
+          canImportLegacy:
+              _clone?.hasSavedVoice != false &&
+              _clone?.isRemovalPending != true,
           pickWav: widget.pickWav ?? pickLocalVoiceCloneWav,
         ),
       ),
@@ -112,7 +211,9 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
       });
 
   Future<void> _delete(LocalVoiceProfile profile, Strings s) async {
-    if (_busy || _studio.activeProfileId == profile.id) return;
+    if (_actionsBusy || !_current || _studio.activeProfileId == profile.id) {
+      return;
+    }
     final confirmed = await showHermesDialog<bool>(
       context: context,
       title: s.localVoiceProfilesDeleteTitle(profile.name),
@@ -138,15 +239,217 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
     await _change(() => _studio.deleteProfile(profile.id));
   }
 
+  Future<void> _removeLegacy(Strings s, LocalVoiceCloneController clone) async {
+    if (!_current || _actionsBusy || !clone.hasSavedVoice) return;
+    final confirmed = await showHermesDialog<bool>(
+      context: context,
+      title: s.myVoicesRemoveLegacyTitle,
+      message: s.myVoicesRemoveLegacyHelp,
+      actions: [
+        HermesDialogAction(
+          label: s.localCloneKeepVoice,
+          value: false,
+          style: HermesDialogActionStyle.cancel,
+        ),
+        HermesDialogAction(
+          label: s.myVoicesRemoveLegacy,
+          value: true,
+          style: HermesDialogActionStyle.destructive,
+        ),
+      ],
+    );
+    if (confirmed != true ||
+        !_current ||
+        _actionsBusy ||
+        !clone.hasSavedVoice) {
+      return;
+    }
+    setState(() => _legacyRemovalFailed = false);
+    await clone.removeVoice();
+    if (mounted) setState(() => _legacyRemovalFailed = clone.error != null);
+  }
+
+  Widget _legacyCard(Strings s, LocalVoiceCloneController clone) => HermesCard(
+    child: _group([
+      Text(s.localCloneTitle, style: HermesType.title),
+      if (_legacyRemovalFailed || clone.isRemovalPending)
+        _status(s.localCloneRemoveError, tone: HermesStatusTone.warn)
+      else if (clone.isVoiceSelected && _model)
+        _status(s.localCloneInUse, tone: HermesStatusTone.ok)
+      else if (clone.isVoiceSelected)
+        _status(s.localCloneSavedNeedsModel, tone: HermesStatusTone.warn)
+      else
+        _status(s.localCloneSaved),
+      HermesSecondaryButton(
+        label: s.myVoicesRemoveLegacy,
+        icon: Icons.delete_outline_rounded,
+        color: Theme.of(context).hermes.error,
+        onTap: _actionsBusy || !clone.hasSavedVoice
+            ? null
+            : () => _removeLegacy(s, clone),
+      ),
+    ]),
+  );
+
+  Widget _modelCard(Strings s, LocalVoiceCloneController clone) {
+    final progress = clone.downloadProgress;
+    final installing = progress != null || _modelWork == _ModelWork.install;
+    final checking =
+        !installing && (!_modelChecked || _modelWork == _ModelWork.check);
+    final failed = !installing && !checking && _failedModelWork != null;
+    final failedCheck = failed && _failedModelWork == _ModelWork.check;
+    final cancelled = !installing && !checking && clone.modelInstallCancelled;
+    final percent = progress == null
+        ? null
+        : '${MaterialLocalizations.of(context).formatDecimal((progress * 100).floor())}%';
+    return HermesCard(
+      child: _group([
+        Text(s.myVoicesModelTitle, style: HermesType.title),
+        if (checking)
+          _status(s.localCloneChecking)
+        else if (clone.isCancellingModelInstall)
+          _status(s.myVoicesModelCancelling)
+        else if (installing) ...[
+          // The downloader reserves the last 10% for verified installation.
+          _status(
+            (progress ?? 0) >= .9
+                ? s.localClonePreparing
+                : s.localCloneDownloading,
+          ),
+          LinearProgressIndicator(value: progress, semanticsValue: percent),
+          if (percent != null) ExcludeSemantics(child: Text(percent)),
+          if (clone.canCancelModelInstall)
+            HermesSecondaryButton(
+              label: s.myVoicesCancelModel,
+              onTap: () {
+                if (_current) clone.cancelModelInstall();
+              },
+            ),
+        ] else if (_model)
+          _status(s.localCloneReady, tone: HermesStatusTone.ok)
+        else ...[
+          _status(s.localCloneNotInstalled),
+          _support(
+            context,
+            s.localCloneDownloadSize(
+              (LocalVoiceCloneModel.downloadBytes / 1000000).round(),
+            ),
+          ),
+        ],
+        if (failed)
+          _status(
+            failedCheck ? s.localCloneModelError : s.localCloneDownloadError,
+            tone: HermesStatusTone.warn,
+          )
+        else if (cancelled)
+          _status(s.myVoicesModelCancelled),
+        if (!checking && !installing && (!_model || failedCheck))
+          HermesPrimaryButton(
+            label: failedCheck
+                ? s.localCloneCheckAgain
+                : failed || cancelled
+                ? s.localCloneRetry
+                : s.localCloneDownload,
+            icon: failedCheck ? Icons.refresh_rounded : Icons.download_outlined,
+            onTap: clone.isBusy
+                ? null
+                : () => _runModel(
+                    failedCheck ? _ModelWork.check : _ModelWork.install,
+                  ),
+          ),
+      ]),
+    );
+  }
+
+  Future<void> _setReplyPreference({
+    required bool live,
+    required bool enabled,
+  }) async {
+    final voice = widget.replyVoice;
+    if (voice == null || !_current || _replyPreferenceBusy) return;
+    if (enabled &&
+        (_studio.activeProfileId == null ||
+            (live && !voice.localProfileLiveVoiceSupported))) {
+      return;
+    }
+    setState(() {
+      _replyPreferenceBusy = true;
+      _replyPreferenceFailed = false;
+    });
+    var acknowledged = false;
+    try {
+      acknowledged = await (live
+          ? voice.setUseLocalProfileForLiveVoice(enabled)
+          : voice.setUseLocalProfileForAutoRead(enabled));
+    } catch (_) {
+      // Keep the last acknowledged setting and show a generic failure.
+    } finally {
+      if (mounted) {
+        setState(() {
+          _replyPreferenceBusy = false;
+          _replyPreferenceFailed = !acknowledged;
+        });
+      }
+    }
+  }
+
+  Widget _replyPlaybackCard(Strings s, VoiceService voice, String? profile) {
+    final auto = voice.useLocalProfileForAutoRead;
+    final live = voice.useLocalProfileForLiveVoice;
+    final supported = voice.localProfileLiveVoiceSupported;
+    return HermesCard(
+      child: Material(
+        type: MaterialType.transparency,
+        child: _group([
+          Text(s.myVoicesPlaybackTitle, style: HermesType.title),
+          if (profile == null) _support(context, s.myVoicesPlaybackSelectFirst),
+          HermesSwitchTile(
+            controlKey: const ValueKey('my-voices-auto-read'),
+            title: s.myVoicesAutoReadTitle,
+            subtitle: s.myVoicesAutoReadHelp,
+            value: auto,
+            onChanged: !_replyPreferenceBusy && (profile != null || auto)
+                ? (enabled) => unawaited(
+                    _setReplyPreference(live: false, enabled: enabled),
+                  )
+                : null,
+          ),
+          HermesSwitchTile(
+            controlKey: const ValueKey('my-voices-live-voice'),
+            title: s.myVoicesLiveVoiceTitle,
+            subtitle: s.myVoicesLiveVoiceHelp,
+            value: live,
+            onChanged:
+                !_replyPreferenceBusy &&
+                    ((profile != null && supported) || live)
+                ? (enabled) => unawaited(
+                    _setReplyPreference(live: true, enabled: enabled),
+                  )
+                : null,
+          ),
+          if (!supported) _status(s.myVoicesLiveVoiceUnavailable),
+          if (_replyPreferenceFailed)
+            _status(
+              s.localVoiceProfilesActionError,
+              tone: HermesStatusTone.warn,
+            ),
+        ]),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     final active = _studio.activeProfileId;
     return HermesPage(
-      title: s.localVoiceProfilesTitle,
+      title: s.localCloneMyVoices,
       listKey: const ValueKey('voice-profiles-library'),
       children: [
-        _inset(_support(context, s.localVoiceProfilesHelp)),
+        _inset(_support(context, s.myVoicesPrivacy)),
+        if (_clone case final clone?) _inset(_modelCard(s, clone)),
+        if (widget.replyVoice case final voice?)
+          _inset(_replyPlaybackCard(s, voice, active)),
         if (_busy) _inset(const LinearProgressIndicator()),
         if (_error case final error?) ...[
           _inset(_status(error, tone: HermesStatusTone.warn)),
@@ -158,24 +461,30 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
           ),
         ],
         if (_ready) ...[
-          if (!_model) _inset(_support(context, s.localVoiceProfilesModelHelp)),
+          if (_clone == null && !_model)
+            _inset(_support(context, s.localCloneNotInstalled)),
           _inset(
             HermesPrimaryButton(
               label: s.localVoiceProfilesNew,
               icon: Icons.add,
-              onTap: _busy ? null : _edit,
+              onTap: _actionsBusy || !_model ? null : _edit,
             ),
           ),
-          if (active != null)
-            _inset(
-              HermesSecondaryButton(
-                label: s.localVoiceProfilesPrevious,
-                icon: Icons.undo_rounded,
-                onTap: _busy ? null : () => _change(_studio.usePreviousVoice),
-              ),
-            ),
           if (_profiles.isEmpty)
             _inset(_support(context, s.localVoiceProfilesEmpty)),
+        ],
+        if (active != null)
+          _inset(
+            HermesSecondaryButton(
+              label: s.localVoiceProfilesPrevious,
+              icon: Icons.undo_rounded,
+              onTap: _busy ? null : _restorePreviousVoice,
+            ),
+          ),
+        if (_clone case final clone?
+            when clone.hasSavedVoice || clone.isRemovalPending)
+          _inset(_legacyCard(s, clone)),
+        if (_ready)
           for (final profile in _profiles)
             _inset(
               HermesCard(
@@ -190,26 +499,26 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
                   HermesSecondaryButton(
                     label: s.localVoiceProfilesEdit,
                     icon: Icons.edit_outlined,
-                    onTap: _busy ? null : () => _edit(profile),
+                    onTap: _actionsBusy ? null : () => _edit(profile),
                   ),
                   if (active != profile.id)
                     HermesSecondaryButton(
                       label: s.localCloneUse,
                       icon: Icons.check_rounded,
-                      onTap: _busy || !_model
+                      onTap: _actionsBusy || !_model
                           ? null
                           : () => _change(() => _studio.useProfile(profile.id)),
                     ),
                   HermesSecondaryButton(
                     label: s.localVoiceProfilesDuplicate,
                     icon: Icons.copy_outlined,
-                    onTap: _busy ? null : () => _duplicate(profile, s),
+                    onTap: _actionsBusy ? null : () => _duplicate(profile, s),
                   ),
                   HermesSecondaryButton(
                     label: s.localVoiceProfilesDelete,
                     icon: Icons.delete_outline_rounded,
                     color: Theme.of(context).hermes.error,
-                    onTap: _busy || active == profile.id
+                    onTap: _actionsBusy || active == profile.id
                         ? null
                         : () => _delete(profile, s),
                   ),
@@ -218,7 +527,6 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
                 ]),
               ),
             ),
-        ],
       ],
     );
   }
@@ -261,12 +569,14 @@ class _ProfileEditor extends StatefulWidget {
     required this.studio,
     required this.profile,
     required this.model,
+    required this.canImportLegacy,
     required this.pickWav,
   });
 
   final VoiceProfileStudio studio;
   final LocalVoiceProfile? profile;
   final bool model;
+  final bool canImportLegacy;
   final Future<Uint8List?> Function() pickWav;
 
   @override
@@ -589,16 +899,16 @@ class _ProfileEditorState extends State<_ProfileEditor>
   bool get _canApply =>
       _idle && _named && _active && _tuningChanged && _hasComparison;
   bool get _canUse =>
-      _idle && _named && !_active && _hasComparison && widget.model;
+      _idle &&
+      _saved != null &&
+      !_active &&
+      !_metadataChanged &&
+      !_tuningChanged &&
+      _hasComparison &&
+      widget.model;
 
-  Future<void> _save(Strings s, {bool use = false, bool apply = false}) async {
-    if (!(use
-        ? _canUse
-        : apply
-        ? _canApply
-        : _canSave)) {
-      return;
-    }
+  Future<void> _save(Strings s, {bool apply = false}) async {
+    if (!(apply ? _canApply : _canSave)) return;
     FocusScope.of(context).unfocus();
     await _run(
       _EditorWork.write,
@@ -606,36 +916,41 @@ class _ProfileEditorState extends State<_ProfileEditor>
         final saved = _saved;
         final name = _name.text.trim();
         final transcript = _transcript.text.trim();
-        final LocalVoiceProfile profile;
         if (saved == null) {
-          profile = await _studio.createProfile(
+          return _studio.createProfile(
             name: name,
             transcript: transcript,
             reference: _reference!,
             tuning: _tuning,
           );
-        } else {
-          profile = LocalVoiceProfile(
-            id: saved.id,
-            name: name,
-            transcript: transcript,
-            tuning: _tuning,
-          );
-          if (_tuningChanged || _metadataChanged) {
-            await _studio.updateProfile(profile, applyToActive: apply);
-          }
         }
-        // Persisted even if the separate request to switch voices fails. A retry
-        // must not create a second profile or rewrite the saved reference.
-        if (_current) setState(() => _saved = profile);
-        if (use && _current) {
-          if (!_foreground) throw StateError('Screen is no longer foreground');
-          await _studio.useProfile(profile.id);
-        }
+        final profile = LocalVoiceProfile(
+          id: saved.id,
+          name: name,
+          transcript: transcript,
+          tuning: _tuning,
+        );
+        await _studio.updateProfile(profile, applyToActive: apply);
+        return profile;
       },
-      (_) => _notice = use || apply
-          ? s.localVoiceProfilesActive
-          : s.localVoiceProfilesSaved,
+      (profile) {
+        _saved = profile;
+        _notice = apply
+            ? s.localVoiceProfilesActive
+            : s.localVoiceProfilesSaved;
+      },
+      s.localVoiceProfilesActionError,
+    );
+  }
+
+  Future<void> _use(Strings s) async {
+    if (!_canUse) return;
+    final id = _saved!.id;
+    FocusScope.of(context).unfocus();
+    await _run(
+      _EditorWork.write,
+      () => _studio.useProfile(id),
+      (_) => _notice = s.localVoiceProfilesActive,
       s.localVoiceProfilesActionError,
     );
   }
@@ -704,12 +1019,14 @@ class _ProfileEditorState extends State<_ProfileEditor>
           icon: Icons.upload_file_outlined,
           onTap: _idle ? () => _pick(s) : null,
         ),
-        HermesSecondaryButton(
-          label: s.localVoiceProfilesCopyReference,
-          icon: Icons.copy_outlined,
-          onTap: _idle ? () => _copy(s) : null,
-        ),
-        _support(context, s.localVoiceProfilesCopyHelp),
+        if (widget.canImportLegacy) ...[
+          HermesSecondaryButton(
+            label: s.myVoicesImportLegacy,
+            icon: Icons.copy_outlined,
+            onTap: _idle ? () => _copy(s) : null,
+          ),
+          _support(context, s.myVoicesImportLegacyHelp),
+        ],
       ],
     ],
     if (_reference != null)
@@ -977,7 +1294,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         children: [
           if (_work != null) _inset(const LinearProgressIndicator()),
           if (!widget.model)
-            _inset(_support(context, s.localVoiceProfilesModelHelp)),
+            _inset(_support(context, s.myVoicesModelNeededToPreview)),
           _inset(
             _field(
               'name',
@@ -1064,7 +1381,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
                 HermesSecondaryButton(
                   label: s.localCloneUse,
                   icon: Icons.check_rounded,
-                  onTap: _canUse ? () => _save(s, use: true) : null,
+                  onTap: _canUse ? () => _use(s) : null,
                 ),
               ),
           ],

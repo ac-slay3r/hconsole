@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'local_voice_clone_sample.dart';
+import 'model_download.dart';
 
 /// One device-local voice for Chat Read Aloud. This preference is not a TTS
 /// provider credential or the reference itself, and does not change Voice mode.
@@ -52,6 +53,8 @@ class LocalVoiceCloneController extends ChangeNotifier {
   bool _busy = false;
   bool _recording = false;
   bool _disposed = false;
+  bool _cancellingModelInstall = false;
+  bool _modelInstallCancelled = false;
   double? _downloadProgress;
   String? _error;
   int _epoch = 0;
@@ -66,6 +69,13 @@ class LocalVoiceCloneController extends ChangeNotifier {
   bool get isBusy => _busy;
   bool get isRecording => _recording;
   double? get downloadProgress => _downloadProgress;
+  bool get isCancellingModelInstall => _cancellingModelInstall;
+  bool get modelInstallCancelled => _modelInstallCancelled;
+  bool get canCancelModelInstall =>
+      !_disposed &&
+      _cancelModelInstall != null &&
+      !_cancellingModelInstall &&
+      (_downloadProgress ?? 1) < 1;
   String? get error => _error;
 
   bool _current(int epoch) => !_disposed && epoch == _epoch;
@@ -109,11 +119,18 @@ class LocalVoiceCloneController extends ChangeNotifier {
     return _run('Model download failed. Try again when you’re online.', (
       epoch,
     ) async {
+      _modelInstallCancelled = false;
       _downloadProgress = 0;
+      var acceptsProgress = true;
       _notify();
       try {
         await _downloadModel((progress) {
-          if (!_current(epoch) || !progress.isFinite) return;
+          if (!acceptsProgress ||
+              !_current(epoch) ||
+              _cancellingModelInstall ||
+              !progress.isFinite) {
+            return;
+          }
           _downloadProgress = progress.clamp(0, 1).toDouble();
           _notify();
         });
@@ -121,10 +138,24 @@ class LocalVoiceCloneController extends ChangeNotifier {
         if (!_current(epoch)) return;
         _modelReady = ready;
         if (!ready) throw StateError('Model installation not verified');
+      } on ModelDownloadCancelled {
+        if (!_cancellingModelInstall || !_current(epoch)) rethrow;
+        _modelInstallCancelled = true;
       } finally {
+        acceptsProgress = false;
         _downloadProgress = null;
+        _cancellingModelInstall = false;
       }
     });
+  }
+
+  /// Requests cancellation without disposing the shared controller. Installation
+  /// stays busy until the existing downloader has finished staging cleanup.
+  void cancelModelInstall() {
+    if (!canCancelModelInstall) return;
+    _cancellingModelInstall = true;
+    _cancelModelInstall!();
+    _notify();
   }
 
   Future<void> startRecording() {

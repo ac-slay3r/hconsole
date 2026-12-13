@@ -117,6 +117,36 @@ void main() {
     },
   );
 
+  test('persisted Auto Read opt-in uses the exact active profile', () async {
+    SharedPreferences.setMockInitialValues({
+      localVoiceProfileActiveKey: 'synthetic-profile',
+      'voice_local_profile_auto_read': true,
+    });
+    final optedIn = VoiceService(
+      await SharedPreferences.getInstance(),
+      SecureStorage(),
+    );
+    addTearDown(optedIn.dispose);
+    var providerCalls = 0;
+    optedIn.debugTtsFactory = () {
+      providerCalls++;
+      return standard;
+    };
+    optedIn.debugVoiceProfileTtsFactory = (id) {
+      selectedIds.add(id);
+      return profile;
+    };
+    await optedIn.startAutoRead(
+      messageKey: messageKey,
+      revision: revision,
+      markdown: text,
+    );
+    await pumpEventQueue();
+    expect(selectedIds, ['synthetic-profile']);
+    expect(profile.spoken, [text]);
+    expect(providerCalls, 0);
+  });
+
   test('automatic reading still uses its configured voice', () async {
     await service.startAutoRead(
       messageKey: messageKey,

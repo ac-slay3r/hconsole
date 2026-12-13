@@ -129,17 +129,38 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
   Future<void> useProfile(String id) => _mutation(() async {
     if (!await checkModel()) throw StateError('Install the voice model first.');
     await store.loadReference(id);
-    await prepareAudio();
     if (_closed) throw StateError('Voice library is closed.');
     await selection.select(id);
   }, playback: true);
 
   @override
   Future<void> usePreviousVoice() => _mutation(() async {
-    await prepareAudio();
     if (_closed) throw StateError('Voice library is closed.');
     await selection.restore();
   }, playback: true);
+
+  /// The Chat picker changes only future selection, not any audio owner. It
+  /// shares the library writer with Studio, with a final UI ownership check
+  /// immediately before starting the preference write.
+  Future<bool> selectReplyPlaybackProfile(
+    String? id, {
+    required bool Function() isCurrent,
+  }) => _mutation(() async {
+    if (!isCurrent()) return false;
+    if (id != null) {
+      if (!await checkModel()) {
+        throw StateError('Install the voice model first.');
+      }
+      await store.loadReference(id);
+    }
+    if (_closed || !isCurrent()) return false;
+    if (id == null) {
+      await selection.restore();
+    } else {
+      await selection.select(id);
+    }
+    return true;
+  });
 
   @override
   Future<void> startRecording() async {

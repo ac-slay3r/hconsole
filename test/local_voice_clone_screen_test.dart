@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/screens/local_voice_clone_screen.dart';
+import 'package:hermes_android/core/screens/local_voice_profiles_screen.dart';
 import 'package:hermes_android/core/screens/voice_settings_screen.dart';
 import 'package:hermes_android/core/services/secure_storage.dart';
 import 'package:hermes_android/core/services/voice/local_voice_clone_controller.dart';
@@ -154,7 +155,7 @@ void main() {
     expect(fixture.saves, 0);
   });
 
-  testWidgets('Voice settings opens Clone My Voice from My Voices', (
+  testWidgets('Voice settings opens one My Voices destination directly', (
     tester,
   ) async {
     tester.binding.platformDispatcher.localesTestValue = [const Locale('es')];
@@ -174,14 +175,20 @@ void main() {
         ).languageCode,
         'es',
       );
+      await _scrollTo(tester, 'My Voices');
+      await tester.tap(find.text('My Voices').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(LocalVoiceProfilesScreen), findsOneWidget);
+      expect(find.text('My Voices'), findsOneWidget);
+      expect(find.text('Voice Profiles').hitTestable(), findsNothing);
       expect(find.text('Clone My Voice').hitTestable(), findsNothing);
-      await _tap(tester, 'My Voices');
-      await _tap(tester, 'Clone My Voice');
-      expect(find.byType(LocalVoiceCloneScreen), findsOneWidget);
-      expect(
-        find.textContaining('hconsole does not send your recording.'),
-        findsOneWidget,
-      );
+      final auto = find.byKey(const ValueKey('my-voices-auto-read'));
+      final live = find.byKey(const ValueKey('my-voices-live-voice'));
+      expect(tester.widget<SwitchListTile>(auto).value, isFalse);
+      expect(tester.widget<SwitchListTile>(live).value, isFalse);
+      expect(tester.widget<SwitchListTile>(auto).onChanged, isNull);
+      expect(tester.widget<SwitchListTile>(live).onChanged, isNull);
     } finally {
       // Dispose the lazily created controller inside the widget test's zone.
       await tester.pumpWidget(const SizedBox.shrink());

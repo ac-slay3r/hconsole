@@ -10,6 +10,7 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hermes_android/core/models/desktop_session_snapshot.dart';
 import 'package:hermes_android/core/screens/chat_screen.dart';
+import 'package:hermes_android/core/screens/local_voice_profiles_screen.dart';
 import 'package:hermes_android/core/services/active_chat_service.dart';
 import 'package:hermes_android/core/services/app_lock.dart';
 import 'package:hermes_android/core/services/approval_policy.dart';
@@ -23,10 +24,37 @@ import 'package:hermes_android/core/services/ssh_manager.dart';
 import 'package:hermes_android/core/services/ssh_session_service.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
+import 'package:hermes_android/core/services/voice/local_voice_clone_controller.dart';
+import 'package:hermes_android/core/services/voice/local_voice_profile.dart';
+import 'package:hermes_android/core/services/voice/local_voice_profile_selection.dart';
+import 'package:hermes_android/core/services/voice/local_voice_profile_store.dart';
 import 'package:hermes_android/core/services/voice/reply_playback_speed.dart';
+import 'package:hermes_android/core/services/voice/tts_engine.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
+import 'package:hermes_android/core/widgets/hermes_ui.dart'
+    show HermesSecondaryButton;
 import 'package:hermes_android/core/widgets/markdown_table.dart';
 import 'package:hermes_android/main.dart';
+
+import 'voice/local_voice_clone_wav_fixture.dart';
+
+class _ChatReadAloudEngine implements TtsEngine {
+  final spoken = <String>[];
+  final finish = Completer<void>();
+  int stops = 0;
+
+  @override
+  Future<void> speak(String text) {
+    spoken.add(text);
+    return finish.future;
+  }
+
+  @override
+  Future<void> stop() async => stops++;
+
+  @override
+  Future<void> dispose() async {}
+}
 
 class _IdleGateway
     implements HermesDesktopGateway, HermesDesktopSessionLifecycleGateway {
@@ -210,6 +238,8 @@ TextStyle? _leafStyle(InlineSpan root, String leafText) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final secureStore = <String, String>{};
+  late Directory support;
+  late int voiceRootReads;
 
   void mockChannel(String name) {
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
@@ -243,15 +273,30 @@ void main() {
           },
         );
     mockChannel('dexterous.com/flutter/local_notifications');
-    mockChannel('flutter_foreground_task/methods');
+    TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('flutter_foreground_task/methods'),
+          (call) async => call.method == 'isRunningService' ? false : null,
+        );
     mockChannel('flutter_foreground_task/background');
-    final support = Directory.systemTemp.createTempSync('main-chat-baseline-');
+    support = Directory.systemTemp.createTempSync('main-chat-baseline-');
+    Directory('${support.path}/private-voice').createSync();
+    voiceRootReads = 0;
     const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    const voiceChannel = MethodChannel('hermes/local_voice_clone');
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(pathProvider, (_) async => support.path);
+    TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(voiceChannel, (call) async {
+          expect(call.method, 'getNoBackupRoot');
+          voiceRootReads++;
+          return '${support.path}/private-voice';
+        });
     addTearDown(() {
       TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(pathProvider, null);
+      TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(voiceChannel, null);
       if (support.existsSync()) support.deleteSync(recursive: true);
     });
   });
@@ -260,6 +305,7 @@ void main() {
     WidgetTester tester, {
     ApiClient? api,
     bool withDesktop = true,
+    Map<String, Object> voicePrefs = const {},
   }) async {
     tester.platformDispatcher.localesTestValue = [const Locale('es')];
     addTearDown(tester.platformDispatcher.clearLocalesTestValue);
@@ -270,6 +316,7 @@ void main() {
     SharedPreferences.setMockInitialValues({
       'onboarding_done': true,
       'app_locale': 'es',
+      ...voicePrefs,
     });
     final prefs = await SharedPreferences.getInstance();
     final connectionManager = await ConnectionManager.create(prefs);
@@ -338,6 +385,267 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
   }
+
+  Future<void> pumpUntilVoiceIo(
+    WidgetTester tester,
+    bool Function() done,
+  ) async {
+    for (var i = 0; i < 100 && !done(); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
+      await tester.pump();
+    }
+    expect(
+      done(),
+      isTrue,
+      reason: 'Private library I/O must finish before teardown.',
+    );
+  }
+
+  Future<LocalVoiceProfile> seedVoice(WidgetTester tester) async {
+    return (await tester.runAsync(() async {
+      final store = LocalVoiceProfileStore(
+        rootProvider: () async => Directory('${support.path}/private-voice'),
+      );
+      return store.createProfile(
+        name: 'Synthetic studio voice',
+        transcript: 'Private synthetic transcript',
+        reference: voiceWav(),
+        tuning: const VoiceProfileTuning(),
+      );
+    }))!;
+  }
+
+  Future<void> waitForVoiceText(WidgetTester tester, Finder finder) async {
+    await pumpUntilVoiceIo(tester, () => finder.evaluate().isNotEmpty);
+    expect(finder, findsOneWidget);
+  }
+
+  Future<void> drainVoiceReads(WidgetTester tester) async {
+    final app = tester.state<HermesAppState>(find.byType(HermesApp));
+    var drained = false;
+    unawaited(
+      app.voice.localVoiceProfiles
+          .listProfiles()
+          .whenComplete(() {
+            drained = true;
+          })
+          .catchError((Object _) => const <LocalVoiceProfile>[]),
+    );
+    await pumpUntilVoiceIo(tester, () => drained);
+  }
+
+  testWidgets('Chat identifies the standard Read Aloud voice beside speed', (
+    tester,
+  ) async {
+    final notifications = await pumpChat(tester);
+    final speed = find.byKey(const ValueKey('reply-playback-speed-button'));
+    final voice = find.byKey(const ValueKey('chat-read-aloud-voice-button'));
+    await tester.ensureVisible(speed);
+    await settleRoute(tester);
+    expect(speed.hitTestable(), findsOneWidget);
+    expect(voice.hitTestable(), findsOneWidget);
+    expect(
+      find.descendant(of: voice, matching: find.text('Standard voice')),
+      findsOneWidget,
+    );
+    expect(voiceRootReads, 0);
+    expect(tester.getTopLeft(speed).dy, tester.getTopLeft(voice).dy);
+    expect(notifications.visibleSessionId, 'sess-md-baseline');
+    await unmount(tester);
+  });
+
+  testWidgets(
+    'Chat voice picker rejects a result delivered from under a page',
+    (tester) async {
+      final profile = await seedVoice(tester);
+      final notifications = await pumpChat(
+        tester,
+        voicePrefs: {
+          localVoiceProfileActiveKey: profile.id,
+          localVoiceCloneReadAloudKey: true,
+        },
+      );
+      const sessionId = 'sess-md-baseline';
+      final voice = find.byKey(const ValueKey('chat-read-aloud-voice-button'));
+      final options = find.byKey(
+        const ValueKey('chat-read-aloud-voice-options'),
+      );
+      final active = find.descendant(
+        of: voice,
+        matching: find.text(profile.name),
+      );
+      final previous = find.text('Use previous voice');
+      await waitForVoiceText(tester, active);
+      expect(voiceRootReads, 1);
+      expect(find.text(profile.transcript), findsNothing);
+      final navigator = Navigator.of(tester.element(find.byType(ChatScreen)));
+      await tester.ensureVisible(voice);
+      await settleRoute(tester);
+      await tester.tap(voice.hitTestable());
+      await settleRoute(tester);
+      await waitForVoiceText(tester, previous);
+      expect(options.hitTestable(), findsOneWidget);
+      expect(notifications.visibleSessionId, sessionId);
+      final picker = ModalRoute.of<({String? profileId, bool manage})>(
+        tester.element(options),
+      )!;
+
+      Future<void> coverPicker() async {
+        unawaited(
+          navigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) =>
+                  const Scaffold(body: Text('Covering settings page')),
+            ),
+          ),
+        );
+        await settleRoute(tester);
+        expect(
+          find.text('Covering settings page').hitTestable(),
+          findsOneWidget,
+        );
+        expect(notifications.visibleSessionId, isNull);
+      }
+
+      await coverPicker();
+      navigator.pop();
+      await settleRoute(tester);
+      expect(options.hitTestable(), findsOneWidget);
+      expect(notifications.visibleSessionId, sessionId);
+      await coverPicker();
+      navigator.removeRoute(picker, (profileId: null, manage: false));
+      // The covering page can be dismissed before the popup's completion
+      // continuation runs. A current Chat route alone isn't proof of ownership.
+      expect(notifications.visibleSessionId, isNull);
+      navigator.pop();
+      await settleRoute(tester);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(localVoiceProfileActiveKey), profile.id);
+      expect(active.hitTestable(), findsOneWidget);
+      expect(notifications.visibleSessionId, sessionId);
+
+      // Manage uses the same Studio; Chat must re-read its selection on return.
+      final chat = find.byType(ChatScreen);
+      final app = tester.state<HermesAppState>(find.byType(HermesApp));
+      final engine = _ChatReadAloudEngine();
+      addTearDown(() {
+        if (!engine.finish.isCompleted) engine.finish.complete();
+      });
+      app.voice.debugLocalCloneTtsFactory = () => engine;
+      app.voice.prepareReadAloudPlayback = () async => true;
+      final speed = find.byKey(const ValueKey('reply-playback-speed-button'));
+      final draft = find.descendant(
+        of: find.byKey(const ValueKey('composer-input-row')),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(draft, 'Preserve this draft');
+      tester.testTextInput.hide();
+      await waitForVoiceText(tester, active);
+      await tester.ensureVisible(voice);
+      await settleRoute(tester);
+      await tester.tap(voice.hitTestable());
+      await settleRoute(tester);
+      await tester.tap(find.text('Manage voices').hitTestable());
+      await settleRoute(tester);
+      final page = find.byType(LocalVoiceProfilesScreen);
+      expect(
+        tester.widget<LocalVoiceProfilesScreen>(page).studio,
+        same(app.voice.localVoiceProfiles),
+      );
+      expect(notifications.visibleSessionId, isNull);
+
+      final restore = find.descendant(
+        of: page,
+        matching: find.text('Use previous voice'),
+      );
+      await waitForVoiceText(tester, restore);
+      expect(prefs.getString(localVoiceProfileActiveKey), profile.id);
+      final automatic = _ChatReadAloudEngine();
+      addTearDown(() {
+        if (!automatic.finish.isCompleted) automatic.finish.complete();
+      });
+      app.voice.debugTtsFactory = () => automatic;
+      await app.voice.startAutoRead(
+        messageKey: 'separate-automatic-reply',
+        revision: 'fixture',
+        markdown: 'Keep reading this synthetic reply.',
+      );
+      await settleRoute(tester);
+      final read = app.voice.readAloud.value;
+      expect(automatic.spoken, ['Keep reading this synthetic reply.']);
+      expect(read.isActive, isTrue);
+      final stops = automatic.stops;
+      final restoreButton = find.ancestor(
+        of: restore,
+        matching: find.byType(HermesSecondaryButton),
+      );
+      await pumpUntilVoiceIo(tester, () {
+        final controls = tester.widgetList<HermesSecondaryButton>(
+          restoreButton,
+        );
+        return controls.any((button) => button.onTap != null);
+      });
+      expect(
+        tester.widget<HermesSecondaryButton>(restoreButton).onTap,
+        isNotNull,
+      );
+      await tester.ensureVisible(restore);
+      await tester.pump();
+      await tester.tap(restore.hitTestable());
+      await pumpUntilVoiceIo(
+        tester,
+        () => prefs.getString(localVoiceProfileActiveKey) == null,
+      );
+      expect(prefs.getString(localVoiceProfileActiveKey), isNull);
+      expect(
+        automatic.stops,
+        stops,
+        reason: 'Selecting a voice must not stop a read in progress.',
+      );
+      expect(app.voice.readAloud.value.isActive, isTrue);
+      expect(app.voice.readAloud.value.messageKey, read.messageKey);
+      automatic.finish.complete();
+      await settleRoute(tester);
+      await tester.binding.handlePopRoute();
+      await settleRoute(tester);
+      expect(page, findsNothing);
+      expect(chat, findsOneWidget);
+      expect(notifications.visibleSessionId, 'sess-md-baseline');
+
+      final routeLabel = find.text('Previous on-device voice');
+      expect(find.descendant(of: voice, matching: routeLabel), findsOneWidget);
+      expect(
+        find.descendant(of: speed, matching: find.text('1×')),
+        findsOneWidget,
+      );
+      await tester.tap(voice.hitTestable());
+      await settleRoute(tester);
+      await waitForVoiceText(
+        tester,
+        find.descendant(of: options, matching: routeLabel),
+      );
+      expect(find.text('Use previous voice'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await settleRoute(tester);
+
+      expect(
+        tester.widget<TextField>(draft).controller!.text,
+        'Preserve this draft',
+      );
+      expect(engine.spoken, isEmpty);
+      await tester.tap(find.byTooltip('Read aloud').hitTestable());
+      await settleRoute(tester);
+      expect(engine.spoken, isNotEmpty);
+      await tester.tap(find.byTooltip('Pause reading').hitTestable());
+      await settleRoute(tester);
+      expect(engine.stops, greaterThan(0));
+      engine.finish.complete();
+      await drainVoiceReads(tester);
+      await unmount(tester);
+    },
+  );
 
   testWidgets('playback speed picker preserves foreground chat ownership', (
     tester,

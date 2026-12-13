@@ -220,6 +220,8 @@ DockVisual resolveDockVisual(HermesThemeColors colors, DockStyle style) {
 /// radio, sombra y, si hay transparencia, desenfoque de fondo) a [children]
 /// dispuestos en una fila a ras de borde a borde.
 class DockBar extends StatelessWidget {
+  static const double height = 48;
+
   final DockStyle style;
   final List<Widget> children;
 
@@ -238,7 +240,7 @@ class DockBar extends StatelessWidget {
         boxShadow: visual.shadows,
       ),
       child: SizedBox(
-        height: 48,
+        height: height,
         child: Padding(
           // Solo inset horizontal: el vertical se deja a 0 para que cada
           // elemento pueda ocupar los 48dp de alto completos (objetivo

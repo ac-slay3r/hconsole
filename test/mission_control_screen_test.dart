@@ -944,6 +944,9 @@ void main() {
 
     // Sin dock no hay tiles de destino…
     expect(find.byKey(const ValueKey('bot-mode-floating-dock')), findsNothing);
+    final viewport = find.byType(Scrollable).hitTestable().first;
+    final screen = tester.getRect(find.byType(Scaffold).first);
+    expect(tester.getRect(viewport).bottom, screen.bottom);
     expect(
       find.byKey(const ValueKey('mission-destination-work')),
       findsNothing,

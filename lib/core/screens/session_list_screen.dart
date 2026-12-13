@@ -14,7 +14,6 @@ import '../navigation/chat_route.dart';
 import '../services/active_chat_service.dart';
 import '../services/connection_manager.dart';
 import '../services/connection_health_tracker.dart';
-import '../services/dock_preferences_store.dart';
 import '../services/global_activity_aggregate.dart';
 import '../services/chat_draft_store.dart';
 import '../services/drawer_gesture_exclusion.dart';
@@ -1921,21 +1920,14 @@ class _SessionListScreenState extends State<SessionListScreen>
                     listenable: Listenable.merge([
                       _activeChats?.activeIds ?? _noActiveChats,
                       ?_globalActivity,
-                      // La reserva inferior depende de si el dock está
-                      // activado (interruptor global de Ajustes).
-                      DockPreferencesController.instance.listenable,
                     ]),
                     builder: (context, _) => ListView.builder(
                       controller: _libraryScrollController,
-                      // El dock se pinta ENCIMA de esta lista (overlay del
-                      // `GeneralDockShell`) y no reserva hueco: sin esta
-                      // reserva la última conversación queda detrás de la
-                      // barra (bug confirmado en dispositivo real).
                       padding: EdgeInsets.fromLTRB(
                         16,
                         4,
                         16,
-                        12 + _dockBottomReservation(context),
+                        12 + MediaQuery.paddingOf(context).bottom,
                       ),
                       itemCount: entries.length + (_loadingMore ? 1 : 0),
                       itemBuilder: (context, index) {
@@ -2155,15 +2147,6 @@ class _LibraryScopeNotice extends StatelessWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 // Private widgets
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Reserva inferior para que el dock flotante no tape el final de la lista.
-/// Alto de la barra (48) + su separación del borde (12) + el `lift` máximo del
-/// estilo "Flotante" (6) + el inset seguro del sistema. Con el interruptor
-/// global apagado el dock no existe y no se reserva nada.
-double _dockBottomReservation(BuildContext context) =>
-    DockPreferencesController.instance.value.useDock
-    ? 48 + 12 + 6 + MediaQuery.paddingOf(context).bottom
-    : 0;
 
 /// Cabecera de sección del listado: etiqueta en mayúsculas + cuenta.
 class _SessionGroupHeader {

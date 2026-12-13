@@ -3826,10 +3826,14 @@ class DesktopCompressionPresentation {
 /// logs, reasoning y resultados técnicos nunca llaman a este colector.
 class _AssistantNarrationProjection {
   String _content = '';
+  String completedReply = '';
 
   String get content => _content;
 
-  void reset() => _content = '';
+  void reset() {
+    _content = '';
+    completedReply = '';
+  }
 
   void appendDelta(String value) {
     if (value.isEmpty) return;
@@ -3845,7 +3849,8 @@ class _AssistantNarrationProjection {
     _content = _appendWithOverlap(_content, trimmed);
   }
 
-  void settleFinal(String? value) {
+  void settleFinal(String? value, {String? explicitReplyForPlayback}) {
+    completedReply = explicitReplyForPlayback?.trim() ?? '';
     final trimmed = value?.trim() ?? '';
     if (trimmed.isEmpty) return;
     _content = _appendWithOverlap(_content, trimmed);
@@ -7940,6 +7945,7 @@ class ActiveChat {
   bool _runTerminal = false;
   int? _pendingAuthoritativeTerminalEpoch;
   String? _pendingAuthoritativeTerminalOutput;
+  String? _pendingAuthoritativeTerminalPlaybackReply;
   bool _releaseRequested = false;
   List<Map<String, dynamic>>? _rewindRollbackMessages;
   ChatPipelineState? _rewindRollbackState;
@@ -8311,6 +8317,17 @@ class ActiveChat {
   /// Stream de cambios. La pantalla se suscribe para re-renderizar; al cerrarse
   /// cancela la suscripción SIN cancelar el stream del agente.
   Stream<ActiveChatEvent> get changes => _changes.stream;
+
+  final _replyLifecycle = ValueNotifier<({int epoch, ActiveChatEvent event})?>(
+    null,
+  );
+
+  /// Unlike [changes], publishes reply boundaries synchronously with their
+  /// turn identity, before a listener can observe a successor's live state.
+  ValueListenable<({int epoch, ActiveChatEvent event})?> get replyLifecycle =>
+      _replyLifecycle;
+
+  bool isCurrentReplyTurn(int epoch) => !_disposed && _turnEpoch == epoch;
 
   @visibleForTesting
   void debugEmitMessagesHydrated() => _emit(ActiveChatEvent.messagesHydrated);
@@ -8938,6 +8955,12 @@ class ActiveChat {
   /// deriva nada de trace/tools/logs. No modifica el transcript ni su render.
   String get assistantNarrationContent => _assistantNarration.content;
 
+  /// Explicit public final answer for completed-reply playback. Unlike the
+  /// visible or streaming projections, this never contains provisional text
+  /// or commentary. An empty/filtered terminal provides no playable answer.
+  String get completedAssistantReplyForPlayback =>
+      _assistantNarration.completedReply;
+
   /// Último comentario assistant público del turno vivo (`message.interim`).
   ///
   /// Desktop lo mantiene visible como una burbuja antes/alrededor de las
@@ -9031,6 +9054,13 @@ class ActiveChat {
         break;
       default:
         break;
+    }
+    if (!_disposed &&
+        (e == ActiveChatEvent.started ||
+            e == ActiveChatEvent.done ||
+            e == ActiveChatEvent.error ||
+            e == ActiveChatEvent.cancelled)) {
+      _replyLifecycle.value = (epoch: _turnEpoch, event: e);
     }
     _onEvent?.call(e);
     if (!_changes.isClosed) _changes.add(e);
@@ -18772,6 +18802,7 @@ class ActiveChat {
 
     _pendingAuthoritativeTerminalEpoch = null;
     _pendingAuthoritativeTerminalOutput = null;
+    _pendingAuthoritativeTerminalPlaybackReply = null;
     _terminalWarning = null;
     _terminalWarningEpoch = null;
     final nextEpoch = ++_turnEpoch;
@@ -21209,6 +21240,7 @@ class ActiveChat {
               : null,
           finalReasoning: reasoning.isNotEmpty ? reasoning : null,
           finalOutputNarratable: narratable,
+          explicitReplyForPlayback: narratable ? text : null,
         );
       case 'error':
         _clearDesktopCompactingIndicator();
@@ -24882,6 +24914,7 @@ class ActiveChat {
         final out = (event['output'] ?? '').toString();
         _completeRun(
           finalOutput: out.isNotEmpty ? out : null,
+          explicitReplyForPlayback: out.isNotEmpty ? out : null,
           restExecutionConfirmed: true,
         );
       case 'run.failed':
@@ -26286,6 +26319,7 @@ class ActiveChat {
     String? finalOutput,
     String? finalReasoning,
     bool finalOutputNarratable = true,
+    String? explicitReplyForPlayback,
     List<Map<String, dynamic>>? authoritativeTranscript,
     bool restExecutionConfirmed = false,
   }) async {
@@ -26307,9 +26341,14 @@ class ActiveChat {
         ? null
         : finalizedPublicAssistantText(finalOutput);
     final invocationReasoning = finalReasoning?.trim();
+    final invocationPlaybackReply =
+        !finalOutputNarratable || explicitReplyForPlayback == null
+        ? null
+        : finalizedPublicAssistantText(explicitReplyForPlayback);
     if (invocationPublicOutput?.isNotEmpty == true) {
       _pendingAuthoritativeTerminalEpoch = invocationEpoch;
       _pendingAuthoritativeTerminalOutput = invocationPublicOutput;
+      _pendingAuthoritativeTerminalPlaybackReply = invocationPlaybackReply;
     }
     if (_runTerminal) {
       if (_clearFailedStopConfirmation()) {
@@ -26378,18 +26417,24 @@ class ActiveChat {
     if (restExecutionConfirmed) _restRunPending = false;
     _viewerTurnConvergenceEpoch = null;
     _settleLiveUsersAlreadyRepresentedByDurableTail();
-    final publicFinalOutput =
-        _pendingAuthoritativeTerminalEpoch == pendingMetadataTurnEpoch
+    final hasPendingTerminal =
+        _pendingAuthoritativeTerminalEpoch == pendingMetadataTurnEpoch;
+    final publicFinalOutput = hasPendingTerminal
         ? _pendingAuthoritativeTerminalOutput
         : invocationPublicOutput;
+    final playbackReply = hasPendingTerminal
+        ? _pendingAuthoritativeTerminalPlaybackReply
+        : invocationPlaybackReply;
     _pendingAuthoritativeTerminalEpoch = null;
     _pendingAuthoritativeTerminalOutput = null;
+    _pendingAuthoritativeTerminalPlaybackReply = null;
     var settledFinalOutput = publicFinalOutput?.isNotEmpty == true
         ? publicFinalOutput
         : null;
     _observeFirstResponseContent(settledFinalOutput);
     _assistantNarration.settleFinal(
       finalOutputNarratable ? settledFinalOutput : null,
+      explicitReplyForPlayback: playbackReply,
     );
     _clearDesktopCompactingIndicator();
     final completingEpoch = _turnEpoch;
@@ -27993,7 +28038,11 @@ class ActiveChat {
               !_runTerminal;
           if (completionWon) {
             unawaited(
-              _completeRun(finalOutput: _pendingAuthoritativeTerminalOutput),
+              _completeRun(
+                finalOutput: _pendingAuthoritativeTerminalOutput,
+                explicitReplyForPlayback:
+                    _pendingAuthoritativeTerminalPlaybackReply,
+              ),
             );
           }
           if (releaseRequested && !isStreaming && !hasListeners) {
@@ -29204,6 +29253,7 @@ class ActiveChat {
     _api.close();
     _transportStatusListenable.dispose();
     _activityEndedAtTurnEpoch.dispose();
+    _replyLifecycle.dispose();
     _changes.close();
   }
 }

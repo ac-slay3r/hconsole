@@ -177,6 +177,61 @@ void main() {
   );
 
   test(
+    'Live Voice Stop fences a late local rate ACK before any PCM dispatch',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        localVoiceProfileActiveKey: 'synthetic',
+        'voice_local_profile_live_voice': true,
+      });
+      final prefs = await SharedPreferences.getInstance();
+      await ReplyPlaybackSpeed.oneHalf.save(prefs);
+      final wav = voiceWav(pcm: Uint8List(2 * 24000 * 2));
+      final heldRate = Completer<void>();
+      final player = _Speaker(rateAcknowledgement: heldRate.future);
+      late VoiceService service;
+      var providerCalls = 0;
+      bool? result;
+      final clock = fakeAsync((clock) {
+        service = VoiceService(prefs, SecureStorage());
+        service.debugTtsFactory = () {
+          providerCalls++;
+          throw StateError('Unexpected provider');
+        };
+        service.debugVoiceProfileTtsFactory = (_) => LocalClonePlaybackEngine(
+          synthesize: (_, _) async => wav,
+          playbackFactory: () => player,
+        );
+        final lease = service.beginConversationSpeechLease();
+        final route = service.captureLiveVoiceReplyPlaybackRoute(lease);
+        unawaited(
+          service
+              .speakLocalProfileConversationReply(
+                lease,
+                route,
+                'Synthetic reply.',
+                onPlaybackStarted: () => true,
+              )
+              .then<void>((value) => result = value),
+        );
+        clock.flushMicrotasks();
+        return clock;
+      });
+      addTearDown(service.dispose);
+      await _drainPlayback(clock);
+      expect(player.speed, 1.5);
+      expect(player.plays, isEmpty);
+      clock.run((_) => unawaited(service.stopSpeaking()));
+      await _drainPlayback(clock);
+      expect(player.stopped, isTrue);
+      expect(result, isFalse);
+      heldRate.complete();
+      await _drainPlayback(clock);
+      expect(player.plays, isEmpty);
+      expect(providerCalls, 0);
+    },
+  );
+
+  test(
     'Stop retires an active long WAV without waiting for the watchdog',
     () async {
       final player = _Speaker(timed: true);

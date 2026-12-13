@@ -13,6 +13,7 @@ import '../widgets/chat/chat_markdown_body.dart';
 import '../widgets/chat/chat_message_frame.dart';
 import '../widgets/chat/console_composer.dart';
 import '../widgets/chat/chat_message_selection_area.dart';
+import '../widgets/chat/chat_read_aloud_voice_control.dart';
 // Chat screen with real-time streaming via REST API.
 // Uses REST endpoints: POST /api/sessions/{id}/chat and
 // GET /api/sessions/{id}/messages.
@@ -198,6 +199,7 @@ import '../widgets/session_context_usage.dart';
 import '../widgets/reply_playback_speed_control.dart';
 import '../widgets/voice_disclosure_dialog.dart';
 import '../widgets/voice_stage.dart';
+import 'local_voice_profiles_screen.dart';
 import 'lock_screen.dart';
 import '../widgets/hermes_app_bar.dart';
 
@@ -1677,6 +1679,13 @@ class _ChatScreenState extends State<ChatScreen>
   // Referencia estable para el teardown: durante dispose() ya no es seguro
   // buscar ancestros en el BuildContext.
   VoiceService? _voiceService;
+  // Keep the original policy if the view is popped and reopens the same
+  // ActiveChat mid-reply. A different chat or turn never inherits it.
+  static final _autoReadRoutes =
+      Expando<({int epoch, AutoReadPlaybackRoute route, bool localOptIn})>();
+  late final (String, String, String, String, String?, String?)
+  _autoReadViewScope;
+  ChatReadAloudVoicePreferences? _readAloudVoicePreferences;
 
   // Modo voz manos libres: TODA la orquestación (bucle, fases, feed de TTS) vive
   // en el controlador global. VoiceStage solo observa y proyecta ese estado.
@@ -4397,16 +4406,48 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
+  static (String, String, String, String, String?, String?) _autoReadScope(
+    ChatScreen screen,
+  ) => (
+    screen.connection.id,
+    screen.connection.baseUrl,
+    screen.session.id,
+    screen.session.logicalId,
+    screen.session.profile,
+    screen.initialStoredSessionId,
+  );
+
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_chatBound && _autoReadScope(oldWidget) != _autoReadScope(widget)) {
+      _autoReadRoutes[_chat] = null;
+    }
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final app = context.findAncestorStateOfType<HermesAppState>()!;
-    _voiceService = app.voice;
+    final voice = app.voice;
+    if (!identical(_voiceService, voice)) {
+      if (_chatBound) _autoReadRoutes[_chat] = null;
+      _voiceService = voice;
+      _readAloudVoicePreferences?.dispose();
+      final preferences = _readAloudVoicePreferences =
+          ChatReadAloudVoicePreferences(
+            studio: voice.localVoiceProfiles,
+            usesPreviousLocalVoice: () => voice.localCloneSelectedForReadAloud,
+            selectProfile: voice.selectLocalReplyPlaybackProfile,
+          );
+      unawaited(preferences.refresh());
+    }
     // Engancha (una sola vez) el chat activo del servicio singleton. Si ya hay
     // un stream en curso para esta sesión (la dejamos corriendo al salir antes),
     // se reaprovecha y mostramos lo que llegó mientras estábamos fuera.
     if (!_chatBound) {
       _chatBound = true;
+      _autoReadViewScope = _autoReadScope(widget);
       _chatService = app.activeChats;
       _botChatStore = MissionBotChatStore(app.connManager.prefs);
       final resolvedSessionProfile = _resolvedSessionOwner(app);
@@ -4476,6 +4517,10 @@ class _ChatScreenState extends State<ChatScreen>
       // pida (necesita un BuildContext, que el servicio no tiene).
       // Pipeline v2 (spec 025) tras flag; el viejo sigue siendo el default.
       _attachVoiceSurface(app);
+      // Retain a known route on reattach, but do not give an unobserved turn
+      // permission based on settings that may have changed since it started.
+      _chat.replyLifecycle.addListener(_onAutoReadReplyLifecycle);
+      if (_voiceForThisSession) _autoReadRoutes[_chat] = null;
       // Si volvemos a una sesión con el modo voz ya activo (sobrevivió a la
       // navegación), sincroniza VoiceStage con la fase actual.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -5045,6 +5090,7 @@ class _ChatScreenState extends State<ChatScreen>
   @override
   void didPopNext() {
     _markChatVisible(true); // volvió al frente (pop de la de encima)
+    unawaited(_readAloudVoicePreferences?.refresh());
     unawaited(_ensureDesktopRuntimeAndBootstrapContext());
     _syncPassiveTranscriptRefresh(refreshNow: true);
     // Recarga el perfil activo: pudo cambiarse en Perfiles mientras estábamos
@@ -5514,6 +5560,76 @@ class _ChatScreenState extends State<ChatScreen>
     });
   }
 
+  bool get _ownsAutoReadChat =>
+      _autoReadViewScope == _autoReadScope(widget) &&
+      _chat.connection.baseUrl == widget.connection.baseUrl &&
+      identical(
+        _chat,
+        _chatService.of(
+          widget.connection.id,
+          widget.session.id,
+          profile: _chat.sessionProfile,
+        ),
+      );
+
+  void _onAutoReadReplyLifecycle() {
+    if (_disposed || !mounted || !_ownsAutoReadChat) return;
+    final boundary = _chat.replyLifecycle.value;
+    final voice = _voice;
+    if (boundary == null || voice == null) return;
+    final captured = _autoReadRoutes[_chat];
+    if (boundary.event == ActiveChatEvent.started) {
+      if (!_voiceForThisSession && captured?.epoch != boundary.epoch) {
+        // The master Auto Read toggle still applies at completion, not start.
+        _autoReadRoutes[_chat] = (
+          epoch: boundary.epoch,
+          route: voice.captureAutoReadPlaybackRoute(),
+          localOptIn: voice.useLocalProfileForAutoRead,
+        );
+      } else if (_voiceForThisSession) {
+        _autoReadRoutes[_chat] = null;
+      }
+      return;
+    }
+    if (captured == null || captured.epoch != boundary.epoch) return;
+    _autoReadRoutes[_chat] = null;
+    if (boundary.event != ActiveChatEvent.done ||
+        (_editingUserMessage && !_editingRewriteSubmitted) ||
+        _voiceForThisSession ||
+        !_autoReadReplies ||
+        _pipelineState != ChatPipelineState.completed ||
+        (captured.localOptIn && !voice.useLocalProfileForAutoRead)) {
+      return;
+    }
+    final rawAnswer = splitReasoning(_chat.assistantContent).answer;
+    final answer = GeneratedMediaService.stripDirectives(rawAnswer);
+    if (answer.trim().isEmpty) return;
+    final message = _assistantMessageForAnswer(rawAnswer);
+    final messageKey = _readAloudMessageKey(message, answer);
+    // Capture the terminal text while it still belongs to this turn, then
+    // dispatch outside ActiveChat's synchronous publication.
+    scheduleMicrotask(() {
+      if (_disposed ||
+          !mounted ||
+          !_ownsAutoReadChat ||
+          !_chat.isCurrentReplyTurn(boundary.epoch) ||
+          !identical(_voice, voice) ||
+          _voiceForThisSession ||
+          !_autoReadReplies ||
+          (captured.localOptIn && !voice.useLocalProfileForAutoRead)) {
+        return;
+      }
+      unawaited(
+        voice.startAutoRead(
+          messageKey: messageKey,
+          revision: _readAloudRevision(answer),
+          markdown: answer,
+          playbackRoute: captured.route,
+        ),
+      );
+    });
+  }
+
   void _onChatEvent(ActiveChatEvent event) {
     if (_disposed || !mounted) return;
     // An externally observed successor can become live without a local
@@ -5786,29 +5902,6 @@ class _ChatScreenState extends State<ChatScreen>
         }
       case ActiveChatEvent.done:
         _scheduleComposerTurnTranscriptSettle();
-        // Auto-leer la respuesta si está activado y NO estamos en modo voz (ahí
-        // el bucle de voz ya se encarga de hablarla).
-        if (!_editingUserMessage &&
-            !_voiceForThisSession &&
-            _autoReadReplies &&
-            _chat.assistantContent.isNotEmpty &&
-            _pipelineState == ChatPipelineState.completed) {
-          // A-015 (spec 028): mismo filtrado que el botón altavoz — leer solo
-          // la respuesta final, nunca el razonamiento interno (`<think>`).
-          final rawAnswer = splitReasoning(_chat.assistantContent).answer;
-          final answer = GeneratedMediaService.stripDirectives(rawAnswer);
-          final message = _assistantMessageForAnswer(rawAnswer);
-          final voice = _voice;
-          if (voice != null && answer.trim().isNotEmpty) {
-            unawaited(
-              voice.startAutoRead(
-                messageKey: _readAloudMessageKey(message, answer),
-                revision: _readAloudRevision(answer),
-                markdown: answer,
-              ),
-            );
-          }
-        }
       case ActiveChatEvent.error:
         final rewindRestored = _chat.takeRewindRestoredOnError();
         final dashboardAuthRequired = _chat.takeRewindDashboardAuthRequired();
@@ -6048,6 +6141,7 @@ class _ChatScreenState extends State<ChatScreen>
   /// ambiente visual; la pantalla se limita a reconstruir su proyección.
   void _onVoiceState() {
     if (_disposed || !mounted) return;
+    if (_voiceForThisSession) _autoReadRoutes[_chat] = null;
     setState(() {});
   }
 
@@ -6264,6 +6358,9 @@ class _ChatScreenState extends State<ChatScreen>
     hermesRouteObserver.unsubscribe(this);
     // Al salir de la pantalla deja de ser la sesión visible (si lo era).
     _markChatVisible(false);
+    if (_chatBound) {
+      _chat.replyLifecycle.removeListener(_onAutoReadReplyLifecycle);
+    }
     _chatSub?.cancel();
     _chatSub = null;
     _attachmentDelivery?.removeAttachmentListener(_attachmentListener);
@@ -6344,6 +6441,7 @@ class _ChatScreenState extends State<ChatScreen>
     _activityPillExtent.dispose();
     _compaction.dispose();
     _sessionContextMetrics.dispose();
+    _readAloudVoicePreferences?.dispose();
     super.dispose();
   }
 
@@ -7947,6 +8045,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   Future<void> _cancelStream() async {
     if (!_chat.gatewayConnected) return;
+    _autoReadRoutes[_chat] = null;
     _recentInterrupt.markInterrupted();
     var cancelled = false;
     try {
@@ -12620,16 +12719,34 @@ class _ChatScreenState extends State<ChatScreen>
     return ReplyPlaybackSpeedControl(
       speed: voice.replyPlaybackSpeed,
       onChanged: voice.setReplyPlaybackSpeed,
-      onCoveringPageChanged: (covered) {
-        if (!mounted || _disposed) return;
-        if (covered) {
-          didPushNext();
-        } else {
-          didPopNext();
-        }
-      },
+      onCoveringPageChanged: _onReadAloudPickerCoverChanged,
     );
   }
+
+  void _onReadAloudPickerCoverChanged(bool covered) {
+    if (!mounted || _disposed) return;
+    if (covered) {
+      didPushNext();
+    } else {
+      didPopNext();
+    }
+  }
+
+  List<Widget> _readAloudPreferences() => [
+    ?_replyPlaybackSpeedControl(),
+    if (_readAloudVoicePreferences case final preferences?)
+      Flexible(
+        child: ChatReadAloudVoiceControl(
+          preferences: preferences,
+          buildVoiceLibrary: (_) => LocalVoiceProfilesScreen(
+            studio: preferences.studio,
+            cloneController: _voice?.localVoiceClone,
+            replyVoice: _voice,
+          ),
+          onCoveringPageChanged: _onReadAloudPickerCoverChanged,
+        ),
+      ),
+  ];
 
   /// Alterna la sesión de lectura de una burbuja concreta. El servicio decide
   /// si el gesto pausa/reanuda o detiene/reinicia según la preferencia.
@@ -14689,9 +14806,9 @@ class _ChatScreenState extends State<ChatScreen>
           : null,
       readAloud: _voice?.readAloud,
       readAloudMessageKey: readAloudMessageKey,
-      readAloudPlaybackSpeedControl: readAloudMessageKey == null
-          ? null
-          : _replyPlaybackSpeedControl(),
+      readAloudPreferences: readAloudMessageKey == null
+          ? const []
+          : _readAloudPreferences(),
       readAloudStopBehavior:
           _voice?.settings.readAloudStopBehavior ??
           ReadAloudStopBehavior.pauseAndResume,
@@ -16193,7 +16310,7 @@ class _MessageBubble extends StatelessWidget {
   final VoidCallback? onSpeak;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
-  final Widget? readAloudPlaybackSpeedControl;
+  final List<Widget> readAloudPreferences;
   final ReadAloudStopBehavior readAloudStopBehavior;
   final String agentName;
   final bool isStreaming;
@@ -16215,7 +16332,7 @@ class _MessageBubble extends StatelessWidget {
   final ChatPerformanceProbe? performanceProbe;
 
   const _MessageBubble({
-    this.readAloudPlaybackSpeedControl,
+    this.readAloudPreferences = const [],
     required this.content,
     required this.isUser,
     this.assistantRole = false,
@@ -16277,7 +16394,7 @@ class _MessageBubble extends StatelessWidget {
             onSpeak: onSpeak,
             readAloud: readAloud,
             readAloudMessageKey: readAloudMessageKey,
-            readAloudPlaybackSpeedControl: readAloudPlaybackSpeedControl,
+            readAloudPreferences: readAloudPreferences,
             readAloudStopBehavior: readAloudStopBehavior,
             agentName: agentName,
             isStreaming: isStreaming,
@@ -17333,7 +17450,7 @@ class _AssistantMessage extends StatelessWidget {
   final VoidCallback? onSpeak;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
-  final Widget? readAloudPlaybackSpeedControl;
+  final List<Widget> readAloudPreferences;
   final ReadAloudStopBehavior readAloudStopBehavior;
   final String agentName;
   final bool isStreaming;
@@ -17348,7 +17465,7 @@ class _AssistantMessage extends StatelessWidget {
   final ChatPerformanceProbe? performanceProbe;
 
   const _AssistantMessage({
-    this.readAloudPlaybackSpeedControl,
+    this.readAloudPreferences = const [],
     required this.content,
     this.savedPreview = false,
     required this.linkCache,
@@ -17645,17 +17762,7 @@ class _AssistantMessage extends StatelessWidget {
     // La copia completa vive en la cabecera y la selección parcial en la región
     // exterior. El Markdown permanece como texto normal: ningún párrafo crea un
     // EditableText que pueda mover el scroll al mostrar sus tiradores.
-    List<Widget> headerActions() => [
-      if (onSpeak != null && readAloudMessageKey != null) ...[
-        const SizedBox(width: 6),
-        ReadAloudButton(
-          messageKey: readAloudMessageKey!,
-          state: readAloud,
-          stopBehavior: readAloudStopBehavior,
-          onPressed: onSpeak,
-        ),
-        ?readAloudPlaybackSpeedControl,
-      ],
+    final headerActions = [
       ChatCopyMessageButton(
         text: () => markdownToClipboardText(
           GeneratedMediaService.stripDirectives(answer),
@@ -17668,6 +17775,31 @@ class _AssistantMessage extends StatelessWidget {
           onPressed: onRegenerate,
         ),
     ];
+
+    Widget answerHeader([Widget? subtitle]) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _AssistantAvatarHeader(
+          name: agentName,
+          mood: headerMood,
+          animate: headerAnimated,
+          subtitle: subtitle,
+          actions: headerActions,
+        ),
+        if (onSpeak != null && readAloudMessageKey != null)
+          Row(
+            children: [
+              ReadAloudButton(
+                messageKey: readAloudMessageKey!,
+                state: readAloud,
+                stopBehavior: readAloudStopBehavior,
+                onPressed: onSpeak,
+              ),
+              ...readAloudPreferences,
+            ],
+          ),
+      ],
+    );
 
     // La copia completa vive en la cabecera y la selección parcial en la región
     // exterior. El Markdown permanece como texto normal: ningún párrafo crea un
@@ -17697,24 +17829,10 @@ class _AssistantMessage extends StatelessWidget {
               duration: _assistantActivityDuration(metadata),
               headerBuilder: (context, summary, details) => Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _AssistantAvatarHeader(
-                    name: agentName,
-                    mood: headerMood,
-                    animate: headerAnimated,
-                    subtitle: summary,
-                    actions: headerActions(),
-                  ),
-                  details,
-                ],
+                children: [answerHeader(summary), details],
               ),
             )
-          : _AssistantAvatarHeader(
-              name: agentName,
-              mood: headerMood,
-              animate: headerAnimated,
-              actions: headerActions(),
-            ),
+          : answerHeader(),
       children: [
         if (showHeader && metaLines.isNotEmpty)
           _MetaBlock(lines: metaLines, onDark: false),
