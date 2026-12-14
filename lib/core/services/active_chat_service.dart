@@ -2705,9 +2705,12 @@ class ActiveTurnDelivery {
     }
   });
 
+  bool _queuedTextDispatchPending = false;
+
   Future<bool> updatePreparedText(String text) => _serializeMutation(() async {
     final normalized = text.trim();
     if (_discarded ||
+        _queuedTextDispatchPending ||
         _transportStarted ||
         _acknowledged ||
         normalized.isEmpty) {
@@ -17365,9 +17368,24 @@ class ActiveChat {
           );
         }
       }
+      final initialRuntime = _desktopRuntimeSessionId;
+      final deferExistingSharedTextClaim =
+          queuedBase != null &&
+          gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          attachmentsForRuntime.isEmpty &&
+          (_desktopStoredSessionId != null ||
+              (!sessionId.startsWith('mob-') &&
+                  !_desktopStoredSessionKnownMissing)) &&
+          (initialRuntime == null ||
+              gateway.sharedProfileForSession(initialRuntime) == null);
+      // Resume only binds an existing session. Keep that text head prepared
+      // until a current binding returns, so a second reader never sees a
+      // possible prompt submission while the bind is still in flight.
       // Staging can be reclaimed before any prompt write. A reader that loses
       // its attempt cannot reserve a create or hand the prompt to the socket.
       if (queuedBase != null &&
+          !deferExistingSharedTextClaim &&
           !await _beginTurnTransport(
             turnEpoch,
             PreparedTurnTransport.desktop,
@@ -17412,7 +17430,7 @@ class ActiveChat {
             sharedTextGateway?.sharedReplyAuthorityGeneration;
         final bindingQueueGeneration = _queueGeneration;
         final bindingProfile = sessionProfile;
-        bool sharedTextBindingIsCurrent() =>
+        bool sharedTextRouteIsCurrent() =>
             sharedTextGateway == null ||
             (_canRecoverTurn(turnEpoch) &&
                 !_conversationDeleted &&
@@ -17420,14 +17438,17 @@ class ActiveChat {
                 activeDelivery?.discarded == false &&
                 identical(_activeTurnDelivery, activeDelivery) &&
                 identical(_desktopGateway, sharedTextGateway) &&
-                sharedTextSocket != null &&
-                sharedTextGateway.sharedReplyAuthorityGeneration ==
-                    sharedTextSocket &&
                 _queueGeneration == bindingQueueGeneration &&
                 _desktopSessionEpoch == draftSessionEpoch &&
                 _desktopBindEpoch == draftBindEpoch &&
                 serverSessionId == draftSource &&
                 sessionProfile == bindingProfile);
+        bool sharedTextBindingIsCurrent() =>
+            sharedTextRouteIsCurrent() &&
+            (sharedTextGateway == null ||
+                (sharedTextSocket != null &&
+                    sharedTextGateway.sharedReplyAuthorityGeneration ==
+                        sharedTextSocket));
         final mustCreateDocumentSession =
             sharedDocumentGateway != null &&
             draftWasUnbound &&
@@ -17465,6 +17486,7 @@ class ActiveChat {
                   bind,
                 );
         } on TuiGatewayRpcError catch (error) {
+          if (!sharedTextRouteIsCurrent()) return false;
           if (error.origin == CompressionFailureOrigin.localPreflight) {
             canReleaseDocumentClaim = true;
           }
@@ -17472,6 +17494,14 @@ class ActiveChat {
         }
         // A completed resume binds the socket, not a superseded local turn.
         if (!sharedTextBindingIsCurrent()) return false;
+        if (deferExistingSharedTextClaim &&
+            (!await _beginTurnTransport(
+                  turnEpoch,
+                  PreparedTurnTransport.desktop,
+                ) ||
+                !sharedTextBindingIsCurrent())) {
+          return false;
+        }
         runtimeId = binding.runtimeSessionId;
         if (binding.created &&
             _canRecoverTurn(turnEpoch) &&
@@ -24476,9 +24506,29 @@ class ActiveChat {
         return;
       }
       _preparedTurnDrainInFlight = true;
+      final pinText =
+          turn.queueDashboardBase != null && turn.activeAttachments.isEmpty;
+      // Preserve this reader's captured payload while it binds. Another
+      // reader may still edit; the durable head claim compares the row.
+      if (pinText) next.delivery._queuedTextDispatchPending = true;
       final previousEpoch = _turnEpoch;
       var droppedStaleHead = false;
       try {
+        if (pinText) {
+          // Join any edit that passed its guard before this reader pinned
+          // the row. No mutation lock is held across the owner RPCs below.
+          await next.delivery._mutationTail;
+          if (_disposed ||
+              _queueDrainSuspended ||
+              queueParked ||
+              !identical(_preparedTurnQueue.firstOrNull, next)) {
+            return;
+          }
+          if (!identical(turn, next.turn)) {
+            droppedStaleHead = true;
+            return;
+          }
+        }
         final store = next.delivery._store;
         if ((turn.queueDashboardBase != null || turn.legacyQueueUnbound) &&
             store is TurnOutboxStore) {
@@ -24647,6 +24697,7 @@ class ActiveChat {
         _blockedPreparedTurnId = turn.clientTurnId;
         _emit(ActiveChatEvent.queueChanged);
       } finally {
+        if (pinText) next.delivery._queuedTextDispatchPending = false;
         _preparedTurnDrainInFlight = false;
         if (!_disposed &&
             !isStreaming &&

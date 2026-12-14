@@ -225,10 +225,30 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
   SharedPreferences.setMockInitialValues({});
-  for (final scenario in ['Stop', 'route change', 'current route']) {
-    final stale = scenario != 'current route';
+  for (final scenario in [
+    'Stop',
+    'route change',
+    'route change with resume error',
+    'current route',
+    'failed resume',
+    'resume socket loss',
+    'edit while binding',
+  ]) {
+    final resumeSocketLoss = scenario == 'resume socket loss';
+    final failedResume = scenario == 'failed resume' || resumeSocketLoss;
+    final editWhileBinding = scenario == 'edit while binding';
+    final sharedQueue = failedResume || editWhileBinding;
+    final staleResumeError = scenario == 'route change with resume error';
+    final routeChanged = scenario == 'route change' || staleResumeError;
+    final stale = scenario == 'Stop' || routeChanged;
     test(
-      stale
+      editWhileBinding
+          ? 'Shared text binding preserves its head payload while a follower is editable'
+          : resumeSocketLoss
+          ? 'Shared text queue can reopen after a pre-submit resume disconnect'
+          : failedResume
+          ? 'Shared text queue can reopen after a pre-submit resume error'
+          : stale
           ? 'late Shared text binding after $scenario cannot update the chat'
           : 'current Shared text binding resumes and submits to the same session',
       () async {
@@ -239,6 +259,7 @@ void main() {
         final release = Completer<void>();
         final prompts = <Map<String, dynamic>>[];
         final methods = <String>[];
+        final drained = Completer<void>();
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         addTearDown(() => server.close(force: true));
         server.listen((request) async {
@@ -253,61 +274,93 @@ void main() {
               },
             }),
           );
-          await for (final raw in socket) {
+          socket.listen((raw) async {
             final frame = jsonDecode(raw as String) as Map<String, dynamic>;
             final params = frame['params'] as Map<String, dynamic>;
             final method = frame['method'] as String;
             methods.add(method);
-            if (method == 'session.resume' && !entered.isCompleted) {
+            final firstResume =
+                method == 'session.resume' && !entered.isCompleted;
+            if (firstResume) {
               entered.complete(params);
               await release.future;
+              if (resumeSocketLoss) {
+                await socket.close(WebSocketStatus.goingAway);
+                return;
+              }
             }
-            if (method == 'prompt.submit') prompts.add(params);
+            if (method == 'prompt.submit') {
+              prompts.add(params);
+              if (sharedQueue) {
+                socket.add(
+                  jsonEncode({
+                    'jsonrpc': '2.0',
+                    'method': 'event',
+                    'params': {
+                      'type': 'message.complete',
+                      'session_id': session,
+                      'seq': prompts.length,
+                      'payload': {
+                        'admission_id': 'binding-admission-${prompts.length}',
+                        'text': 'Done',
+                      },
+                    },
+                  }),
+                );
+                if (prompts.length == 2) drained.complete();
+              }
+            }
             socket.add(
               jsonEncode({
                 'jsonrpc': '2.0',
                 'id': frame['id'],
-                'result': switch (method) {
-                  'gateway.capabilities' => {
-                    'per_session_exclusive_submit': true,
-                  },
-                  'runtime.describe' => {
-                    'profile_id': 'owner',
-                    'capabilities': ['durable-admission-v1'],
-                  },
-                  'session.resume' => {
-                    'session_id': session,
-                    'stored_session_id': session,
-                    'info': {
-                      'profile_id': 'owner',
-                      'title': replyTitle,
-                      'model': 'binding-model',
+                if ((failedResume || staleResumeError) && firstResume)
+                  'error': {'code': -32603, 'message': 'Temporary bind failure'}
+                else
+                  'result': switch (method) {
+                    'gateway.capabilities' => {
+                      'per_session_exclusive_submit': true,
                     },
-                    'messages': [],
+                    'runtime.describe' => {
+                      'profile_id': 'owner',
+                      'capabilities': ['durable-admission-v1'],
+                    },
+                    'session.resume' => {
+                      'session_id': session,
+                      'stored_session_id': session,
+                      'info': {
+                        'profile_id': 'owner',
+                        'title': replyTitle,
+                        'model': 'binding-model',
+                      },
+                      'messages': [],
+                    },
+                    'session.info' => {'profile_id': 'owner'},
+                    'prompt.submit' => {
+                      'status': 'queued',
+                      'admission_id': sharedQueue
+                          ? 'binding-admission-${prompts.length}'
+                          : 'binding-admission',
+                      'ref': {'session_id': session, 'profile_id': 'owner'},
+                    },
+                    _ => <String, dynamic>{},
                   },
-                  'session.info' => {'profile_id': 'owner'},
-                  'prompt.submit' => {
-                    'status': 'queued',
-                    'admission_id': 'binding-admission',
-                    'ref': {'session_id': session, 'profile_id': 'owner'},
-                  },
-                  _ => <String, dynamic>{},
-                },
               }),
             );
-          }
+          });
         });
         final connection = _connectionFor(server.port);
-        final client = TuiGatewayClient(
+        TuiGatewayClient openClient() => TuiGatewayClient(
           connection,
           dashboard: _CapabilityDashboardClient(),
           heartbeatInterval: Duration.zero,
         );
+        final client = openClient();
         addTearDown(client.close);
         addTearDown(() {
           if (!release.isCompleted) release.complete();
         });
-        final chat = ActiveChat(
+        ActiveChat openChat(TuiGatewayClient gateway) => ActiveChat(
           compressionRestoreStore: testCompressionRestoreStore(),
           connection: connection,
           sessionId: session,
@@ -316,10 +369,154 @@ void main() {
           sessionTitle: 'Original title',
           notifications: null,
           onTerminal: () {},
-          desktopGateway: client,
+          desktopGateway: gateway,
           storedMessageLoader: (_, _) async => const [],
         );
+        final chat = openChat(client);
         addTearDown(chat.dispose);
+        if (sharedQueue) {
+          FlutterSecureStorage.setMockInitialValues({});
+          final writer = TurnOutboxStore();
+          final now = DateTime.now().millisecondsSinceEpoch;
+          for (final id in ['queue-head', 'queue-follower']) {
+            await writer.appendSharedQueue(
+              PreparedTurn(
+                connectionId: connection.id,
+                sessionId: session,
+                clientTurnId: id,
+                createdAtMs: now,
+                updatedAtMs: now,
+                text: id,
+                model: '',
+                profile: 'default',
+                attachments: const [],
+                queued: true,
+                queueDashboardBase: 'http://127.0.0.1:${server.port}',
+                queueProfileId: 'owner',
+                retryBoundary: editWhileBinding
+                    ? const PreparedTurnRetryBoundary.unknown()
+                    : null,
+              ),
+            );
+          }
+          final before = await chat.loadPreparedTurnsForRecovery(
+            writer,
+            profile: 'default',
+            provisional: false,
+          );
+          await chat.restoreQueuedTurns(before, writer, scheduleDrain: false);
+          chat.resumeQueueDrainAfterComposerTurnResolved();
+          final resume = await entered.future.timeout(timeout);
+          expect(resume['session_id'], session);
+          expect(prompts, isEmpty);
+          final reader = TurnOutboxStore();
+          if (editWhileBinding) {
+            expect(
+              (await reader.readQueueIdentity(before.first))?.state,
+              PreparedTurnState.prepared,
+            );
+            expect(
+              await chat.editQueuedTurn('prepared:queue-head', 'Stale edit'),
+              isFalse,
+            );
+            expect(
+              (await reader.readQueueIdentity(before.first))?.text,
+              'queue-head',
+            );
+            expect(
+              await chat.editQueuedTurn(
+                'prepared:queue-follower',
+                'Updated follower',
+              ),
+              isTrue,
+            );
+            expect(
+              (await reader.readQueueIdentity(before.last))?.text,
+              'Updated follower',
+            );
+            release.complete();
+            await drained.future.timeout(timeout);
+            final deadline = DateTime.now().add(timeout);
+            while ((await reader.readQueueIdentity(before.last)) != null &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            expect(await reader.readQueueIdentity(before.first), isNull);
+            expect(await reader.readQueueIdentity(before.last), isNull);
+            expect(
+              prompts.map(
+                (params) => (params['submission_id'], params['text']),
+              ),
+              [
+                ('queue-head', 'queue-head'),
+                ('queue-follower', 'Updated follower'),
+              ],
+            );
+            return;
+          }
+          final replacement = openClient();
+          addTearDown(replacement.close);
+          final reopened = openChat(replacement);
+          addTearDown(reopened.dispose);
+          final during = await reopened.loadPreparedTurnsForRecovery(
+            reader,
+            profile: 'default',
+            provisional: false,
+          );
+          await reopened.restoreQueuedTurns(
+            during,
+            reader,
+            scheduleDrain: false,
+          );
+          expect(reopened.deliveryBlocksDispatch, isFalse);
+          expect(
+            (await reader.readQueueIdentity(before.first))?.state,
+            PreparedTurnState.prepared,
+          );
+          final failed = chat.changes.firstWhere(
+            (event) => event == ActiveChatEvent.error,
+          );
+          release.complete();
+          await failed.timeout(timeout);
+
+          Future<List<PreparedTurn>> read() =>
+              reader.loadAllForChat(connection.id, session, profile: 'default');
+          final after = await read();
+          expect(prompts, isEmpty);
+          expect(
+            after.map((turn) => (turn.clientTurnId, turn.queueOrder)),
+            before.map((turn) => (turn.clientTurnId, turn.queueOrder)),
+          );
+          expect(after.first.sharedPrompt, isNull);
+          expect(after.map((turn) => turn.state), [
+            PreparedTurnState.prepared,
+            PreparedTurnState.prepared,
+          ]);
+          chat.dispose();
+          await client.close();
+          expect(reopened.deliveryBlocksDispatch, isFalse);
+          reopened.resumeQueueDrainAfterComposerTurnResolved();
+          await drained.future.timeout(timeout);
+          final deadline = DateTime.now().add(timeout);
+          var remaining = await read();
+          while (remaining.isNotEmpty && DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            remaining = await read();
+          }
+          expect(remaining, isEmpty);
+          reopened.resumeQueueDrainAfterComposerTurnResolved();
+          expect(prompts.map((params) => params['submission_id']), [
+            'queue-head',
+            'queue-follower',
+          ]);
+          expect(prompts.map((params) => params['text']), [
+            'queue-head',
+            'queue-follower',
+          ]);
+          expect(methods, isNot(contains('session.create')));
+          expect(methods, isNot(contains('session.interrupt')));
+          return;
+        }
         final submitting = chat.send(
           fullText: 'Hello',
           profile: 'default',
@@ -345,7 +542,7 @@ void main() {
         expect(resume['profile'], 'default');
         expect(prompts, isEmpty);
         if (scenario == 'Stop') await chat.cancel().timeout(timeout);
-        if (scenario == 'route change') {
+        if (routeChanged) {
           chat.adoptDesktopRuntimeForTesting('new-runtime');
         }
         final previousRuntime = chat.desktopRuntimeSessionId;
