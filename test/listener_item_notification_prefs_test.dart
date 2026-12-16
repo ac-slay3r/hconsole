@@ -41,7 +41,11 @@ class _FakeDashboard extends DashboardClient {
   Future<Map<String, dynamic>> apiGet(
     String endpoint, {
     bool retried = false,
+    bool Function()? canDispatch,
   }) async {
+    if (canDispatch?.call() == false) {
+      throw StateError('Dashboard fixture request was cancelled');
+    }
     if (endpoint.startsWith('cron/jobs')) return {'jobs': jobs};
     if (endpoint.startsWith('plugins/kanban/board')) {
       await beforeKanbanResponse?.call();

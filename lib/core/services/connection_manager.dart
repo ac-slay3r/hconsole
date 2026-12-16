@@ -973,6 +973,17 @@ class ConnectionManager {
 
   // ── Secretos del Dashboard (Keystore) ──────────────────────────────────
 
+  /// Wait for any in-progress saved-pairing mutation before taking the
+  /// snapshot that will own this administration screen.
+  Future<SavedConnection?> currentConnectionForAdministration(String id) async {
+    SavedConnection? current;
+    await _mutateGateway(() async {
+      _requirePairingIdle();
+      current = getConnections().where((c) => c.id == id).singleOrNull;
+    });
+    return current;
+  }
+
   Map<String, SavedConnection> _dashboardPoolSavedConnections() {
     final connections = <String, SavedConnection>{};
     for (final row in prefs.getStringList(_key) ?? const <String>[]) {
@@ -999,22 +1010,61 @@ class ConnectionManager {
     };
   }
 
-  Future<DashboardSecrets> getDashboardSecrets(String connId) {
+  /// When [boundTo] is provided, return only the credential proven to belong
+  /// to that exact saved Dashboard target. Legacy or stale secrets stay in
+  /// storage but cannot authorize an editor diagnostic.
+  Future<DashboardSecrets> getDashboardSecrets(
+    String connId, {
+    SavedConnection? boundTo,
+  }) {
     // Serialize reads too: a login must not observe a new username paired
     // with the old password while a save is between secure-storage writes.
     final reading = _dashboardAccessTail.then((_) async {
       if (connId == pendingPairingId) throw StateError('Pairing save pending');
-      return DashboardSecrets(
+      if (boundTo != null && !_matchesSavedDashboardTarget(connId, boundTo)) {
+        return const DashboardSecrets();
+      }
+      final stored = DashboardSecrets(
         sessionToken: await _secure.readDashboardSecret(connId, 'token'),
         username: await _secure.readDashboardSecret(connId, 'user'),
         password: await _secure.readDashboardSecret(connId, 'pass'),
       );
+      if (boundTo == null) return stored;
+
+      final expected = dashboardCredentialScope(
+        boundTo,
+        token: stored.sessionToken,
+        username: stored.username,
+        password: stored.password,
+      );
+      if (expected == null ||
+          await _secure.readDashboardSecret(connId, 'scopev1') != expected ||
+          !_matchesSavedDashboardTarget(connId, boundTo)) {
+        return const DashboardSecrets();
+      }
+      return boundTo.dashboardAuthMode == AuthMode.sessionToken
+          ? DashboardSecrets(sessionToken: stored.sessionToken)
+          : DashboardSecrets(
+              username: stored.username,
+              password: stored.password,
+            );
     });
     _dashboardAccessTail = reading.then<void>(
       (_) {},
       onError: (Object _, StackTrace _) {},
     );
     return reading;
+  }
+
+  bool _matchesSavedDashboardTarget(String connId, SavedConnection target) {
+    if (_pairingBusy || connId == pendingPairingId || target.id != connId) {
+      return false;
+    }
+    final saved = getConnections().where((c) => c.id == connId).singleOrNull;
+    return saved != null &&
+        saved.dashboardUrl?.trim() == target.dashboardUrl?.trim() &&
+        saved.dashboardAuthMode == target.dashboardAuthMode &&
+        saved.effectiveDashboardUrl == target.effectiveDashboardUrl;
   }
 
   Future<void> _dashboardAccessTail = Future<void>.value();
@@ -2857,7 +2907,7 @@ class _DashboardSharedPasswordSession {
   int loginFailures = 0;
 }
 
-typedef _DashboardPoolScope = ({String base, AuthMode authMode});
+typedef _DashboardPoolScope = ({String base, AuthMode authMode, bool readOnly});
 
 class _DashboardPoolState extends ChangeNotifier {
   static final _states = <String, _DashboardPoolState>{};
@@ -2871,6 +2921,7 @@ class _DashboardPoolState extends ChangeNotifier {
       return (
         base: DashboardClient.baseForConnection(connection),
         authMode: connection.dashboardAuthMode,
+        readOnly: connection.readOnly,
       );
     } on ArgumentError {
       return null;
@@ -2960,6 +3011,9 @@ class DashboardClient {
   final String? _connectionId;
   final DashboardPoolRevision? _poolRevision;
   final AuthMode? _authMode;
+  final bool _requirePairedCredential;
+  final bool Function()? _hasAuthority;
+  final Map<String, _DashboardSharedPasswordSession>? _isolatedPasswordSessions;
   final DateTime Function() _now;
   String? _manualToken;
   String? _basicUser;
@@ -3056,6 +3110,9 @@ class DashboardClient {
     DateTime Function()? nowOverride,
     DashboardPoolRevision? poolRevision,
     AuthMode? authMode,
+    bool allowRedirects = true,
+    bool requirePairedCredential = false,
+    bool Function()? hasAuthority,
   }) : _baseUrl = TransportPrivacy.requireAllowed(baseUrl),
        _manualToken = manualToken,
        _connectionId = connectionId,
@@ -3063,6 +3120,9 @@ class DashboardClient {
        _basicPass = basicPass,
        _poolRevision = poolRevision,
        _authMode = authMode,
+       _requirePairedCredential = requirePairedCredential,
+       _hasAuthority = hasAuthority,
+       _isolatedPasswordSessions = hasAuthority == null ? null : {},
        _http = PrivateHttpClient(
          poolRevision == null
              ? httpClientOverride ?? http.Client()
@@ -3070,6 +3130,7 @@ class DashboardClient {
                  httpClientOverride ?? http.Client(),
                  poolRevision,
                ),
+         allowRedirects: allowRedirects,
        ),
        _now = nowOverride ?? DateTime.now;
 
@@ -3080,6 +3141,8 @@ class DashboardClient {
     SavedConnection conn, {
     http.Client? httpClientOverride,
     DashboardPoolRevision? poolRevision,
+    bool allowRedirects = true,
+    bool requirePairedCredential = false,
   }) {
     final client = DashboardClient._(
       baseForConnection(conn),
@@ -3087,6 +3150,8 @@ class DashboardClient {
       httpClientOverride: httpClientOverride,
       poolRevision: poolRevision,
       authMode: conn.dashboardAuthMode,
+      allowRedirects: allowRedirects,
+      requirePairedCredential: requirePairedCredential,
     );
     if (conn.dashboardAuthMode == AuthMode.sessionToken ||
         conn.dashboardAuthMode == AuthMode.basicAuth ||
@@ -3107,9 +3172,43 @@ class DashboardClient {
           self._requireOpen();
           self._basicPass = await secure.readDashboardSecret(conn.id, 'pass');
         }
+        if (requirePairedCredential) {
+          self._requireOpen();
+          final scope = await secure.readDashboardSecret(conn.id, 'scopev1');
+          self._requireOpen();
+          final expected = dashboardCredentialScope(
+            conn,
+            token: self._manualToken,
+            username: self._basicUser,
+            password: self._basicPass,
+          );
+          if (scope == null || scope != expected) {
+            throw const DashboardAuthException(
+              DashboardAuthFailureCode.loginRequired,
+            );
+          }
+        }
       };
     }
     return client;
+  }
+
+  /// Do not guess an admin endpoint from the chat connection or follow a
+  /// redirect to another mount. Use only this saved pairing's Dashboard.
+  factory DashboardClient.pairedAdministration(
+    SavedConnection connection, {
+    http.Client? httpClientOverride,
+  }) {
+    if (connection.dashboardUrl?.trim().isNotEmpty != true) {
+      throw StateError('No saved administration endpoint');
+    }
+    return DashboardClient.lazy(
+      connection,
+      httpClientOverride: httpClientOverride,
+      poolRevision: DashboardPoolRevision.capture(connection),
+      allowRedirects: false,
+      requirePairedCredential: true,
+    );
   }
 
   Future<void> _ensureSecrets() async {
@@ -3132,12 +3231,13 @@ class DashboardClient {
     _requireOpen();
   }
 
-  /// Construye el cliente desde la configuración de la instancia,
-  /// respetando dashboardUrl explícita y el modo de auth elegido.
+  /// Diagnostics use only the credential supplied for the draft target. Do not
+  /// fall back to scraping a page token or using legacy Basic authentication.
   factory DashboardClient.forConnection(
     SavedConnection conn, {
     DashboardSecrets? secrets,
     http.Client? httpClientOverride,
+    bool Function()? hasAuthority,
   }) {
     return DashboardClient._(
       baseForConnection(conn),
@@ -3152,6 +3252,9 @@ class DashboardClient {
           ? secrets?.password
           : null,
       httpClientOverride: httpClientOverride,
+      allowRedirects: false,
+      requirePairedCredential: true,
+      hasAuthority: hasAuthority,
     );
   }
 
@@ -3182,6 +3285,11 @@ class DashboardClient {
     _requireOpen();
     final manual = _manualToken;
     if (manual != null && manual.isNotEmpty) return manual;
+    if (_requirePairedCredential) {
+      throw const DashboardAuthException(
+        DashboardAuthFailureCode.loginRequired,
+      );
+    }
     if (_token != null) return _token!;
     final basic = _basicAuthHeader;
     final res = await _http
@@ -3247,13 +3355,16 @@ class DashboardClient {
       .convert(
         utf8.encode(
           '$_baseUrl\u0000${_poolRevision == null ? '' : _authMode?.storageKey}\u0000'
+          '$_requirePairedCredential\u0000'
           '${_basicUser ?? ''}\u0000${_basicPass ?? ''}',
         ),
       )
       .toString();
 
   Map<String, _DashboardSharedPasswordSession> get _passwordSessions =>
-      _poolRevision?._passwordSessions ?? _sharedPasswordSessions;
+      _isolatedPasswordSessions ??
+      _poolRevision?._passwordSessions ??
+      _sharedPasswordSessions;
 
   _DashboardSharedPasswordSession get _sharedPasswordSession =>
       _passwordSessions.putIfAbsent(
@@ -3370,6 +3481,7 @@ class DashboardClient {
           }),
         )
         .timeout(_kTimeout);
+    if (_hasAuthority != null) _requireOpen();
     if (res.statusCode == 404) {
       _passwordLoginUnsupported = true;
       throw Exception('password-login unsupported');
@@ -3501,7 +3613,7 @@ class DashboardClient {
       } on Exception {
         // 404 → endpoint ausente: caemos al camino heredado abajo. Otros
         // errores (401/429/red) se propagan al reintentar la petición.
-        if (!_passwordLoginUnsupported) rethrow;
+        if (!_passwordLoginUnsupported || _requirePairedCredential) rethrow;
       }
     }
     final token = await _getToken();
@@ -3694,12 +3806,25 @@ class DashboardClient {
   Future<Map<String, dynamic>> apiGet(
     String endpoint, {
     bool retried = false,
+    bool Function()? canDispatch,
   }) async {
+    void requireTarget() {
+      if (canDispatch?.call() == false) {
+        throw StateError('Dashboard read was cancelled');
+      }
+    }
+
+    requireTarget();
     final headers = await _authHeaders();
     _requireOpen();
+    requireTarget();
     final res = await _http
         .get(Uri.parse('$_baseUrl/api/$endpoint'), headers: headers)
         .timeout(_kTimeout);
+    if (canDispatch != null) {
+      _requireOpen();
+      requireTarget();
+    }
     _ingestSetCookie(res, sentCookie: headers['Cookie']);
     if (res.statusCode == 401) {
       final nextRetried = _unauthorizedRetry(
@@ -3707,7 +3832,7 @@ class DashboardClient {
         retried: retried,
       );
       if (nextRetried != null) {
-        return apiGet(endpoint, retried: nextRetried);
+        return apiGet(endpoint, retried: nextRetried, canDispatch: canDispatch);
       }
     }
     if (res.statusCode != 200) {
@@ -3750,8 +3875,10 @@ class DashboardClient {
     Map<String, dynamic>? body,
     bool retried = false,
     Duration timeout = _kTimeout,
+    String? ifMatch,
   }) async {
     final headers = await _authHeaders();
+    if (ifMatch != null) headers['If-Match'] = ifMatch;
     final res = await _http
         .post(
           Uri.parse('$_baseUrl/api/$endpoint'),
@@ -3763,7 +3890,7 @@ class DashboardClient {
     if (res.statusCode == 401) {
       final nextRetried = _unauthorizedRetry(
         sentCookie: headers['Cookie'],
-        retried: retried,
+        retried: retried || ifMatch != null,
       );
       if (nextRetried != null) {
         return apiPost(
@@ -5038,7 +5165,10 @@ class DashboardClient {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
-  bool get hasCurrentAuthority => !_closed && _poolRevision?.isCurrent != false;
+  bool get hasCurrentAuthority =>
+      !_closed &&
+      _poolRevision?.isCurrent != false &&
+      _hasAuthority?.call() != false;
 
   void _requireOpen() {
     if (!hasCurrentAuthority) {

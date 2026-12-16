@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/capability_matrix.dart';
@@ -66,6 +67,43 @@ class PairingSave {
       activate: json['activate'] as bool,
     );
   }
+}
+
+/// Binds an explicitly supplied credential to the exact saved Dashboard URL.
+/// Read only from secure storage. Legacy credentials without this proof are
+/// not eligible for the dedicated native administration client.
+String? dashboardCredentialScope(
+  SavedConnection conn, {
+  String? token,
+  String? username,
+  String? password,
+}) {
+  final endpoint = conn.dashboardUrl?.trim();
+  if (endpoint == null || endpoint.isEmpty) return null;
+  final credential = switch (conn.dashboardAuthMode) {
+    AuthMode.sessionToken when token != null && token.trim().isNotEmpty => [
+      token,
+    ],
+    AuthMode.basicAuth || AuthMode.cookieSession
+        when username != null &&
+            username.trim().isNotEmpty &&
+            password != null &&
+            password.isNotEmpty =>
+      [username, password],
+    _ => null,
+  };
+  if (credential == null) return null;
+  return sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            endpoint,
+            conn.dashboardAuthMode.storageKey,
+            ...credential,
+          ]),
+        ),
+      )
+      .toString();
 }
 
 /// Roll-forward log for local pairing. Acknowledged and read-back writes are
@@ -146,6 +184,19 @@ class PairingSaveJournal {
         value,
         () => secure.readDashboardSecret(id, field),
         (value) => secure.writeDashboardSecret(id, field, value),
+      );
+    }
+    final dashboardScope = dashboardCredentialScope(
+      conn,
+      token: save.dashboardToken,
+      username: save.dashboardUsername,
+      password: save.dashboardPassword,
+    );
+    if (dashboardScope != null) {
+      await _ensure(
+        dashboardScope,
+        () => secure.readDashboardSecret(id, 'scopev1'),
+        (value) => secure.writeDashboardSecret(id, 'scopev1', value),
       );
     }
     for (final (field, value) in [
