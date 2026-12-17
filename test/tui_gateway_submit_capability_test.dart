@@ -14,6 +14,7 @@ import 'package:hermes_android/core/models/prepared_turn.dart';
 import 'package:hermes_android/core/models/attachment_draft.dart';
 import 'package:hermes_android/core/services/active_chat_service.dart';
 import 'package:hermes_android/core/services/attachment_uploader.dart';
+import 'package:hermes_android/core/services/session_deletion.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -221,6 +222,38 @@ class _ScheduledReceiptGateway extends TuiGatewayClient {
   }
 }
 
+class _AuditHeldClaim extends TurnOutboxStore {
+  _AuditHeldClaim({this.holdHandoff = false, super.lifecycle});
+
+  final bool holdHandoff;
+  final committed = Completer<void>();
+  final resume = Completer<void>();
+
+  @override
+  Future<void> claimSharedHead(
+    PreparedTurn snapshot,
+    PreparedTurn submitting,
+  ) async {
+    await super.claimSharedHead(snapshot, submitting);
+    if (!holdHandoff) await _hold();
+  }
+
+  @override
+  Future<void> prepareSharedHandoff(
+    PreparedTurn snapshot,
+    PreparedTurn next,
+  ) async {
+    await super.prepareSharedHandoff(snapshot, next);
+    if (holdHandoff) await _hold();
+  }
+
+  Future<void> _hold() async {
+    if (committed.isCompleted) return;
+    committed.complete();
+    await resume.future;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
@@ -231,13 +264,43 @@ void main() {
     'route change with resume error',
     'current route',
     'failed resume',
+    'failed resume in same chat',
+    'exhausted bind retry reconnect',
+    'disconnect after binding during claim',
+    'remount after binding during claim',
+    'disconnect after scoped handoff',
+    'remount after scoped handoff',
+    'deletion during scoped handoff',
+    'Stop during pre-wire claim',
+    'lost ACK after prompt write',
     'resume socket loss',
     'edit while binding',
   ]) {
     final resumeSocketLoss = scenario == 'resume socket loss';
-    final failedResume = scenario == 'failed resume' || resumeSocketLoss;
+    final sameChat = scenario == 'failed resume in same chat';
+    final exhaustedBind = scenario == 'exhausted bind retry reconnect';
+    final failedResume =
+        scenario == 'failed resume' ||
+        resumeSocketLoss ||
+        sameChat ||
+        exhaustedBind;
     final editWhileBinding = scenario == 'edit while binding';
-    final sharedQueue = failedResume || editWhileBinding;
+    final coldClaim = scenario == 'remount after binding during claim';
+    final coldHandoff = scenario == 'remount after scoped handoff';
+    final deletedHandoff = scenario == 'deletion during scoped handoff';
+    final handoffCut =
+        coldHandoff ||
+        deletedHandoff ||
+        scenario == 'disconnect after scoped handoff';
+    final stopBeforeWire = scenario == 'Stop during pre-wire claim';
+    final lostPromptAck = scenario == 'lost ACK after prompt write';
+    final claimSocketLoss =
+        coldClaim ||
+        handoffCut ||
+        stopBeforeWire ||
+        scenario == 'disconnect after binding during claim';
+    final sharedQueue =
+        failedResume || editWhileBinding || claimSocketLoss || lostPromptAck;
     final staleResumeError = scenario == 'route change with resume error';
     final routeChanged = scenario == 'route change' || staleResumeError;
     final stale = scenario == 'Stop' || routeChanged;
@@ -246,13 +309,27 @@ void main() {
           ? 'Shared text binding preserves its head payload while a follower is editable'
           : resumeSocketLoss
           ? 'Shared text queue can reopen after a pre-submit resume disconnect'
+          : sameChat
+          ? 'Shared text queue retries a transient bind failure without a tap'
+          : exhaustedBind
+          ? 'Shared text queue rearms exhausted pre-wire retries on a verified replacement socket'
+          : lostPromptAck
+          ? 'Shared text keeps the predecessor fence after the exact prompt write loses its ACK'
+          : deletedHandoff
+          ? 'Confirmed deletion prevents a late Shared handoff rollback from committing'
+          : claimSocketLoss
+          ? (stopBeforeWire
+                ? 'Shared text Stop before the prompt write stays local'
+                : 'Shared text recovers from pre-wire $scenario without a tap')
           : failedResume
           ? 'Shared text queue can reopen after a pre-submit resume error'
           : stale
           ? 'late Shared text binding after $scenario cannot update the chat'
           : 'current Shared text binding resumes and submits to the same session',
       () async {
-        const session = 'exact-shared-session';
+        final session = deletedHandoff
+            ? 'confirmed-deleted-session'
+            : 'exact-shared-session';
         const replyTitle = 'Title from binding';
         const timeout = Duration(seconds: 3);
         final entered = Completer<Map<String, dynamic>>();
@@ -260,10 +337,15 @@ void main() {
         final prompts = <Map<String, dynamic>>[];
         final methods = <String>[];
         final drained = Completer<void>();
+        final lostAckOnWire = Completer<void>();
+        final firstSocket = Completer<WebSocket>();
+        final faultClosedSockets = <WebSocket>{};
+        var refusedBinds = 0;
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         addTearDown(() => server.close(force: true));
         server.listen((request) async {
           final socket = await WebSocketTransformer.upgrade(request);
+          if (!firstSocket.isCompleted) firstSocket.complete(socket);
           socket.add(
             jsonEncode({
               'jsonrpc': '2.0',
@@ -279,8 +361,17 @@ void main() {
             final params = frame['params'] as Map<String, dynamic>;
             final method = frame['method'] as String;
             methods.add(method);
+            if (faultClosedSockets.contains(socket) &&
+                method != 'prompt.submit') {
+              return;
+            }
             final firstResume =
                 method == 'session.resume' && !entered.isCompleted;
+            final exhaustedBindError =
+                exhaustedBind &&
+                method == 'session.resume' &&
+                identical(await firstSocket.future, socket);
+            if (exhaustedBindError) refusedBinds++;
             if (firstResume) {
               entered.complete(params);
               await release.future;
@@ -291,6 +382,11 @@ void main() {
             }
             if (method == 'prompt.submit') {
               prompts.add(params);
+              if (lostPromptAck && prompts.length == 1) {
+                lostAckOnWire.complete();
+                await socket.close(WebSocketStatus.goingAway);
+                return;
+              }
               if (sharedQueue) {
                 socket.add(
                   jsonEncode({
@@ -314,7 +410,8 @@ void main() {
               jsonEncode({
                 'jsonrpc': '2.0',
                 'id': frame['id'],
-                if ((failedResume || staleResumeError) && firstResume)
+                if (((failedResume || staleResumeError) && firstResume) ||
+                    exhaustedBindError)
                   'error': {'code': -32603, 'message': 'Temporary bind failure'}
                 else
                   'result': switch (method) {
@@ -336,6 +433,7 @@ void main() {
                       'messages': [],
                     },
                     'session.info' => {'profile_id': 'owner'},
+                    'session.active_list' => {'sessions': []},
                     'prompt.submit' => {
                       'status': 'queued',
                       'admission_id': sharedQueue
@@ -350,6 +448,18 @@ void main() {
           });
         });
         final connection = _connectionFor(server.port);
+        final handoffLifecycle = coldHandoff || deletedHandoff
+            ? LocalConversationCleanupFence.beginLifecycle(
+                connectionId: connection.id,
+                profile: 'default',
+                sessionId: session,
+              )
+            : null;
+        if (handoffLifecycle != null) {
+          addTearDown(
+            () => LocalConversationCleanupFence.endLifecycle(handoffLifecycle),
+          );
+        }
         TuiGatewayClient openClient() => TuiGatewayClient(
           connection,
           dashboard: _CapabilityDashboardClient(),
@@ -371,12 +481,24 @@ void main() {
           onTerminal: () {},
           desktopGateway: gateway,
           storedMessageLoader: (_, _) async => const [],
-        );
+          attachDesktopRuntimeOnLoad: exhaustedBind,
+        )..messagesLoaded = exhaustedBind;
         final chat = openChat(client);
         addTearDown(chat.dispose);
         if (sharedQueue) {
           FlutterSecureStorage.setMockInitialValues({});
-          final writer = TurnOutboxStore();
+          final held = claimSocketLoss
+              ? _AuditHeldClaim(
+                  holdHandoff: handoffCut,
+                  lifecycle: handoffLifecycle,
+                )
+              : null;
+          if (held != null) {
+            addTearDown(() {
+              if (!held.resume.isCompleted) held.resume.complete();
+            });
+          }
+          final writer = held ?? TurnOutboxStore();
           final now = DateTime.now().millisecondsSinceEpoch;
           for (final id in ['queue-head', 'queue-follower']) {
             await writer.appendSharedQueue(
@@ -410,6 +532,181 @@ void main() {
           expect(resume['session_id'], session);
           expect(prompts, isEmpty);
           final reader = TurnOutboxStore();
+          if (exhaustedBind) {
+            release.complete();
+            final exhaustedDeadline = DateTime.now().add(
+              const Duration(seconds: 5),
+            );
+            while (!chat.queuedRetriesExhausted.contains('queue-head') &&
+                DateTime.now().isBefore(exhaustedDeadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            expect(chat.queuedRetriesExhausted, contains('queue-head'));
+            expect(refusedBinds, 4);
+            expect(prompts, isEmpty);
+            expect(chat.deliveryBlocksDispatch, isFalse);
+            final faultSocket = await firstSocket.future;
+            faultClosedSockets.add(faultSocket);
+            await faultSocket.close(WebSocketStatus.goingAway);
+            await drained.future.timeout(const Duration(seconds: 8));
+            expect(prompts.map((p) => (p['submission_id'], p['text'])), [
+              ('queue-head', 'queue-head'),
+              ('queue-follower', 'queue-follower'),
+            ]);
+            expect(methods, isNot(contains('session.interrupt')));
+            return;
+          }
+          if (lostPromptAck) {
+            release.complete();
+            await lostAckOnWire.future.timeout(timeout);
+            final deadline = DateTime.now().add(timeout);
+            while ((await reader.readQueueIdentity(before.first))?.state !=
+                    PreparedTurnState.ambiguous &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            final row = await reader.readQueueIdentity(before.first);
+            expect(row?.state, PreparedTurnState.ambiguous);
+            expect(row?.sharedPrompt?.submissionId, 'queue-head');
+            expect(row?.sharedPrompt?.admissionId, isNull);
+            chat.dispose();
+            await client.close();
+            final replacement = openClient();
+            addTearDown(replacement.close);
+            await replacement.connect();
+            final reopened = openChat(replacement);
+            addTearDown(reopened.dispose);
+            final rows = await reopened.loadPreparedTurnsForRecovery(
+              reader,
+              profile: 'default',
+              provisional: false,
+            );
+            await reopened.restoreQueuedTurns(rows, reader);
+            expect(reopened.deliveryBlocksDispatch, isTrue);
+            await reopened.checkUnconfirmedSharedDelivery();
+            expect(prompts.map((p) => p['submission_id']), ['queue-head']);
+            expect(methods, isNot(contains('session.interrupt')));
+            return;
+          }
+          if (held != null) {
+            release.complete();
+            await held.committed.future.timeout(timeout);
+            expect(client.sharedReplyAuthorityGeneration, isNotNull);
+            final claimed = await reader.readQueueIdentity(before.first);
+            expect(
+              claimed?.state,
+              handoffCut
+                  ? PreparedTurnState.submitting
+                  : PreparedTurnState.prepared,
+            );
+            expect(
+              claimed?.transport,
+              handoffCut
+                  ? PreparedTurnTransport.sharedDesktop
+                  : PreparedTurnTransport.desktop,
+            );
+            expect(
+              claimed?.sharedPrompt?.submissionId,
+              handoffCut ? 'queue-head' : null,
+            );
+            expect(prompts, isEmpty);
+            if (stopBeforeWire) {
+              chat.cancel();
+              held.resume.complete();
+              await Future<void>.delayed(const Duration(milliseconds: 100));
+              expect(chat.queueParked, isTrue);
+              expect(prompts, isEmpty);
+              expect(methods, isNot(contains('session.interrupt')));
+              return;
+            }
+            final faultSocket = await firstSocket.future;
+            faultClosedSockets.add(faultSocket);
+            await faultSocket.close(WebSocketStatus.goingAway);
+            final deadline = DateTime.now().add(timeout);
+            while (client.sharedReplyAuthorityGeneration != null &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            expect(client.sharedReplyAuthorityGeneration, isNull);
+            expect(prompts, isEmpty);
+            if (deletedHandoff) {
+              final declines = <String>[];
+              final changes = TurnOutboxStore.declinedSharedHandoffs.listen(
+                declines.add,
+              );
+              addTearDown(changes.cancel);
+              LocalConversationCleanupFence.revokeDeletedSession(
+                connectionId: connection.id,
+                profile: 'default',
+                sessionId: session,
+              );
+              chat.dispose();
+              held.resume.complete();
+              await Future<void>.delayed(const Duration(milliseconds: 100));
+              expect(declines, isEmpty);
+              expect(
+                (await reader.readQueueIdentity(before.first))?.state,
+                PreparedTurnState.submitting,
+              );
+              expect(prompts, isEmpty);
+              return;
+            }
+            if (coldClaim || coldHandoff) {
+              final replacement = openClient();
+              addTearDown(replacement.close);
+              await replacement.connect();
+              expect(replacement.usesSharedSessionAuthority, isTrue);
+              final reopened = openChat(replacement);
+              addTearDown(reopened.dispose);
+              final rows = await reopened.loadPreparedTurnsForRecovery(
+                reader,
+                profile: 'default',
+                provisional: false,
+              );
+              expect(
+                rows.first.state,
+                coldHandoff
+                    ? PreparedTurnState.ambiguous
+                    : PreparedTurnState.prepared,
+              );
+              expect(
+                rows.first.sharedPrompt?.submissionId,
+                coldHandoff ? 'queue-head' : null,
+              );
+              await reopened.restoreQueuedTurns(rows, reader);
+              expect(reopened.deliveryBlocksDispatch, coldHandoff);
+              if (coldHandoff) {
+                expect(prompts, isEmpty);
+                LocalConversationCleanupFence.endLifecycle(handoffLifecycle!);
+                chat.dispose();
+                held.resume.complete();
+              }
+            } else {
+              held.resume.complete();
+            }
+            await drained.future.timeout(timeout);
+            if (!held.resume.isCompleted) held.resume.complete();
+            Future<List<PreparedTurn>> read() => reader.loadAllForChat(
+              connection.id,
+              session,
+              profile: 'default',
+            );
+            final retireDeadline = DateTime.now().add(timeout);
+            while ((await read()).isNotEmpty &&
+                DateTime.now().isBefore(retireDeadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            expect(await read(), isEmpty);
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+            expect(prompts.map((p) => (p['submission_id'], p['text'])), [
+              ('queue-head', 'queue-head'),
+              ('queue-follower', 'queue-follower'),
+            ]);
+            expect(methods, isNot(contains('prompt.receipt')));
+            expect(methods, isNot(contains('session.create')));
+            expect(methods, isNot(contains('session.interrupt')));
+            return;
+          }
           if (editWhileBinding) {
             expect(
               (await reader.readQueueIdentity(before.first))?.state,
@@ -474,7 +771,8 @@ void main() {
             PreparedTurnState.prepared,
           );
           final failed = chat.changes.firstWhere(
-            (event) => event == ActiveChatEvent.error,
+            (event) =>
+                event == ActiveChatEvent.queueChanged && !chat.isStreaming,
           );
           release.complete();
           await failed.timeout(timeout);
@@ -492,6 +790,25 @@ void main() {
             PreparedTurnState.prepared,
             PreparedTurnState.prepared,
           ]);
+          if (sameChat) {
+            expect(chat.deliveryBlocksDispatch, isFalse);
+            expect(methods.where((m) => m == 'session.resume'), hasLength(1));
+            expect(prompts, isEmpty);
+            await drained.future.timeout(timeout);
+            final deadline = DateTime.now().add(timeout);
+            while ((await read()).isNotEmpty &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 10));
+            }
+            expect(await read(), isEmpty);
+            expect(prompts.map((p) => (p['submission_id'], p['text'])), [
+              ('queue-head', 'queue-head'),
+              ('queue-follower', 'queue-follower'),
+            ]);
+            expect(methods, isNot(contains('session.create')));
+            expect(methods, isNot(contains('session.interrupt')));
+            return;
+          }
           chat.dispose();
           await client.close();
           expect(reopened.deliveryBlocksDispatch, isFalse);

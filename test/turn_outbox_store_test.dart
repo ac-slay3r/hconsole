@@ -160,7 +160,7 @@ void main() {
       expect(
         await delivery.beginTransport(
           PreparedTurnTransport.desktop,
-          stageSharedDocuments: true,
+          stageSharedHandoff: true,
         ),
         isTrue,
       );

@@ -456,6 +456,13 @@ class TurnOutboxStore
   static const discardTombstoneMaxAge = Duration(days: 30);
   static const maxDiscardTombstones = 64;
 
+  static final _declinedSharedHandoffs = StreamController<String>.broadcast();
+
+  /// Wake other chat views after a local handoff was provably not written.
+  /// This is only a nudge; consumers must read the exact durable row.
+  static Stream<String> get declinedSharedHandoffs =>
+      _declinedSharedHandoffs.stream;
+
   @visibleForTesting
   static const storageKeyForTesting = _storageKey;
   static final Map<
@@ -914,6 +921,31 @@ class TurnOutboxStore
   Future<void> prepareSharedHandoff(PreparedTurn snapshot, PreparedTurn next) =>
       _save(next, expected: snapshot, handoff: true);
 
+  Future<PreparedTurn> rejectUndispatchedSharedHandoff(
+    PreparedTurn snapshot, {
+    required int updatedAtMs,
+  }) async {
+    final scope = snapshot.sharedPrompt;
+    if (!snapshot.queued ||
+        snapshot.queueDashboardBase == null ||
+        snapshot.transport != PreparedTurnTransport.sharedDesktop ||
+        snapshot.state != PreparedTurnState.submitting ||
+        scope == null ||
+        scope.admissionId != null) {
+      throw StateError('No live Shared handoff to revoke');
+    }
+    final rejected = snapshot.copyWith(
+      state: PreparedTurnState.failedBeforeAcceptance,
+      updatedAtMs: updatedAtMs,
+      queueProfileId: snapshot.queueProfileId ?? scope.profileId,
+    );
+    // The view may have retired after the exact handoff committed. This can
+    // only update that existing row; deletion and outbox cleanup still win.
+    await _save(rejected, expected: snapshot, detachedSharedRejection: true);
+    _declinedSharedHandoffs.add(rejected.storageId);
+    return rejected;
+  }
+
   Future<void> saveSharedAcceptance(PreparedTurn next) =>
       _save(next, acceptShared: true);
 
@@ -1045,10 +1077,12 @@ class TurnOutboxStore
     bool recoverMissingAdmission = false,
     SharedReceiptReply? receiptReply,
     bool reserveDocumentCreate = false,
+    bool detachedSharedRejection = false,
     bool Function()? promote,
     SharedAttachmentEnqueueCancellation? attachmentEnqueueCancellation,
   }) {
     final normalized = _normalizedTurn(turn);
+    final writeLifecycle = detachedSharedRejection ? null : lifecycle;
     final binding = _bindingForTerminal(normalized);
     // Shared dispatch and settlement treat successful completion as proof of a
     // durable write, not permission to silently abandon a stale operation.
@@ -1080,7 +1114,7 @@ class TurnOutboxStore
         profile: normalized.profile,
         sessionId: normalized.sessionId,
         clientTurnId: normalized.clientTurnId,
-        lifecycle: lifecycle,
+        lifecycle: writeLifecycle,
         kind: LocalConversationOperationKind.save,
         resources: [resource],
       );
@@ -1099,7 +1133,7 @@ class TurnOutboxStore
       connectionId: normalized.connectionId,
       profile: normalized.profile,
       sessionId: normalized.sessionId,
-      lifecycle: lifecycle,
+      lifecycle: writeLifecycle,
       admittedOperation: journalOperation,
       operation: () => _serialized(() async {
         LocalConversationCleanupFence.ensureOperationAllowed(journalOperation);

@@ -2706,6 +2706,8 @@ class ActiveTurnDelivery {
   });
 
   bool _queuedTextDispatchPending = false;
+  bool _retrySharedTextBeforeWire = false;
+  int? _sharedTextRetrySocketGeneration;
 
   Future<bool> updatePreparedText(String text) => _serializeMutation(() async {
     final normalized = text.trim();
@@ -3050,7 +3052,7 @@ class ActiveTurnDelivery {
     }
   });
 
-  Future<void> _releaseUndispatchedDocumentClaim() =>
+  Future<void> _releaseUndispatchedStagingClaim() =>
       _serializeMutation(() async {
         if (_discarded ||
             _acknowledged ||
@@ -3081,7 +3083,7 @@ class ActiveTurnDelivery {
 
   Future<bool> beginTransport(
     PreparedTurnTransport transport, {
-    bool stageSharedDocuments = false,
+    bool stageSharedHandoff = false,
   }) => _serializeMutation(() async {
     if (_discarded || _current.legacyQueueUnbound || _holdsQueueAdmission) {
       return false;
@@ -3090,23 +3092,25 @@ class ActiveTurnDelivery {
       return _current.queueDashboardBase == null || _ownsNewTransport;
     }
     final store = _store;
-    if (stageSharedDocuments &&
+    if (stageSharedHandoff &&
         (_current.queueDashboardBase == null ||
             store is! TurnOutboxStore ||
             transport != PreparedTurnTransport.desktop)) {
       return false;
     }
-    final random = stageSharedDocuments ? math.Random.secure() : null;
+    final random = stageSharedHandoff ? math.Random.secure() : null;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
       transport: transport,
-      state: stageSharedDocuments
+      state: stageSharedHandoff
           ? PreparedTurnState.prepared
           : PreparedTurnState.submitting,
+      // This persisted lease was originally used for document staging. Text
+      // can use the same reclaimable state without changing the outbox schema.
       sharedDocumentClaim: random == null
           ? null
           : base64UrlEncode(List<int>.generate(16, (_) => random.nextInt(256))),
-      clearSharedDocumentClaim: !stageSharedDocuments,
+      clearSharedDocumentClaim: !stageSharedHandoff,
       clearQueuePromotionToken: true,
     );
     try {
@@ -3330,18 +3334,25 @@ class ActiveTurnDelivery {
       if (_discarded || _acknowledged || !_current.isUnsettledSharedDelivery) {
         return false;
       }
-      final rejected = _current.copyWith(
-        updatedAtMs: _nowMs(),
-        state: PreparedTurnState.failedBeforeAcceptance,
-      );
       try {
         final store = _store;
-        if (store is TurnOutboxStore) {
-          await store.mutateExisting(_current, rejected);
+        if (store is TurnOutboxStore && _current.queueDashboardBase != null) {
+          _current = await store.rejectUndispatchedSharedHandoff(
+            _current,
+            updatedAtMs: _nowMs(),
+          );
         } else {
-          await store.save(rejected);
+          final rejected = _current.copyWith(
+            updatedAtMs: _nowMs(),
+            state: PreparedTurnState.failedBeforeAcceptance,
+          );
+          if (store is TurnOutboxStore) {
+            await store.mutateExisting(_current, rejected);
+          } else {
+            await store.save(rejected);
+          }
+          _current = rejected;
         }
-        _current = rejected;
         _transportStarted = false;
         return true;
       } catch (_) {
@@ -8721,6 +8732,7 @@ class ActiveChat {
       _restSubmissionBlocked || _unresolvedSharedAdmissions.isNotEmpty;
 
   final _unresolvedSharedAdmissions = <String, ActiveTurnDelivery>{};
+  StreamSubscription<String>? _declinedSharedHandoffs;
   final _sharedReceiptRecoveries = <String, Future<PreparedTurn>>{};
   final _sharedReceiptPolls = <String, Timer>{};
   final _sharedReceiptPollAttempts = <String, int>{};
@@ -8906,8 +8918,16 @@ class ActiveChat {
     }
   }
 
-  int? _preparingSharedDocumentsEpoch;
-  int? _sharedDocumentWireAttemptEpoch;
+  int? _preparingSharedHandoffEpoch;
+  int? _sharedPromptWireAttemptEpoch;
+
+  bool _isSharedPromptPreWire(int epoch) =>
+      _preparingSharedHandoffEpoch == epoch &&
+      _sharedPromptWireAttemptEpoch != epoch;
+
+  bool get _canBindExistingSharedText =>
+      _desktopStoredSessionId != null ||
+      (!sessionId.startsWith('mob-') && !_desktopStoredSessionKnownMissing);
 
   bool get cannotSendUnsavedVoice {
     final gateway = _desktopGateway;
@@ -13864,10 +13884,12 @@ class ActiveChat {
       if (prepared != null &&
           prepared.queued &&
           prepared.queueDashboardBase != null &&
-          prepared.activeAttachments.isNotEmpty) {
+          (prepared.activeAttachments.isNotEmpty ||
+              (_canBindExistingSharedText &&
+                  delivery?._store is TurnOutboxStore))) {
         // A reclaimed row can already be marked Desktop before connect().
         // Publish it as pre-wire before any listener can react to started.
-        _preparingSharedDocumentsEpoch = turnEpoch;
+        _preparingSharedHandoffEpoch = turnEpoch;
       }
       lastPrompt = stripBotMentionNote(fullText);
       _lastModel = model;
@@ -13937,29 +13959,30 @@ class ActiveChat {
     _settlePipelinePlaceholders();
     // Un rewind ya dejó la misma fila user en su slot. Los envíos normales sí
     // crean una fila optimista nueva.
-    if (reusedOptimisticUserRow == null) {
-      _messages.insert(0, {
-        'role': 'user',
-        'content': fullText,
-        '_optimistic': true,
-        if (transcriptOperation != null)
-          '_localOperationId': transcriptOperation.operationId,
-      });
-    }
+    final optimisticUserRow = reusedOptimisticUserRow == null
+        ? <String, dynamic>{
+            'role': 'user',
+            'content': fullText,
+            '_optimistic': true,
+            if (transcriptOperation != null)
+              '_localOperationId': transcriptOperation.operationId,
+          }
+        : null;
+    if (optimisticUserRow != null) _messages.insert(0, optimisticUserRow);
     // Burbuja placeholder del asistente con el estado del pipeline.
-    _messages.insert(0, {
+    final optimisticPipeline = <String, dynamic>{
       'role': 'assistant',
       'content': '',
       '_pipeline': true,
       if (transcriptOperation != null)
         '_localOperationId': transcriptOperation.operationId,
-    });
+    };
+    _messages.insert(0, optimisticPipeline);
     _emit(ActiveChatEvent.started);
     if (rewriteReservation != null) {
       rewriteReservation.transcriptRevision = _transcriptRevision;
     }
-    if (_preparingSharedDocumentsEpoch == turnEpoch &&
-        !_canRecoverTurn(turnEpoch)) {
+    if (_isSharedPromptPreWire(turnEpoch) && !_canRecoverTurn(turnEpoch)) {
       return _finishTurnDelivery(delivery, false, turnEpoch);
     }
 
@@ -14037,6 +14060,26 @@ class ActiveChat {
       truncateBeforeRowId: truncateBeforeRowId,
       beforeDesktopPromptSubmit: beforeDesktopPromptSubmit,
     );
+    if (!accepted &&
+        delivery?._retrySharedTextBeforeWire == true &&
+        _canRecoverTurn(turnEpoch)) {
+      // The prepared row still owns this prompt. Do not leave an extra user
+      // turn (and context) behind on each transport retry.
+      _messages.removeWhere(
+        (row) =>
+            identical(row, optimisticUserRow) ||
+            identical(row, optimisticPipeline),
+      );
+      _activityWatchdogTimer?.cancel();
+      _activityWatchdogTimer = null;
+      _turnSubmittedAtMs = null;
+      _runTerminal = true;
+      _usingDesktopGateway = false;
+      traceActive = false;
+      state = ChatPipelineState.idle;
+      _emit(ActiveChatEvent.queueChanged);
+      return false;
+    }
     return _finishTurnDelivery(delivery, accepted, turnEpoch);
   }
 
@@ -14142,7 +14185,7 @@ class ActiveChat {
   Future<bool> _beginTurnTransport(
     int turnEpoch,
     PreparedTurnTransport transport, {
-    bool stageSharedDocuments = false,
+    bool stageSharedHandoff = false,
   }) async {
     if (_conversationDeleted || _turnEpoch != turnEpoch || _runTerminal) {
       return false;
@@ -14151,7 +14194,7 @@ class ActiveChat {
     if (delivery == null) return true;
     final ready = await delivery.beginTransport(
       transport,
-      stageSharedDocuments: stageSharedDocuments,
+      stageSharedHandoff: stageSharedHandoff,
     );
     if (_conversationDeleted || _turnEpoch != turnEpoch || _runTerminal) {
       return false;
@@ -17249,6 +17292,37 @@ class ActiveChat {
     TuiGatewayClient? sharedDocumentGateway;
     bool Function()? documentRouteGuard;
     var canReleaseDocumentClaim = true;
+    final existingSharedText =
+        gateway is TuiGatewayClient &&
+        activeDelivery?.current.queueDashboardBase != null &&
+        attachmentsForRuntime.isEmpty &&
+        _canBindExistingSharedText;
+    final stagedSharedText =
+        existingSharedText && activeDelivery?._store is TurnOutboxStore;
+    final textRouteGeneration = _queueGeneration;
+    final textSession = serverSessionId;
+    var textWireAttempted = false;
+    bool retrySharedTextBeforeWire() {
+      if (!stagedSharedText ||
+          textWireAttempted ||
+          !_canRecoverTurn(turnEpoch) ||
+          _conversationDeleted ||
+          _queueAdmissionFrozen ||
+          _queueDrainSuspended ||
+          queueParked ||
+          textRouteGeneration != _queueGeneration ||
+          textSession != serverSessionId ||
+          !identical(_desktopGateway, gateway) ||
+          !identical(_activeTurnDelivery, activeDelivery)) {
+        return false;
+      }
+      activeDelivery!
+        .._retrySharedTextBeforeWire = true
+        .._sharedTextRetrySocketGeneration =
+            gateway.sharedReplyAuthorityGeneration;
+      return true;
+    }
+
     ({
       String connectionId,
       String profile,
@@ -17327,7 +17401,7 @@ class ActiveChat {
           return false;
         }
         sharedDocumentGateway = gateway;
-        _preparingSharedDocumentsEpoch = turnEpoch;
+        _preparingSharedHandoffEpoch = turnEpoch;
         final socketGuard = gateway.captureSharedDocumentDispatchGuard(null);
         final queueGeneration = _queueGeneration;
         bool canUseRoute() =>
@@ -17369,14 +17443,12 @@ class ActiveChat {
         }
       }
       final initialRuntime = _desktopRuntimeSessionId;
+      final initialSharedSocket = gateway is TuiGatewayClient
+          ? gateway.sharedReplyAuthorityGeneration
+          : null;
       final deferExistingSharedTextClaim =
-          queuedBase != null &&
-          gateway is TuiGatewayClient &&
+          existingSharedText &&
           gateway.usesSharedSessionAuthority &&
-          attachmentsForRuntime.isEmpty &&
-          (_desktopStoredSessionId != null ||
-              (!sessionId.startsWith('mob-') &&
-                  !_desktopStoredSessionKnownMissing)) &&
           (initialRuntime == null ||
               gateway.sharedProfileForSession(initialRuntime) == null);
       // Resume only binds an existing session. Keep that text head prepared
@@ -17389,8 +17461,15 @@ class ActiveChat {
           !await _beginTurnTransport(
             turnEpoch,
             PreparedTurnTransport.desktop,
-            stageSharedDocuments: sharedDocumentGateway != null,
+            stageSharedHandoff:
+                sharedDocumentGateway != null || stagedSharedText,
           )) {
+        return false;
+      }
+      if (stagedSharedText &&
+          !deferExistingSharedTextClaim &&
+          gateway.sharedReplyAuthorityGeneration != initialSharedSocket) {
+        retrySharedTextBeforeWire();
         return false;
       }
       if (documentRouteGuard?.call() == false) {
@@ -17493,14 +17572,28 @@ class ActiveChat {
           rethrow;
         }
         // A completed resume binds the socket, not a superseded local turn.
-        if (!sharedTextBindingIsCurrent()) return false;
-        if (deferExistingSharedTextClaim &&
-            (!await _beginTurnTransport(
-                  turnEpoch,
-                  PreparedTurnTransport.desktop,
-                ) ||
-                !sharedTextBindingIsCurrent())) {
+        if (!sharedTextBindingIsCurrent()) {
+          if (sharedTextGateway?.sharedReplyAuthorityGeneration !=
+              sharedTextSocket) {
+            retrySharedTextBeforeWire();
+          }
           return false;
+        }
+        if (deferExistingSharedTextClaim) {
+          if (!await _beginTurnTransport(
+            turnEpoch,
+            PreparedTurnTransport.desktop,
+            stageSharedHandoff: stagedSharedText,
+          )) {
+            return false;
+          }
+          if (!sharedTextBindingIsCurrent()) {
+            if (sharedTextGateway?.sharedReplyAuthorityGeneration !=
+                sharedTextSocket) {
+              retrySharedTextBeforeWire();
+            }
+            return false;
+          }
         }
         runtimeId = binding.runtimeSessionId;
         if (binding.created &&
@@ -18135,6 +18228,7 @@ class ActiveChat {
               final bindEpoch = _desktopBindEpoch;
               final sessionEpoch = _desktopSessionEpoch;
               final queueGeneration = _queueGeneration;
+              final socketGeneration = gateway.sharedReplyAuthorityGeneration;
               await TuiGatewayClient.withSharedSubmissionIdentity(
                 delivery.current.clientTurnId,
                 documentGuard == null
@@ -18166,9 +18260,12 @@ class ActiveChat {
                     _desktopBindEpoch == bindEpoch &&
                     _desktopSessionEpoch == sessionEpoch &&
                     _queueGeneration == queueGeneration,
-                onWireAttempt: documentGuard == null
+                onWireAttempt: documentGuard == null && !stagedSharedText
                     ? null
-                    : () => _sharedDocumentWireAttemptEpoch = turnEpoch,
+                    : () {
+                        textWireAttempted = true;
+                        _sharedPromptWireAttemptEpoch = turnEpoch;
+                      },
                 onNotDispatched: () async {
                   if (!await delivery.rejectUndispatchedSharedSubmission()) {
                     return;
@@ -18177,6 +18274,10 @@ class ActiveChat {
                   if (identical(_unresolvedSharedAdmissions[key], delivery)) {
                     _unresolvedSharedAdmissions.remove(key);
                     if (!_disposed) _emit(ActiveChatEvent.queueChanged);
+                  }
+                  if (gateway.sharedReplyAuthorityGeneration !=
+                      socketGeneration) {
+                    retrySharedTextBeforeWire();
                   }
                 },
                 onAdmission: (scope) async {
@@ -18275,6 +18376,14 @@ class ActiveChat {
       }
       if (_turnEpoch != turnEpoch || _runTerminal) return false;
       if (promptRecoverySuperseded) return false;
+      if (stagedSharedText &&
+          !textWireAttempted &&
+          (activeDelivery!._retrySharedTextBeforeWire ||
+              (!activeDelivery.current.isUnsettledSharedDelivery &&
+                  _isTransientSharedReadFailure(error))) &&
+          retrySharedTextBeforeWire()) {
+        return false;
+      }
       final failedRuntimeId = attemptedRuntimeId;
       final failureSessionEpoch = attemptedSessionEpoch;
       final failureBindEpoch = attemptedBindEpoch;
@@ -18458,12 +18567,13 @@ class ActiveChat {
         return false;
       }
     } finally {
-      if (sharedDocumentGateway != null) {
-        if (canReleaseDocumentClaim) {
-          await activeDelivery?._releaseUndispatchedDocumentClaim();
-        }
-        if (_preparingSharedDocumentsEpoch == turnEpoch) {
-          _preparingSharedDocumentsEpoch = null;
+      if ((sharedDocumentGateway != null && canReleaseDocumentClaim) ||
+          (stagedSharedText && !textWireAttempted)) {
+        await activeDelivery?._releaseUndispatchedStagingClaim();
+      }
+      if (sharedDocumentGateway != null || stagedSharedText) {
+        if (_preparingSharedHandoffEpoch == turnEpoch) {
+          _preparingSharedHandoffEpoch = null;
         }
       }
     }
@@ -18474,7 +18584,10 @@ class ActiveChat {
       _onDesktopEvent,
       onError: (Object error, StackTrace stackTrace) {
         final interruptedActiveTurn =
-            _usingDesktopGateway && isStreaming && !_runTerminal;
+            _usingDesktopGateway &&
+            isStreaming &&
+            !_runTerminal &&
+            !_isSharedPromptPreWire(_turnEpoch);
         final clientSubmittedTurn = _clientSubmittedCurrentTurn;
         final malformedTransport =
             error is TuiGatewayRpcError &&
@@ -20179,6 +20292,18 @@ class ActiveChat {
                 _desktopGateway is TuiGatewayClient))) {
       return null;
     }
+    if (store is TurnOutboxStore &&
+        turn.queued &&
+        turn.queueDashboardBase != null &&
+        turn.sharedPrompt != null &&
+        turn.sharedPrompt?.admissionId == null) {
+      _declinedSharedHandoffs ??= TurnOutboxStore.declinedSharedHandoffs.listen(
+        (key) {
+          final pending = _unresolvedSharedAdmissions[key];
+          if (pending != null) unawaited(_readDeclinedSharedHandoff(pending));
+        },
+      );
+    }
     return _unresolvedSharedAdmissions.putIfAbsent(turn.storageId, () {
       return ActiveTurnDelivery(prepared: turn, store: store);
     });
@@ -20192,6 +20317,66 @@ class ActiveChat {
   ) =>
       turn.isUnsettledLegacyDesktopDelivery &&
       registerSharedRecovery(turn, store) != null;
+
+  Future<PreparedTurn?> _readDeclinedSharedHandoff(
+    ActiveTurnDelivery delivery,
+  ) async {
+    final turn = delivery.current;
+    final scope = turn.sharedPrompt;
+    final store = delivery._store;
+    final gateway = _desktopGateway;
+    final generation = _queueGeneration;
+    final epoch = _turnEpoch;
+    final key = turn.storageId;
+    if (store is! TurnOutboxStore ||
+        gateway is! TuiGatewayClient ||
+        !turn.queued ||
+        scope == null ||
+        scope.admissionId != null ||
+        turn.queueDashboardBase != scope.dashboardBase ||
+        turn.queueOrder == null ||
+        delivery._ownsNewTransport) {
+      return null;
+    }
+    bool current() =>
+        !_disposed &&
+        !_conversationDeleted &&
+        generation == _queueGeneration &&
+        epoch == _turnEpoch &&
+        identical(_desktopGateway, gateway) &&
+        identical(_unresolvedSharedAdmissions[key], delivery) &&
+        identical(delivery.current, turn) &&
+        _ownsOutboxTurn(turn) &&
+        scope.sessionId == serverSessionId &&
+        scope.dashboardBase == gateway.sharedDashboardBase;
+    if (!current()) return null;
+    final PreparedTurn? row;
+    try {
+      row = await store.readQueueIdentity(turn);
+    } catch (_) {
+      return null;
+    }
+    if (!current() ||
+        row == null ||
+        !row.queued ||
+        row.state != PreparedTurnState.failedBeforeAcceptance ||
+        row.transport != PreparedTurnTransport.sharedDesktop ||
+        row.queueOrder != turn.queueOrder ||
+        row.queueProfileId != scope.profileId ||
+        !mapEquals(row.sharedPrompt?.toJson(), scope.toJson())) {
+      return null;
+    }
+    if (!_forgetSharedDeliveryFence(key, delivery)) return null;
+    // This is not a terminal receipt. Keep the head in the projection: drain
+    // rereads and claims it, or observes any newer sender's durable state.
+    if (_blockedPreparedTurnId == turn.clientTurnId) {
+      _blockedPreparedTurnId = null;
+    }
+    _clearQueuedRetryState(turn.clientTurnId);
+    _emit(ActiveChatEvent.queueChanged);
+    unawaited(_drainQueue());
+    return row;
+  }
 
   Future<PreparedTurn> _recoverSavedSharedAdmission(
     ActiveTurnDelivery delivery,
@@ -20225,6 +20410,11 @@ class ActiveChat {
           return turn;
         }
         final missingAck = scope.admissionId == null;
+        if (missingAck) {
+          final declined = await _readDeclinedSharedHandoff(delivery);
+          if (declined != null) return declined;
+          if (!exactScope()) return turn;
+        }
         final receipt = missingAck
             ? await gateway.readUnacknowledgedSharedPromptReceipt(scope)
             : await gateway.readPersistedSharedPromptReceipt(scope);
@@ -20279,6 +20469,7 @@ class ActiveChat {
                     'prompt.receipt',
                     'runtime.describe',
                     'session.info',
+                    'session.resume',
                   }.contains(error.method) &&
                   (const {-32603, 5001}.contains(error.code) ||
                       (error.code == 4001 &&
@@ -20302,14 +20493,19 @@ class ActiveChat {
     );
   }
 
-  void _releaseSharedDeliveryFence(String key, ActiveTurnDelivery delivery) {
+  bool _forgetSharedDeliveryFence(String key, ActiveTurnDelivery delivery) {
     if (_disposed || !identical(_unresolvedSharedAdmissions[key], delivery)) {
-      return;
+      return false;
     }
     _unresolvedSharedAdmissions.remove(key);
     _inconclusiveSharedStatusChecks.remove(delivery);
     _sharedReceiptPolls.remove(key)?.cancel();
     _sharedReceiptPollAttempts.remove(key);
+    return true;
+  }
+
+  void _releaseSharedDeliveryFence(String key, ActiveTurnDelivery delivery) {
+    if (!_forgetSharedDeliveryFence(key, delivery)) return;
     final scope = delivery.current.sharedPrompt;
     final gateway = _desktopGateway;
     if (scope != null && gateway is TuiGatewayClient) {
@@ -24394,22 +24590,38 @@ class ActiveChat {
   void _wakeExhaustedQueueOwnerProbeAfterReconnect(
     HermesDesktopGateway gateway,
   ) {
-    final retry = _queuedOwnerProbeRetry;
     if (gateway is! TuiGatewayClient ||
         !gateway.isConnected ||
         !gateway.usesSharedSessionAuthority ||
-        retry == null ||
-        retry.timer != null ||
-        !retry.scopeIsCurrent() ||
         queueParked ||
+        _queueDrainSuspended ||
         isStreaming ||
         deliveryBlocksDispatch) {
       return;
     }
-    // Reconnect wakes only the exhausted preclaim read for this exact head.
-    // The drain must still re-prove the opaque owner and claim the durable row.
-    _queuedOwnerProbeRetry = null;
-    unawaited(_drainQueue());
+    // Reconnect only rearms exhausted pre-wire work. Every dispatch must still
+    // re-prove the opaque owner and claim the exact durable head.
+    var wake = false;
+    final retry = _queuedOwnerProbeRetry;
+    if (retry != null && retry.timer == null && retry.scopeIsCurrent()) {
+      _queuedOwnerProbeRetry = null;
+      wake = true;
+    }
+    final head = _preparedTurnQueue.firstOrNull;
+    if (head != null &&
+        head.delivery._retrySharedTextBeforeWire &&
+        head.turn.queueDashboardBase == gateway.sharedDashboardBase &&
+        _ownsOutboxTurn(head.turn) &&
+        _blockedPreparedTurnId == head.turn.clientTurnId &&
+        _queuedRetriesExhausted.contains(head.turn.clientTurnId) &&
+        gateway.sharedReplyAuthorityGeneration != null &&
+        gateway.sharedReplyAuthorityGeneration !=
+            head.delivery._sharedTextRetrySocketGeneration) {
+      _clearQueuedRetryState(head.turn.clientTurnId);
+      _blockedPreparedTurnId = null;
+      wake = true;
+    }
+    if (wake) unawaited(_drainQueue());
   }
 
   Future<void> _drainQueue() async {
@@ -24660,8 +24872,12 @@ class ActiveChat {
             return;
           }
           if (!verified || !sameQueueHead()) return;
-          _clearQueuedRetryState(turn.clientTurnId);
+          pending?.timer?.cancel();
+          if (identical(pending, _queuedOwnerProbeRetry)) {
+            _queuedOwnerProbeRetry = null;
+          }
         }
+        next.delivery._retrySharedTextBeforeWire = false;
         final accepted = await send(
           fullText: turn.fullText,
           desktopText: turn.desktopText,
@@ -24688,7 +24904,18 @@ class ActiveChat {
         } else if (!accepted) {
           _blockedPreparedTurnId = next.turn.clientTurnId;
           _emit(ActiveChatEvent.queueChanged);
-          if (turn.queueDashboardBase == null &&
+          final retryGateway = _desktopGateway;
+          if (next.delivery._retrySharedTextBeforeWire &&
+              retryGateway is TuiGatewayClient &&
+              identical(_preparedTurnQueue.firstOrNull, next) &&
+              !deliveryBlocksDispatch &&
+              !queueParked &&
+              !_queueDrainSuspended) {
+            _scheduleQueuedRetry(
+              next.turn.clientTurnId,
+              minimumDelay: retryGateway.reconnectBackoffRemaining,
+            );
+          } else if (turn.queueDashboardBase == null &&
               _queueRetryWasProvenSafe(previousEpoch)) {
             _scheduleQueuedRetry(next.turn.clientTurnId);
           }
@@ -24788,7 +25015,10 @@ class ActiveChat {
     );
   }
 
-  void _scheduleQueuedRetry(String clientTurnId) {
+  void _scheduleQueuedRetry(
+    String clientTurnId, {
+    Duration minimumDelay = Duration.zero,
+  }) {
     final attempt = (_queuedRetryAttempts[clientTurnId] ?? 0) + 1;
     _queuedRetryAttempts[clientTurnId] = attempt;
     _queuedRetryTimer?.cancel();
@@ -24800,7 +25030,12 @@ class ActiveChat {
       return;
     }
     _queuedRetryTimer = Timer(
-      Duration(milliseconds: 400 * (1 << (attempt - 1))),
+      Duration(
+        milliseconds: math.max(
+          minimumDelay.inMilliseconds,
+          400 * (1 << (attempt - 1)),
+        ),
+      ),
       () {
         _queuedRetryTimer = null;
         if (_disposed || _blockedPreparedTurnId != clientTurnId) return;
@@ -28364,11 +28599,9 @@ class ActiveChat {
     final cancelGateway = stop.gateway;
     final usesExactDesktopRuntime =
         cancelRuntimeId != null && cancelGateway != null;
-    final preparingDocuments =
-        _preparingSharedDocumentsEpoch == cancelEpoch &&
-        _sharedDocumentWireAttemptEpoch != cancelEpoch;
+    final beforeSharedPromptWire = _isSharedPromptPreWire(cancelEpoch);
     final hasDesktopStopTarget =
-        !preparingDocuments &&
+        !beforeSharedPromptWire &&
         cancelGateway != null &&
         ((stop.affectsLiveTurn && _usingDesktopGateway) ||
             _activeTurnDelivery?.current.transport ==
@@ -28460,7 +28693,7 @@ class ActiveChat {
       stop,
       _StopTransitionState.confirmed,
       StopConfirmationState.confirmed,
-      requestServerStop: !hasDesktopStopTarget && !preparingDocuments,
+      requestServerStop: !hasDesktopStopTarget && !beforeSharedPromptWire,
     );
   }
 
@@ -29269,6 +29502,8 @@ class ActiveChat {
       timer.cancel();
     }
     _sharedReceiptPolls.clear();
+    unawaited(_declinedSharedHandoffs?.cancel());
+    _declinedSharedHandoffs = null;
     final stop = _stopTransition;
     if (stop != null && !stop.isFinal) {
       stop.state = _StopTransitionState.superseded;
