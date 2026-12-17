@@ -137,6 +137,7 @@ import '../utils/chat_error.dart';
 import '../utils/byte_bounded_lru_cache.dart';
 import '../utils/chat_turn.dart';
 import '../utils/markdown_clipboard.dart';
+import '../utils/web_citation_markdown.dart';
 import '../utils/responsive.dart';
 import '../utils/slash_commands.dart';
 import '../utils/assistant_content.dart';
@@ -17610,7 +17611,8 @@ class _AssistantMessage extends StatelessWidget {
 
     // Un bloque de Markdown de la respuesta, con la presentación de siempre.
     // El [data] ya viene normalizado por [buildAssistantAnswerBlocks].
-    Widget markdownWidget(String data) => ChatMarkdownBlock(data: data);
+    Widget markdownWidget(String data) =>
+        ChatMarkdownBlock(data: data, isStreaming: isStreaming);
 
     /// Reparte un segmento vivo en prefijo estable cacheable + cola mutable.
     /// Solo la cola se reconstruye en cada frame; el prefijo conserva el mismo
@@ -17656,7 +17658,14 @@ class _AssistantMessage extends StatelessWidget {
         // Saved previews are device-only display state. They must never route
         // a retained MEDIA: directive or attachment metadata into a canonical
         // renderer that can authenticate or fetch a managed server file.
-        final text = GeneratedMediaService.stripDirectives(answer);
+        final plain = GeneratedMediaService.stripDirectives(answer);
+        final text = hasWebCitationMarker(plain, allowPartial: true)
+            ? markdownToClipboardText(
+                plain,
+                includeLinkUrls: true,
+                allowPartialWebCitations: true,
+              )
+            : plain;
         if (text.trim().isNotEmpty) {
           yield Text(
             text.trim(),
@@ -17785,6 +17794,7 @@ class _AssistantMessage extends StatelessWidget {
       ChatCopyMessageButton(
         text: () => markdownToClipboardText(
           GeneratedMediaService.stripDirectives(answer),
+          includeLinkUrls: true,
         ),
       ),
       if (onRegenerate != null)

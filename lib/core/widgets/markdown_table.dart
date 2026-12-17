@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 
 import '../theme/app_theme.dart';
+import '../utils/web_citation_markdown.dart';
 
 /// Un segmento de una respuesta del asistente: o Markdown suelto, o una tabla
 /// GFM ya parseada para pintarla con [MarkdownTable].
@@ -314,6 +315,7 @@ class MarkdownTable extends StatelessWidget {
     );
     return MarkdownBody(
       data: data,
+      inlineSyntaxes: webCitationSyntaxes(data),
       selectable: true,
       softLineBreak: true,
       styleSheet: sheet,

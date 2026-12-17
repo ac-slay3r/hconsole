@@ -18,6 +18,92 @@ void main() {
   });
 
   group('markdownToClipboardText', () {
+    test('keeps localized sentence punctuation outside bare source URLs', () {
+      const marker = '\uE200citeturn0search1\uE201';
+      for (final punctuation in ['。', '，', '！', '？', '」', '】', '）']) {
+        expect(
+          markdownToClipboardText(
+            'See https://example.com/notes$marker$punctuation',
+            includeLinkUrls: true,
+          ),
+          'See https://example.com/notes$punctuation',
+        );
+      }
+    });
+
+    test(
+      'preserves hyphenated identifiers containing a citation-like word',
+      () {
+        const input =
+            'Evidence: version citeturn0search1-prod and prod-citeturn0view1.';
+        expect(markdownToClipboardText(input), input);
+        expect(
+          markdownToClipboardText('Evidence: (citeturn0search1).'),
+          'Evidence: ().',
+        );
+      },
+    );
+
+    test('removes opaque web citations without editing literal code', () {
+      const marker = 'cite\uE202turn179432view1\uE202turn748208view3\uE201';
+      expect(
+        markdownToClipboardText('Verified.$marker\n\n`literal $marker`'),
+        'Verified.\n\nliteral $marker',
+      );
+      expect(
+        markdownToClipboardText('See https://example.com/evidence$marker'),
+        'See https://example.com/evidence',
+      );
+      expect(
+        markdownToClipboardText(
+          'See https://example.com/evidence$marker\uE200citeturn0view1\uE201',
+          includeLinkUrls: true,
+        ),
+        'See https://example.com/evidence',
+      );
+      expect(userMessageClipboardText('Literal $marker'), 'Literal $marker');
+      expect(
+        markdownToClipboardText('Literal xciteturn0view1suffix'),
+        'Literal xciteturn0view1suffix',
+      );
+      for (final punctuation in [']', '”', '’']) {
+        expect(
+          markdownToClipboardText(
+            'See https://example.com/evidence$marker\uE200citeturn0view1\uE201$punctuation',
+            includeLinkUrls: true,
+          ),
+          'See https://example.com/evidence$punctuation',
+        );
+      }
+    });
+
+    test('keeps link targets and the literal contents of code and math', () {
+      const marker = '\uE200citeturn0search0\uE201';
+      const reference =
+          '[Evidence$marker][]\n\n'
+          '[Evidence$marker]: https://example.com/source';
+      expect(
+        markdownToClipboardText(reference, includeLinkUrls: true),
+        'Evidence (https://example.com/source)',
+      );
+      expect(
+        markdownToClipboardText(
+          '[Evidence$marker](https://example.com/citeturn0search0)',
+          includeLinkUrls: true,
+        ),
+        'Evidence (https://example.com/citeturn0search0)',
+      );
+      expect(
+        markdownToClipboardText('Prices: \$5$marker and \$10.'),
+        'Prices: \$5 and \$10.',
+      );
+      expect(markdownToClipboardText('```text\n$marker\n```'), marker);
+      expect(
+        markdownToClipboardText(r'Equation: \(\mathrm{citeturn0search0}\)'),
+        contains('citeturn0search0'),
+      );
+    });
+
     test('elimina encabezados, citas y énfasis', () {
       const markdown = '''
 # Resumen

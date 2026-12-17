@@ -2907,7 +2907,8 @@ void main() {
           {
             'message_id': 'offline-preview',
             'role': 'assistant',
-            'content': 'OFFLINE_PREVIEW_REMAINS_VISIBLE',
+            'content':
+                'OFFLINE_PREVIEW_REMAINS_VISIBLE [paper](https://example.com/source)\uE200cite\uE202turn0…',
           },
         ],
       );
@@ -2925,7 +2926,12 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('OFFLINE_PREVIEW_REMAINS_VISIBLE'), findsOneWidget);
+      expect(
+        find.text(
+          'OFFLINE_PREVIEW_REMAINS_VISIBLE paper (https://example.com/source)…',
+        ),
+        findsOneWidget,
+      );
       expect(chat.messages, isEmpty);
       expect(gateway.submissions, isEmpty);
       expect(tester.takeException(), isNull);
@@ -10441,6 +10447,29 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('assistant copy keeps its source URL but not opaque citations', (
+    tester,
+  ) async {
+    const marker = '\uE200cite\uE202turn179432view1\uE202turn748208view3\uE201';
+    await pumpChat(
+      tester,
+      messages: const [
+        {
+          'role': 'assistant',
+          'content': 'Verified.$marker [Evidence](https://example.com/source)',
+        },
+        {'role': 'user', 'content': 'Find evidence'},
+      ],
+    );
+    final copy = find.byIcon(Icons.copy_rounded).first;
+    await tester.tap(
+      find.ancestor(of: copy, matching: find.byType(InkWell)).first,
+    );
+    await tester.pump();
+    final clipboard = await Clipboard.getData(Clipboard.kTextPlain);
+    expect(clipboard?.text, 'Verified. Evidence (https://example.com/source)');
+  });
 
   testWidgets('video_generate estructurado inicia carga sin mostrar la ruta', (
     tester,

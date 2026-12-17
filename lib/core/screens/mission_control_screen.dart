@@ -60,6 +60,7 @@ import '../services/bot_room_link.dart';
 import 'chat_screen.dart';
 import 'cron_screen.dart';
 import 'memory_screen.dart';
+import 'mission_analytics_screen.dart';
 import 'mission_control_copy.dart';
 import 'profile_editor_screen.dart';
 import 'profiles_screen.dart';
@@ -231,6 +232,9 @@ class _MissionControlScreenState extends State<MissionControlScreen>
     _dataSource =
         widget.dataSource ??
         MissionControlRepository.forConnection(widget.connection);
+    _analyticsScopeChange = widget.connManager.connectionWillChangeFor(
+      widget.connection.id,
+    )..addListener(_revokeAnalyticsScope);
     final avatarSource = _dataSource;
     _profileAvatarCache = avatarSource is MissionProfileAvatarDataSource
         ? MissionProfileAvatarCache(
@@ -274,11 +278,27 @@ class _MissionControlScreenState extends State<MissionControlScreen>
   }
 
   @override
+  void didUpdateWidget(covariant MissionControlScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.connection, widget.connection) ||
+        !identical(oldWidget.connManager, widget.connManager) ||
+        !identical(oldWidget.dataSource, widget.dataSource)) {
+      // The repository belongs to the old widget for this state's lifetime.
+      _analyticsScopeRevoked = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _analyticsRevision.value++;
+      });
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     _rosterTimer?.cancel();
     _rosterSearchOpen.dispose();
     _statusRevision.dispose();
+    _analyticsScopeChange.removeListener(_revokeAnalyticsScope);
+    _analyticsRevision.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _activeChats?.activeIds.removeListener(_onActiveIdsChanged);
     _cancelLiveSubscriptions();
@@ -315,6 +335,17 @@ class _MissionControlScreenState extends State<MissionControlScreen>
   }
 
   final _statusRevision = ValueNotifier<int>(0);
+  final _analyticsRevision = ValueNotifier<int>(0);
+  late final Listenable _analyticsScopeChange;
+  bool _analyticsScopeRevoked = false;
+  DateTime? _lastSessionsLoadedAt;
+  bool _sessionsRefreshFailed = false;
+
+  void _revokeAnalyticsScope() {
+    if (_analyticsScopeRevoked) return;
+    _analyticsScopeRevoked = true;
+    _analyticsRevision.value++;
+  }
 
   /// Header search toggle of the Bots roster.
   final _rosterSearchOpen = ValueNotifier<bool>(false);
@@ -344,17 +375,27 @@ class _MissionControlScreenState extends State<MissionControlScreen>
         }
         _loadFailure = null;
       });
+      _analyticsRevision.value++;
     }
     try {
       final incoming = await _dataSource.load();
       if (!mounted || generation != _loadGeneration) return;
       final snapshot = _retainLastGoodSources(incoming);
       setState(() {
+        _sessionsRefreshFailed =
+            incoming.sessionsCapability == MissionCapabilityState.unavailable &&
+            incoming.failures.containsKey('sessions');
+        if (incoming.sessionsCapability == MissionCapabilityState.available) {
+          _lastSessionsLoadedAt = incoming.loadedAt;
+        } else if (!_sessionsRefreshFailed) {
+          _lastSessionsLoadedAt = null;
+        }
         _snapshot = snapshot;
         _loading = false;
         _refreshing = false;
       });
       _statusRevision.value++;
+      _analyticsRevision.value++;
       _kanbanEventCursor = incoming.board?.latestEventId ?? _kanbanEventCursor;
       _syncLiveSubscriptions();
       _subscribeKanban(incoming);
@@ -362,10 +403,12 @@ class _MissionControlScreenState extends State<MissionControlScreen>
     } catch (error) {
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
+        _sessionsRefreshFailed = true;
         _loadFailure = error;
         _loading = false;
         _refreshing = false;
       });
+      _analyticsRevision.value++;
     }
   }
 
@@ -2421,6 +2464,38 @@ class _MissionControlScreenState extends State<MissionControlScreen>
     );
   }
 
+  Future<void> _openAnalytics() async {
+    final connection = widget.connection;
+    final organization = _selectedOrganization;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ListenableBuilder(
+          listenable: _analyticsRevision,
+          builder: (context, _) {
+            final sameScope = mounted && !_analyticsScopeRevoked;
+            final snapshot = sameScope ? _snapshot : null;
+            final loadedAt = sameScope ? _lastSessionsLoadedAt : null;
+            return MissionAnalyticsScreen(
+              instanceLabel: connection.label,
+              workspaceLabel: organization?.name,
+              workspaceProfiles: organization?.profileNames,
+              scopeChanged: !sameScope,
+              loading: sameScope && (_loading || _refreshing),
+              stale: loadedAt != null && _sessionsRefreshFailed,
+              unsupported:
+                  snapshot?.sessionsCapability ==
+                  MissionCapabilityState.unsupported,
+              loadedAt: loadedAt,
+              sessions: loadedAt == null
+                  ? const []
+                  : snapshot?.sessions ?? const [],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   /// Header actions (spec 070 S1): round search and round "New" button
   /// (New bot / New room / task board + roster management) — no floating
   /// action button, so nothing competes with the dock.
@@ -2441,6 +2516,16 @@ class _MissionControlScreenState extends State<MissionControlScreen>
             child: CircularProgressIndicator(strokeWidth: 2),
           ),
         ),
+      Padding(
+        padding: const EdgeInsetsDirectional.only(end: 6),
+        child: IconButton(
+          key: const ValueKey('mission-analytics'),
+          tooltip: strings.missionAnalyticsTitle,
+          style: round,
+          icon: const Icon(Icons.analytics_outlined, size: 22),
+          onPressed: () => unawaited(_openAnalytics()),
+        ),
+      ),
       ValueListenableBuilder<bool>(
         valueListenable: _rosterSearchOpen,
         builder: (context, open, _) => Padding(

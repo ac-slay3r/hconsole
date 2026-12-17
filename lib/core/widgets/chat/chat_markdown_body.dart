@@ -20,6 +20,7 @@ import '../../utils/byte_bounded_lru_cache.dart';
 import '../../utils/semantic_markdown.dart';
 import '../../utils/streaming_normalizer.dart';
 import '../../utils/transport_privacy.dart';
+import '../../utils/web_citation_markdown.dart';
 import '../callout_card.dart';
 import '../hermes_file_tree.dart';
 import '../hermes_notice.dart';
@@ -73,7 +74,11 @@ class ChatMarkdownBody extends StatelessWidget {
         : buildAssistantAnswerBlocks(
             data,
             isStreaming: isStreaming,
-            markdown: (d) => ChatMarkdownBlock(data: d, onLinkTap: tap),
+            markdown: (d) => ChatMarkdownBlock(
+              data: d,
+              onLinkTap: tap,
+              isStreaming: isStreaming,
+            ),
             callout: (b) =>
                 CalloutCard(kind: b.kind, title: b.title, body: b.body),
             onLinkTap: tap,
@@ -104,6 +109,7 @@ class ChatMarkdownBlock extends StatelessWidget {
     required this.data,
     this.onLinkTap,
     this.styleSheet,
+    this.isStreaming = false,
   });
 
   final String data;
@@ -113,12 +119,14 @@ class ChatMarkdownBlock extends StatelessWidget {
 
   /// Hoja alternativa; por defecto [assistantMarkdownStyleSheet].
   final MarkdownStyleSheet? styleSheet;
+  final bool isStreaming;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
     return MarkdownBody(
       data: data,
+      inlineSyntaxes: webCitationSyntaxes(data, streaming: isStreaming),
       selectable: false,
       // CommonMark conserva los párrafos (líneas en blanco) y trata un salto
       // simple como espacio. Mostrar cada salto interno del modelo partía
