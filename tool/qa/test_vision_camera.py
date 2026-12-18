@@ -45,7 +45,7 @@ class VisionCameraContract(unittest.TestCase):
         activity = self.source('VisionActivity.kt')
         gate = activity.partition('private fun canUseCamera()')[2].split('private fun ', 1)[0]
         self.assertRegex(gate, r'resumed\s*&&\s*hasWindowFocus\(\)\s*&&\s*\(Build.VERSION.SDK_INT < Build.VERSION_CODES.Q \|\| topResumed\)')
-        start = activity.split('private fun startFromUser()', 1)[1].split('private fun ', 1)[0]
+        start = activity.split('private fun startFromUser(', 1)[1].split('private fun ', 1)[0]
         render = activity.split('private fun render(', 1)[1].split('private fun ', 1)[0]
         self.assertLess(start.index('!canUseCamera()'), start.index('requestPermissions('))
         for section, action in ((start.split('providerFuture.addListener({', 1)[1], 'provider.bindToLifecycle('),
@@ -88,7 +88,7 @@ class VisionCameraContract(unittest.TestCase):
         self.assertIn('"Detections: 0"', activity)
         self.assertIn('accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE', activity)
         self.assertIn('"Detections: ${value.size}"', activity)
-        self.assertIn('fun clear() = show(emptyList())', activity)
+        self.assertIn('show(emptyList())', activity.split('fun clear()', 1)[1].split('fun cancelTap()', 1)[0])
 
     def test_dispatch_age_fences_inference_and_delayed_display(self):
         activity = self.source('VisionActivity.kt')
@@ -112,9 +112,10 @@ class VisionCameraContract(unittest.TestCase):
     def test_host_dispatch_age_and_proxy_ownership(self):
         self.run_kotlin_contract('VisionAnalysisDispatch.kt', 'VisionAnalysisDispatchTest.kt')
 
-    def run_kotlin_contract(self, production_name, test_name):
-        production = VISION / production_name
-        self.assertTrue(production.is_file(), f'Host tests need production {production_name}')
+    def run_kotlin_contract(self, production_name, test_name, *additional_sources):
+        production = [VISION / name for name in (production_name, *additional_sources)]
+        for path in production:
+            self.assertTrue(path.is_file(), f'Host tests need production {path.name}')
         java_home = os.environ.get('JAVA_HOME')
         java = str(Path(java_home) / 'bin/java') if java_home else shutil.which('java')
         if java is None:
@@ -136,7 +137,7 @@ class VisionCameraContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='vision-camera-jvm-') as output:
             subprocess.run([java, '-cp', jars, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
                             '-no-stdlib', '-no-reflect', '-classpath', jars, '-d', output,
-                            str(production), str(ROOT / 'tool/qa' / test_name)], check=True)
+                            *map(str, production), str(ROOT / 'tool/qa' / test_name)], check=True)
             subprocess.run([java, '-cp', output + os.pathsep + jars,
                             f'com.hermesagent.hermes_android.vision.{Path(test_name).stem}Kt'], check=True)
 

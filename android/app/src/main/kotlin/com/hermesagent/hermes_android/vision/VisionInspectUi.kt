@@ -39,6 +39,7 @@ internal class VisionInspectUi(
     private val cameraLayer: View,
     private val foreground: () -> Boolean,
     private val writeNotice: VisionInspectWriteNotice,
+    private val onScanAgain: (() -> Unit) -> Unit,
     private val controlsChanged: () -> Unit,
 ) : AutoCloseable {
     private val context = activityContext.applicationContext
@@ -51,29 +52,40 @@ internal class VisionInspectUi(
     private var backAction: () -> Unit = ::dismiss
     private var pageWrite: PageWrite? = null
     private var review: Review? = null
+    private var scanAgainButton: Button? = null
+    private var scanAgainReady = false
     private val thumbnails = mutableListOf<ImageView>()
     var isBusy = false
         private set
     val isOpen get() = panel != null
 
-    private class Review(val image: CropImage, val initial: VisionInspectCrop, val personRegions: List<VisionInspectCrop>) {
-        var crop = initial
+    private class Review(
+        val image: CropImage,
+        var crop: VisionInspectCrop,
+        val personRegions: List<VisionInspectCrop>,
+        var detectedLabel: String?,
+    ) {
         var reference: Reference? = null
-        var message = "Checking the selected area on device…"
+        var message = CHECKING
+        var name = ""
+        var notes = ""
+        var showNotes = false
+        var retry = false
+        var saved = false
     }
 
-    private class Reference(val crop: VisionInspectCrop, val vector: FloatArray)
+    private class Reference(val crop: VisionInspectCrop, val vector: FloatArray, val entries: List<VisionObjectEntry>)
     private class PageWrite(val lease: VisionObjectWriteLease, val status: TextView)
 
-    fun openReview(bitmap: Bitmap, crop: VisionInspectCrop, personRegions: List<VisionInspectCrop>) {
+    fun openReview(bitmap: Bitmap, crop: VisionInspectCrop, personRegions: List<VisionInspectCrop>, detectedLabel: String?) {
         if (!foreground() || isOpen || isBusy) {
             bitmap.recycle()
             return
         }
         val initial = crop.forReview()
-        val active = Review(CropImage(activityContext, bitmap, initial), initial, personRegions)
+        val active = Review(CropImage(activityContext, bitmap, initial), initial, personRegions, detectedLabel)
         review = active
-        showReview(active, matchInitially = true)
+        checkCrop(active)
     }
 
     fun back() {
@@ -106,29 +118,95 @@ internal class VisionInspectUi(
         worker.shutdown()
     }
 
-    private fun showReview(active: Review, matchInitially: Boolean = false) {
-        val page = page("Inspect object")
-        page.addView(label("Adjust the box around one object. People cannot be matched or saved."))
+    fun setScanAgainReady(ready: Boolean) {
+        scanAgainReady = ready
+        scanAgainButton?.isEnabled = ready
+    }
+
+    private fun scanAgain() {
+        if (!foreground() || isBusy || !isOpen) return
+        if (!scanAgainReady) return
+        onScanAgain(::dismiss)
+    }
+
+    private fun showCrop(page: LinearLayout, active: Review, adjusting: Boolean) {
+        active.image.showCrop(active.crop, adjusting)
         (active.image.parent as? ViewGroup)?.removeView(active.image)
-        page.addView(active.image, LinearLayout.LayoutParams(-1, dp(220)))
+        page.addView(active.image, LinearLayout.LayoutParams(-1, dp(if (adjusting) 220 else 148)))
+    }
+
+    private fun showReview(active: Review, checking: Boolean = false) {
+        val page = page(active.detectedLabel ?: "Selected object")
+        // Show the frozen crop first; don't let the inline field take initial focus.
+        page.isFocusableInTouchMode = true
+        page.requestFocus()
+        showCrop(page, active, adjusting = false)
         val result = status(page, active.message)
+        val reference = active.reference
+        val form = mutableListOf<View>()
+        var keepDraft: () -> Unit = {}
+        if (reference != null) {
+            val name = field(page, "Name", active.name, 80)
+            val save = button(page, "Save")
+            form.addAll(listOf(name, save))
+            val notesToggle = button(page, if (active.showNotes) "Hide notes" else "Add notes")
+            val notesArea = LinearLayout(activityContext).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (active.showNotes) View.VISIBLE else View.GONE
+            }
+            page.addView(notesArea)
+            val notes = field(notesArea, "Notes (optional)", active.notes, 800, multiline = true)
+            form.addAll(listOf(notesToggle, notes))
+            notesToggle.setOnClickListener {
+                if (foreground() && !isBusy) {
+                    active.showNotes = !active.showNotes
+                    notesArea.visibility = if (active.showNotes) View.VISIBLE else View.GONE
+                    notesToggle.text = if (active.showNotes) "Hide notes" else "Add notes"
+                }
+            }
+            keepDraft = {
+                active.name = name.text.toString()
+                active.notes = notes.text.toString()
+            }
+            save.setOnClickListener {
+                if (!foreground() || isBusy) return@setOnClickListener
+                keepDraft()
+                if (showReadbackBeforeSaving()) return@setOnClickListener
+                if (active.name.isBlank()) name.error = "Enter an object name."
+                else submit(active, reference, null, result) { busy -> form.forEach { it.isEnabled = !busy } }
+            }
+        }
+        val scan = button(page, "Scan again", ::scanAgain)
+        scanAgainButton = scan.takeUnless { checking }
+        scan.isEnabled = !checking && scanAgainReady
+        if (!active.saved) {
+            val adjust = button(page, "Adjust crop") { keepDraft(); adjustCrop(active) }
+            adjust.isEnabled = !checking
+            form.add(adjust)
+        }
+        if (reference != null && reference.entries.isNotEmpty()) {
+            form.add(button(page, "Add another view") { keepDraft(); chooseExistingObject(active, reference) })
+        }
+        if (active.retry) button(page, "Try again") { checkCrop(active) }
+        button(page, "Close", ::back)
+    }
+
+    private fun adjustCrop(active: Review) {
+        if (!foreground() || isBusy || review !== active) return
+        active.reference = null
+        val original = active.crop
+        var draft = original
+        val page = page("Adjust crop") {
+            checkCrop(active)
+        }
+        page.addView(label("Adjust the box around one object."))
+        showCrop(page, active, adjusting = true)
         val x = slider(page, "Crop horizontal center", 100, (active.crop.centerX * 100).roundToInt())
         val y = slider(page, "Crop vertical center", 100, (active.crop.centerY * 100).roundToInt())
         val size = slider(page, "Crop size", 200, 100)
-        val match = button(page, "Match crop")
-        val save = button(page, "Save to My Objects")
-        button(page, "Close", ::back)
-        fun sync() {
-            result.text = active.message
-            match.isEnabled = !isBusy
-            save.isEnabled = !isBusy && active.reference != null
-        }
         fun adjust(crop: VisionInspectCrop) {
-            active.crop = crop.forReview()
-            active.image.show(active.crop)
-            active.reference = null
-            active.message = "Crop changed. Match the new crop before saving."
-            sync()
+            draft = crop.forReview()
+            active.image.showCrop(draft, adjusting = true)
         }
         fun observe(bar: SeekBar, changed: (Int) -> Unit) {
             bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -139,24 +217,32 @@ internal class VisionInspectUi(
                 override fun onStopTrackingTouch(view: SeekBar) = Unit
             })
         }
-        observe(x) { adjust(active.crop.withCenter(it / 100f, active.crop.centerY)) }
-        observe(y) { adjust(active.crop.withCenter(active.crop.centerX, it / 100f)) }
+        observe(x) { adjust(draft.withCenter(it / 100f, draft.centerY)) }
+        observe(y) { adjust(draft.withCenter(draft.centerX, it / 100f)) }
         fun scale(progress: Int) = if (progress <= 100) 0.25f + 0.0075f * progress else 1f + 0.02f * (progress - 100)
-        val sizeBase = active.crop
         observe(size) {
-            adjust(sizeBase.withScale(scale(it)).withCenter(active.crop.centerX, active.crop.centerY))
+            adjust(original.withScale(scale(it)).withCenter(draft.centerX, draft.centerY))
         }
-        match.setOnClickListener { matchCrop(active, ::sync) }
-        save.setOnClickListener { if (!isBusy && active.reference != null) openSave(active) }
-        sync()
-        if (matchInitially) matchCrop(active, ::sync)
+        button(page, "Done") {
+            if (draft != original) active.detectedLabel = null
+            active.crop = draft
+            checkCrop(active)
+        }
+        button(page, "Cancel", ::back)
+    }
+
+    private fun checkCrop(active: Review) {
+        if (!foreground() || isBusy || review !== active) return
+        active.reference = null
+        active.retry = false
+        active.message = CHECKING
+        showReview(active, checking = true)
+        matchCrop(active) { showReview(active) }
     }
 
     private fun matchCrop(active: Review, sync: () -> Unit) {
-        if (!foreground() || isBusy || review !== active) return
-        active.reference = null
         val selected = active.crop
-        if (active.personRegions.any { selected.left < it.right && selected.right > it.left &&
+        if (active.detectedLabel == "Person" || active.personRegions.any { selected.left < it.right && selected.right > it.left &&
                 selected.top < it.bottom && selected.bottom > it.top }) {
             active.message = PERSON_BLOCKED
             sync()
@@ -168,7 +254,6 @@ internal class VisionInspectUi(
             sync()
             return
         }
-        active.message = "Checking the selected area on device…"
         run(task = { valid ->
             try {
                 if (!valid()) return@run null
@@ -181,24 +266,27 @@ internal class VisionInspectUi(
                     embedder.embed(bitmap)
                 } ?: return@run null
                 if (!valid()) return@run null
-                vector to library.match(vector)
+                val entries = library.entries()
+                if (!valid()) return@run null
+                Reference(selected, vector, entries) to (if (entries.isEmpty()) null else library.match(vector))
             } finally {
                 bitmap.recycle()
             }
         }) { outcome ->
             if (active.crop == selected) {
                 val inspected = outcome.getOrNull()
-                active.reference = inspected?.let { Reference(selected, it.first) }
+                active.reference = inspected?.first
+                active.retry = outcome.isFailure
+                val possible = inspected?.second
                 active.message = when {
                     outcome.isFailure -> storeMessage(outcome.exceptionOrNull(), "Could not inspect the crop on device. Try again.")
                     inspected == null -> PERSON_BLOCKED
-                    inspected.second != null -> "Possible match: ${inspected.second!!.name}"
-                    else -> "No clear match. The object may be new or look similar to another saved object."
+                    possible != null -> "Possible match: ${possible.name}. Check that it’s the same object before adding a view."
+                    else -> "Name and save this object."
                 }
             }
             sync()
         }
-        sync()
     }
 
     private fun showReadbackBeforeSaving(): Boolean {
@@ -209,70 +297,71 @@ internal class VisionInspectUi(
         return true
     }
 
-    private fun openSave(active: Review) {
-        if (!foreground() || isBusy) return
+    private fun chooseExistingObject(active: Review, reference: Reference) {
+        if (!foreground() || isBusy || review !== active || active.reference !== reference) return
         if (showReadbackBeforeSaving()) return
-        val reference = active.reference ?: return
         fun backToCrop() { if (isBusy) dismiss() else showReview(active) }
-        val page = page("Save to My Objects", ::backToCrop)
-        page.addView(label("Saves only the selected crop and its reference with the object name and notes, on this device."))
-        val name = field(page, "Object name", "", 80)
-        val notes = field(page, "Notes (optional)", "", 800, multiline = true)
+        val page = page("Add another view", ::backToCrop)
+        showCrop(page, active, adjusting = false)
+        page.addView(label("Choose the saved object that this crop shows."))
         val result = status(page, "")
-        val appendArea = LinearLayout(activityContext).apply { orientation = LinearLayout.VERTICAL }
-        fun submit(entry: VisionObjectEntry?) {
-            if (isBusy || !foreground() || active.reference !== reference || active.crop != reference.crop) return
-            if (showReadbackBeforeSaving()) return
-            val chosenName = entry?.name ?: name.text.toString().trim()
-            val chosenNotes = entry?.notes ?: notes.text.toString()
-            if (chosenName.isEmpty()) {
-                name.error = "Enter an object name."
-                return
-            }
-            val crop = active.image.copyCrop(reference.crop)
-            if (crop == null) {
-                result.text = "Could not prepare this crop to save."
-                return
-            }
-            runWrite(result, "Saving reference…", task = { lease ->
-                try {
-                    if (!lease.isActive()) return@runWrite null
-                    val jpeg = encodeCropJpeg(crop)
-                    library.save(chosenName, chosenNotes, reference.vector, jpeg, entry?.id, lease = lease)
-                } finally {
-                    crop.recycle()
-                }
-            }) { outcome ->
-                val saved = outcome.getOrNull()
-                if (saved == null) {
-                    result.text = storeMessage(outcome.exceptionOrNull(), "Could not save this object reference.")
-                } else {
-                    active.reference = null
-                    active.message = "Saved to My Objects: ${saved.name}"
-                    showReview(active)
+        var entry: VisionObjectEntry? = null
+        val add = button(page, "Add view")
+        add.isEnabled = false
+        val choices = reference.entries.map { row ->
+            button(page, "Select ${row.name}") {
+                if (!isBusy) {
+                    entry = row
+                    add.text = "Add view to ${row.name}"
+                    add.isEnabled = true
                 }
             }
         }
-        button(page, "Save new object") { submit(null) }
-        page.addView(appendArea)
-        button(page, "Back to crop", ::back)
-        run(task = { library.entries() }) { outcome ->
-            val entries = outcome.getOrNull()
-            if (entries == null) result.text = storeMessage(outcome.exceptionOrNull(), "Could not open My Objects.")
-            else if (entries.isNotEmpty()) {
-                appendArea.addView(label("Or choose an existing object to add a reference view."))
-                val chosen = label("No saved object selected.")
-                var entry: VisionObjectEntry? = null
-                val add = button(appendArea, "Add as another view") { entry?.let(::submit) }
-                add.isEnabled = false
-                appendArea.addView(chosen, 1)
-                entries.forEach { row ->
-                    button(appendArea, "Select ${row.name}") {
-                        entry = row
-                        chosen.text = "Selected: ${row.name}"
-                        add.isEnabled = true
-                    }
-                }
+        add.setOnClickListener {
+            val selected = entry ?: return@setOnClickListener
+            submit(active, reference, selected, result) { busy ->
+                add.isEnabled = !busy
+                choices.forEach { it.isEnabled = !busy }
+            }
+        }
+        button(page, "Back to result", ::back)
+    }
+
+    private fun submit(
+        active: Review,
+        reference: Reference,
+        entry: VisionObjectEntry?,
+        result: TextView,
+        setBusy: (Boolean) -> Unit,
+    ) {
+        if (isBusy || !foreground() || review !== active || active.reference !== reference || active.crop != reference.crop) return
+        if (showReadbackBeforeSaving()) return
+        val chosenName = entry?.name ?: active.name.trim()
+        val chosenNotes = entry?.notes ?: active.notes
+        val crop = active.image.copyCrop(reference.crop)
+        if (crop == null) {
+            result.text = "Could not prepare this crop to save."
+            return
+        }
+        setBusy(true)
+        runWrite(result, "Saving to My Objects…", task = { lease ->
+            try {
+                if (!lease.isActive()) return@runWrite null
+                val jpeg = encodeCropJpeg(crop)
+                library.save(chosenName, chosenNotes, reference.vector, jpeg, entry?.id, lease = lease)
+            } finally {
+                crop.recycle()
+            }
+        }) { outcome ->
+            val saved = outcome.getOrNull()
+            if (saved == null) {
+                result.text = storeMessage(outcome.exceptionOrNull(), "Could not save this object reference.")
+                setBusy(false)
+            } else {
+                active.reference = null
+                active.saved = true
+                active.message = if (entry == null) "Saved to My Objects: ${saved.name}" else "Added a view to ${saved.name}."
+                showReview(active)
             }
         }
     }
@@ -494,6 +583,7 @@ internal class VisionInspectUi(
     }
 
     private fun removePanel() {
+        scanAgainButton = null
         thumbnails.forEach { it.setImageDrawable(null) }
         thumbnails.clear()
         panel?.let {
@@ -550,6 +640,8 @@ internal class VisionInspectUi(
 
     private class CropImage(context: Context, private var frame: Bitmap?, private var crop: VisionInspectCrop) : View(context) {
         private val area = RectF()
+        private val source = Rect()
+        private var adjusting = false
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(92, 255, 177)
             style = Paint.Style.STROKE
@@ -558,35 +650,49 @@ internal class VisionInspectUi(
         private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
         init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
-        fun show(value: VisionInspectCrop) { crop = value; invalidate() }
+        fun showCrop(value: VisionInspectCrop, adjusting: Boolean) {
+            crop = value
+            this.adjusting = adjusting
+            invalidate()
+        }
         fun release() { frame = null; invalidate() }
 
         override fun onDraw(canvas: Canvas) {
             val bitmap = frame ?: return
-            val scale = minOf(width.toFloat() / bitmap.width, height.toFloat() / bitmap.height)
-            val w = bitmap.width * scale
-            val h = bitmap.height * scale
+            if (adjusting) source.set(0, 0, bitmap.width, bitmap.height)
+            else if (!cropBounds(bitmap, crop, source)) return
+            val scale = minOf(width.toFloat() / source.width(), height.toFloat() / source.height())
+            val w = source.width() * scale
+            val h = source.height() * scale
             val x = (width - w) / 2f
             val y = (height - h) / 2f
             area.set(x, y, x + w, y + h)
-            canvas.drawBitmap(bitmap, null, area, imagePaint)
-            canvas.drawRect(x + crop.left * w, y + crop.top * h, x + crop.right * w, y + crop.bottom * h, outline)
+            canvas.drawBitmap(bitmap, source, area, imagePaint)
+            if (adjusting) {
+                canvas.drawRect(x + crop.left * w, y + crop.top * h, x + crop.right * w, y + crop.bottom * h, outline)
+            }
         }
 
-        fun copyCrop(crop: VisionInspectCrop): Bitmap? {
-            val bitmap = frame ?: return null
+        private fun cropBounds(bitmap: Bitmap, crop: VisionInspectCrop, bounds: Rect): Boolean {
             val left = floor(crop.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
             val top = floor(crop.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
             val right = ceil(crop.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
             val bottom = ceil(crop.bottom * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
-            val w = right - left
-            val h = bottom - top
-            if (w == bitmap.width && h == bitmap.height) return null
+            bounds.set(left, top, right, bottom)
+            return bounds.width() != bitmap.width || bounds.height() != bitmap.height
+        }
+
+        fun copyCrop(crop: VisionInspectCrop): Bitmap? {
+            val bitmap = frame ?: return null
+            val bounds = Rect()
+            if (!cropBounds(bitmap, crop, bounds)) return null
+            val w = bounds.width()
+            val h = bounds.height()
             val scale = (MAX_SAVED_CROP_EDGE.toFloat() / maxOf(w, h)).coerceAtMost(1f)
             val width = (w * scale).roundToInt().coerceIn(1, MAX_SAVED_CROP_EDGE)
             val height = (h * scale).roundToInt().coerceIn(1, MAX_SAVED_CROP_EDGE)
             return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-                Canvas(it).drawBitmap(bitmap, Rect(left, top, right, bottom), Rect(0, 0, width, height), imagePaint)
+                Canvas(it).drawBitmap(bitmap, bounds, Rect(0, 0, width, height), imagePaint)
             }
         }
     }
@@ -612,6 +718,7 @@ internal class VisionInspectUi(
         const val MAX_SAVED_CROP_EDGE = 256
         const val MAX_SAVED_CROP_BYTES = 64 * 1024
         const val MAX_SAVED_VIEWS = 8
+        const val CHECKING = "Checking the selected area on device…"
         const val PERSON_BLOCKED = "Person detected. People cannot be matched or saved. Adjust the crop around an object."
     }
 }

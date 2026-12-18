@@ -39,15 +39,25 @@ internal data class VisionInspectCrop(val left: Float, val top: Float, val right
 }
 
 internal data class VisionInspectBox(val label: String, val crop: VisionInspectCrop)
+internal data class VisionInspectSelection(val crop: VisionInspectCrop, val detectedLabel: String?)
 
 internal fun visionInspectHit(x: Float, y: Float, boxes: List<VisionInspectBox>): VisionInspectBox? =
     boxes.filter { it.crop.contains(x, y) }.minByOrNull { it.crop.area }
 
-/** A visible hit is a hint, not a crop. Confirm it against the actual frozen source. */
-internal fun visionInspectRevalidate(x: Float, y: Float, old: VisionInspectBox,
-    current: List<VisionInspectBox>): VisionInspectCrop? = current.singleOrNull { box ->
-    box.label == old.label && box.crop.contains(x, y) && old.crop.overlapsSignificantly(box.crop)
-}?.crop
+/** Select in frozen-frame coordinates. A visible hit must confirm uniquely or be retried. */
+internal fun visionInspectSelect(x: Float, y: Float, visibleHit: VisionInspectBox?,
+    current: List<VisionInspectBox>, fallback: () -> VisionInspectCrop?): VisionInspectSelection? {
+    val box = if (visibleHit != null) {
+        current.singleOrNull { box ->
+            box.label == visibleHit.label && box.crop.contains(x, y) &&
+                visibleHit.crop.overlapsSignificantly(box.crop)
+        } ?: return null
+    } else {
+        visionInspectHit(x, y, current)
+    }
+    return if (box != null) VisionInspectSelection(box.crop, box.label)
+        else fallback()?.let { VisionInspectSelection(it, null) }
+}
 
 private val VisionInspectCrop.area get() = width * height
 private fun VisionInspectCrop.contains(x: Float, y: Float) = x in left..right && y in top..bottom

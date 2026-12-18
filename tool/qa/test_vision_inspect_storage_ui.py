@@ -44,7 +44,7 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         self.assertLess(back.index('.revoke()'), back.index('backAction()'))
         self.assertIn('return', back[back.index('.revoke()'):back.index('backAction()')])
         self.assertIn('Wait before leaving', back)
-        for page in ('openSave', 'edit', 'confirmDelete'):
+        for page in ('showReview', 'chooseExistingObject', 'edit', 'confirmDelete'):
             self.assertIn('::back', self.section(page))
 
     def test_window_loss_retires_write_without_publishing_stale_result(self):
@@ -62,19 +62,22 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         activity = (VISION / 'VisionActivity.kt').read_text(encoding='utf-8')
         self.assertTrue('ViewModelProvider(this)[InspectionState::class.java]' in activity,
                         'The warning needs to outlive the old Activity UI')
-        self.assertTrue('VisionInspectUi(this, host, root, ::canUseCamera, inspectionState.writeNotice)' in activity)
+        self.assertRegex(activity, r'VisionInspectUi\(this, host, root, ::canUseCamera, inspectionState\.writeNotice,\s*onScanAgain = ::startFromUser\)')
         self.assertNotIn('checkAfterInterruptedWrite', self.ui)
         library = self.section('openLibrary')
         self.assertLess(library.index('writeNotice.needsReadback'), library.index('library.entries()'))
         self.assertRegex(library, r'if \(entries != null && warning != null\) \{\s*val acknowledge = button\([^\n]+\)\s*acknowledge.setOnClickListener \{\s*if \(foreground\(\)\) \{\s*writeNotice.acknowledgeReadback\(\)')
 
     def test_direct_save_retry_routes_to_readback_before_copy_or_storage(self):
-        save = self.ui.split('private fun openSave(', 1)[1].split('fun openLibrary(', 1)[0]
-        self.assertIn('if (showReadbackBeforeSaving()) return', save)
-        self.assertLess(save.index('if (showReadbackBeforeSaving()) return'), save.index('page("Save to My Objects"'))
-        submit = save.split('fun submit(', 1)[1].split('runWrite(', 1)[0]
-        self.assertLess(submit.index('if (showReadbackBeforeSaving()) return'), submit.index('copyCrop('))
-        route = self.ui.split('private fun showReadbackBeforeSaving()', 1)[1].split('private fun ', 1)[0]
+        new = self.section('showReview').split('save.setOnClickListener', 1)[1]
+        append = self.section('chooseExistingObject')
+        self.assertLess(new.index('if (showReadbackBeforeSaving()) return'), new.index('submit('))
+        self.assertLess(append.index('if (showReadbackBeforeSaving()) return'), append.index('page("Add another view"'))
+        self.assertIn('submit(active, reference, selected, result)', append)
+        submit = self.section('submit')
+        for action in ('copyCrop(', 'runWrite(', 'library.save('):
+            self.assertLess(submit.index('if (showReadbackBeforeSaving()) return'), submit.index(action))
+        route = self.section('showReadbackBeforeSaving')
         self.assertIn('if (!writeNotice.needsReadback) return false', route)
         self.assertLess(route.index('dismiss()'), route.index('openLibrary()'))
 
@@ -124,7 +127,7 @@ class VisionInspectStorageUiTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertRegex(message, rf'{kind}"? -> "[^"\n]*{action}')
         self.assertIn('else -> fallback', message)
-        for page in ('matchCrop', 'openSave', 'openLibrary', 'edit', 'confirmDelete', 'confirmReset'):
+        for page in ('matchCrop', 'submit', 'openLibrary', 'edit', 'confirmDelete', 'confirmReset'):
             self.assertIn('storeMessage(outcome.exceptionOrNull()', self.section(page))
 
     def test_only_corrupt_or_unrecognized_library_offers_reset_and_confirmation_defaults_to_preserve(self):

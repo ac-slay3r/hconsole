@@ -18,6 +18,7 @@ import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
@@ -34,6 +35,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -67,7 +69,7 @@ class VisionActivity : ComponentActivity() {
     private val captureTimeout = Runnable {
         if (pendingInspect != null) {
             clearInspectCapture()
-            status.text = "No fresh image. Try Inspect again."
+            status.text = "No fresh image. Tap again or use Check center."
             updateControls()
         }
     }
@@ -75,7 +77,7 @@ class VisionActivity : ComponentActivity() {
         override fun handleOnBackPressed() {
             if (inspection.isOpen) inspection.back() else {
                 clearInspectCapture()
-                status.text = "Camera on · processing on device"
+                status.text = LIVE
                 updateControls()
             }
         }
@@ -91,7 +93,7 @@ class VisionActivity : ComponentActivity() {
     private var latest: Frame? = null
     private val expireFrame = Runnable {
         latest = null
-        overlay.clear()
+        overlay.show(emptyList())
     }
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -122,6 +124,7 @@ class VisionActivity : ComponentActivity() {
             setPadding(dp(16), dp(8), dp(16), dp(4))
         }
         header.addView(text("Live detection", 22f).apply { isAccessibilityHeading = true })
+        header.addView(text("Tap an object in the preview or use Check center.", 14f))
         header.addView(text("On-device only. Only crops you explicitly save are kept.", 14f))
         root.addView(header)
 
@@ -155,7 +158,7 @@ class VisionActivity : ComponentActivity() {
             peopleOnly = checked == people.id
             val active = session
             val frame = latest
-            if (active != null && frame != null) render(active, frame) else overlay.clear()
+            if (active != null && frame != null) render(active, frame) else overlay.show(emptyList())
         }
         controls.addView(filter)
         val actions = LinearLayout(this)
@@ -172,9 +175,10 @@ class VisionActivity : ComponentActivity() {
         controls.addView(actions)
         val objectActions = LinearLayout(this)
         inspect = Button(this).apply {
-            text = "Inspect"
-            contentDescription = "Inspect an object in the center of the camera"
-            setOnClickListener { requestInspect(InspectRequest(0.5f, 0.5f)) }
+            text = "Check center"
+            contentDescription = "Check center of camera preview"
+            minHeight = dp(48)
+            setOnClickListener { requestInspect(this@VisionActivity.overlay.centerRequest()) }
         }
         myObjects = Button(this).apply {
             text = "My Objects"
@@ -199,7 +203,8 @@ class VisionActivity : ComponentActivity() {
         controls.addView(detectionCount)
         root.addView(controls)
         val inspectionState = ViewModelProvider(this)[InspectionState::class.java]
-        inspection = VisionInspectUi(this, host, root, ::canUseCamera, inspectionState.writeNotice) { updateControls() }
+        inspection = VisionInspectUi(this, host, root, ::canUseCamera, inspectionState.writeNotice,
+            onScanAgain = ::startFromUser) { updateControls() }
         onBackPressedDispatcher.addCallback(this, inspectBack)
         setContentView(host)
         host.requestApplyInsets()
@@ -256,20 +261,25 @@ class VisionActivity : ComponentActivity() {
         updateControls()
     }
 
-    private fun startFromUser() {
-        if (!canUseCamera() || inspection.isOpen || session != null || closingSession || permissionPending) return
+    private fun startFromUser(dismissReview: (() -> Unit)? = null) {
+        if (!canUseCamera() || session != null || closingSession || permissionPending ||
+            inspection.isOpen != (dismissReview != null)) return
+        val (geometry, viewPort) = startViewport() ?: run {
+            if (dismissReview == null) status.text = "Preview is not ready. Tap Start again."
+            updateControls()
+            return
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            if (dismissReview != null) {
+                updateControls()
+                return
+            }
             permissionPending = true
             updateControls()
             requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION)
             return
         }
-        val geometry = geometry()
-        val viewPort = previewView.viewPort
-        if (geometry == null || viewPort == null) {
-            status.text = "Preview is not ready. Tap Start again."
-            return
-        }
+        dismissReview?.invoke()
         val active = Session(geometry)
         session = active
         status.text = "Starting rear camera…"
@@ -319,7 +329,7 @@ class VisionActivity : ComponentActivity() {
                     previewView.previewStreamState.observe(this) {
                         if (session !== active) return@observe
                         if (it == PreviewView.StreamState.STREAMING) {
-                            status.text = "Camera on · tap an object to inspect"
+                            status.text = LIVE
                         } else {
                             clearInspectCapture()
                             latest = null
@@ -447,7 +457,7 @@ class VisionActivity : ComponentActivity() {
         if (!canUseCamera() || !inspect.isEnabled || inspection.isOpen || geometry() != active.geometry) return
         pendingInspect = request
         active.inspectRequest.set(request)
-        status.text = "Freezing one frame…"
+        status.text = "Checking selected area…"
         main.postDelayed(captureTimeout, INSPECT_TIMEOUT_MS)
         updateControls()
     }
@@ -501,26 +511,27 @@ class VisionActivity : ComponentActivity() {
                 }
             }
             val tapped = request.tapped
-            val crop = if (tapped == null) {
-                mapped(VisionInspectCrop.around(request.x, request.y))
-            } else {
-                val tap = floatArrayOf(request.x * overlay.width, request.y * overlay.height)
-                transform.mapPoints(tap)
-                mapped(tapped.crop)?.let { old ->
-                    visionInspectRevalidate(tap[0] / copy.width, tap[1] / copy.height, tapped.copy(crop = old), current)
+            val mappedHit = tapped?.let { hit -> mapped(hit.crop)?.let { hit.copy(crop = it) } }
+            val tap = floatArrayOf(request.x * overlay.width, request.y * overlay.height)
+            transform.mapPoints(tap)
+            // A box that cannot be mapped is still a visible hit, not a background tap.
+            val selection = if (tapped != null && mappedHit == null) null else {
+                visionInspectSelect(tap[0] / copy.width, tap[1] / copy.height, mappedHit, current) {
+                    mapped(VisionInspectCrop.around(request.x, request.y))
                 }
             }
             clearInspectCapture()
-            if (crop == null) {
+            if (selection == null) {
                 copy.recycle()
                 status.text = if (tapped != null) "Object changed. Tap the object again to reselect it."
-                    else "The selected area could not be frozen. Try Inspect again."
+                    else "Couldn't check that area. Tap again or use Check center."
             } else {
+                val (crop, detectedLabel) = selection
                 val people = current.filter { it.label == "Person" }.map { it.crop } +
                     request.visiblePeople.mapNotNull(::mapped)
                 // The callback owns this copy now; camera teardown must not retire the review.
                 stopSession(IDLE)
-                inspection.openReview(copy, crop, people)
+                inspection.openReview(copy, crop, people, detectedLabel)
             }
             updateControls()
         }
@@ -561,7 +572,13 @@ class VisionActivity : ComponentActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> checkGeometry() }
+            addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                if (previewView === view) checkGeometry()
+                // isLaidOut may not be set until the layout callback returns.
+                view.post {
+                    if (previewView === view && !isDestroyed) updateControls()
+                }
+            }
         }
         previewHost.addView(previewView, 0, fillPreview())
     }
@@ -578,14 +595,26 @@ class VisionActivity : ComponentActivity() {
         return if (width > 0 && height > 0) Geometry(width, height, display.displayId, display.rotation) else null
     }
 
+    private fun startViewport(): Pair<Geometry, ViewPort>? {
+        if (!previewView.isLaidOut || previewView.visibility != View.VISIBLE) return null
+        val geometry = geometry() ?: return null
+        val viewPort = previewView.viewPort ?: return null
+        return geometry to viewPort
+    }
+
     private fun updateControls() {
         val available = canUseCamera() && !inspection.isOpen
-        start.isEnabled = available && !permissionPending && !closingSession && session == null
+        val cameraReady = canUseCamera() && !permissionPending && !closingSession && session == null &&
+            startViewport() != null
+        start.isEnabled = available && cameraReady
+        inspection.setScanAgainReady(cameraReady && !inspection.isBusy &&
+            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
         stop.isEnabled = available && session != null
         inspect.isEnabled = available && !inspection.isBusy && pendingInspect == null && session != null &&
             previewView.previewStreamState.value == PreviewView.StreamState.STREAMING
         myObjects.isEnabled = available && !inspection.isBusy && pendingInspect == null
         inspectBack.isEnabled = inspection.isOpen || pendingInspect != null
+        overlay.invalidate()
     }
 
     private fun fillPreview() = FrameLayout.LayoutParams(-1, -1)
@@ -597,12 +626,18 @@ class VisionActivity : ComponentActivity() {
     }
 
     private inner class BoxOverlay : View(this) {
-        private var boxes: List<Box> = emptyList()
+        private val boxes = VisionOverlayBoxes<Box>()
         private var tap: InspectRequest? = null
+        private val tapSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(92, 255, 177)
             style = Paint.Style.STROKE
             strokeWidth = dp(2).toFloat()
+        }
+        private val centerRing = Paint(outline).apply { color = Color.WHITE }
+        private val centerRim = Paint(centerRing).apply {
+            color = Color.BLACK
+            strokeWidth = dp(4).toFloat()
         }
         private val back = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(13, 36, 29) }
         private val type = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -611,18 +646,39 @@ class VisionActivity : ComponentActivity() {
         }
 
         fun show(value: List<Box>) {
-            if (value.size != boxes.size) detectionCount.text = "Detections: ${value.size}"
-            boxes = value
+            if (value.size != boxes.queuedCount) detectionCount.text = "Detections: ${value.size}"
+            boxes.queue(value, width, height)
             invalidate()
         }
 
-        fun clear() = show(emptyList())
+        fun clear() {
+            show(emptyList())
+            boxes.clear()
+        }
 
         fun cancelTap() { tap = null }
+        fun centerRequest() = InspectRequest(0.5f, 0.5f,
+            visiblePeople = inspectBoxes().filter { it.label == "Person" }.map { it.crop })
 
-        private fun inspectBoxes(): List<VisionInspectBox> = boxes.mapNotNull { (box, label) ->
+        private fun inspectBoxes(): List<VisionInspectBox> = boxes.visible(width, height).mapNotNull { (box, label) ->
             VisionInspectCrop.clipped(box.left / width, box.top / height, box.right / width, box.bottom / height)
                 ?.let { VisionInspectBox(label, it) }
+        }
+
+        private fun staysWithinTapSlop(event: MotionEvent, request: InspectRequest): Boolean {
+            val downX = request.x * width
+            val downY = request.y * height
+            fun isAllowed(x: Float, y: Float): Boolean {
+                val dx = x - downX
+                val dy = y - downY
+                return x in 0f..width.toFloat() && y in 0f..height.toFloat() &&
+                    dx * dx + dy * dy <= tapSlop * tapSlop
+            }
+            // Android may batch movement samples into a single event.
+            for (i in 0 until event.historySize) {
+                if (!isAllowed(event.getHistoricalX(i), event.getHistoricalY(i))) return false
+            }
+            return isAllowed(event.x, event.y)
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -636,25 +692,49 @@ class VisionActivity : ComponentActivity() {
                     tap = InspectRequest(x, y, visionInspectHit(x, y, visible),
                         visible.filter { it.label == "Person" }.map { it.crop })
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    val request = tap ?: return true
+                    if (!staysWithinTapSlop(event, request)) cancelTap()
+                }
                 MotionEvent.ACTION_UP -> {
                     val request = tap
                     cancelTap()
-                    if (request != null) {
+                    if (request != null && staysWithinTapSlop(event, request)) {
                         requestInspect(request)
                         performClick()
                     }
                 }
-                MotionEvent.ACTION_CANCEL -> cancelTap()
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> cancelTap()
             }
             return true
         }
 
         override fun performClick(): Boolean = super.performClick()
 
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            cancelTap()
+            clear()
+        }
+
+        override fun onDetachedFromWindow() {
+            cancelTap()
+            clear()
+            super.onDetachedFromWindow()
+        }
+
         override fun onDraw(canvas: Canvas) {
-            if (!canUseCamera() || latest?.age?.isFresh() != true) return
+            if (!canUseCamera()) {
+                boxes.forgetDrawn()
+                return
+            }
+            if (inspect.isEnabled) {
+                val radius = dp(9).toFloat()
+                canvas.drawCircle(width / 2f, height / 2f, radius, centerRim)
+                canvas.drawCircle(width / 2f, height / 2f, radius, centerRing)
+            }
             val pad = dp(4).toFloat()
-            for ((rect, label) in boxes) {
+            boxes.draw(width, height, latest?.age?.isFresh() == true) { (rect, label) ->
                 canvas.drawRect(rect, outline)
                 val labelWidth = type.measureText(label) + 2 * pad
                 val height = type.descent() - type.ascent() + 2 * pad
@@ -722,6 +802,7 @@ class VisionActivity : ComponentActivity() {
         const val MAX_BOX_AGE_MS = 750L
         const val INSPECT_TIMEOUT_MS = 1_500L
         const val IDLE = "Camera off. Tap Start when ready."
+        const val LIVE = "Camera on · tap an object to detect"
         const val RESIZED = "Preview changed. Tap Start to reopen the camera."
     }
 }
