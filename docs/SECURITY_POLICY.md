@@ -139,6 +139,7 @@ Keystore. The in-memory cache is not persisted.
 | ACCESS_NETWORK_STATE | Retry as soon as connectivity returns |
 | POST_NOTIFICATIONS | Only for local notifications |
 | RECORD_AUDIO | User-initiated dictation and conversation |
+| CAMERA | User-initiated QR scanning, chat photo capture, or foreground Live Vision. Vision runs on-device without recording, retaining, or uploading camera frames or detections. |
 | FOREGROUND_SERVICE_MICROPHONE | Opt-in voice continuity with a notification |
 | FOREGROUND_SERVICE_MEDIA_PLAYBACK | Requested TTS and voice replies |
 | FOREGROUND_SERVICE_DATA_SYNC | SSH/SFTP and fallback opt-in listening on API ≤34 |
@@ -157,7 +158,6 @@ Keystore. The in-memory cache is not persisted.
   attempts to imply it.
 - `WRITE_EXTERNAL_STORAGE` is limited to `maxSdkVersion=28` and used only when a
   user explicitly saves an image on Android 9 or earlier, never for attachments.
-- `CAMERA` would require adding photo capture.
 - `ACCESS_FINE_LOCATION` is not needed.
 - Do not request access to contacts, SMS, or sensor data.
 

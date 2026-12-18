@@ -1,0 +1,23 @@
+EfficientDet-Lite0 model attribution
+
+Bundled file: efficientdet_lite0_detection.tflite (4,561,184 bytes; unmodified)
+Publisher: TensorFlow (original TensorFlow Hub release, now on Kaggle Models)
+Distribution: Apache License, Version 2.0 (see LICENSE-APACHE-2.0.txt)
+SHA-256: 33a3b622c7cac0762f96089353cd61495f3e993968d133af7871bfc2d5396704
+
+Pinned mirror: LiteRT Community, revision 971d935f3679eabbcce7b4d3733f351d403ff2b9
+https://huggingface.co/litert-community/efficientdet/tree/971d935f3679eabbcce7b4d3733f351d403ff2b9
+The revision's model card declares Apache-2.0. The model is byte-identical to
+1.tflite in TensorFlow's EfficientDet TFLite lite0-int8 version 1 archive:
+https://www.kaggle.com/api/v1/models/tensorflow/efficientdet/tflite/lite0-int8/1/download
+
+Label verification used TensorFlow's lite0-detection-metadata version 1 sibling:
+https://www.kaggle.com/api/v1/models/tensorflow/efficientdet/tflite/lite0-detection-metadata/1/download
+Its 1.tflite SHA-256 is 2e04c53bfeac0ac2a30c057c7e2a777594ce39baaac35a92f74fb1e8c4fc4e0b.
+The LiteRT FlatBuffer schema repacked that model to the bundled SHA-256 after
+removing only the final TFLITE_METADATA entry and its final buffer; the appended
+ZIP was not repacked. The embedded labelmap.txt SHA-256 is
+f8803ef7900160c629d570848dfda4175e21667bf7b71f73f8ece4938c9f2bf2.
+The label map is zero-indexed and sparse: 90 slots, 80 categories, with holes at
+11, 25, 28, 29, 44, 65, 67, 68, 70, 82. Index 0 is person. hconsole preserves
+the upstream indices, omits undefined categories, and capitalizes display labels.

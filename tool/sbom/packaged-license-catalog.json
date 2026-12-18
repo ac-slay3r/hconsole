@@ -2,6 +2,24 @@
   "schema": 1,
   "entries": [
     {
+      "pathPattern": "^assets/vision/efficientdet_lite0_detection\\.tflite$",
+      "component": "LiteRT Community EfficientDet-Lite0 detection model (revision 971d935f3679eabbcce7b4d3733f351d403ff2b9)",
+      "license": "Apache-2.0",
+      "evidence": "ASSET_PROVENANCE.md"
+    },
+    {
+      "pathPattern": "^lib/(arm64-v8a|armeabi-v7a|x86_64)/libtensorflowlite_jni\\.so$",
+      "component": "Google AI Edge LiteRT Android standalone runtime 1.4.2",
+      "license": "Apache-2.0",
+      "evidence": "android/app/src/main/assets/vision/LiteRT-LICENSE.txt"
+    },
+    {
+      "pathPattern": "^lib/(arm64-v8a|armeabi-v7a|x86_64)/lib(image_processing_util|surface_util)_jni\\.so$",
+      "component": "AndroidX CameraX camera-core 1.5.3 native utilities",
+      "license": "Apache-2.0",
+      "evidence": "THIRD_PARTY_NOTICES.md"
+    },
+    {
       "pathPattern": "^DebugProbesKt\\.bin$",
       "component": "kotlinx-coroutines-core-jvm 1.10.2 debug probes",
       "license": "Apache-2.0",

@@ -4,6 +4,14 @@ This file records the origin, redistribution terms and reproducible SHA-256
 digests for artwork maintained by Hermes Console. It does not grant rights in
 third-party names or trademarks.
 
+## hconsole Live Vision
+
+`android/app/src/main/assets/vision/efficientdet_lite0_detection.tflite` is the
+unchanged 4,561,184-byte EfficientDet-Lite0 detection model from
+[LiteRT Community revision `971d935f3679eabbcce7b4d3733f351d403ff2b9`](https://huggingface.co/litert-community/efficientdet/tree/971d935f3679eabbcce7b4d3733f351d403ff2b9),
+which declares `Apache-2.0`. Its SHA-256 is
+`33a3b622c7cac0762f96089353cd61495f3e993968d133af7871bfc2d5396704`.
+
 ## Hermes Console identity
 
 The project owner states that the current gold woman-and-circuit logo was

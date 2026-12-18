@@ -59,6 +59,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var richNotificationsChannel: MethodChannel? = null
     private var newSessionLaunchChannel: MethodChannel? = null
     private var memoryChannel: MethodChannel? = null
+    private var localVisionChannel: MethodChannel? = null
     private var externalDataSyncChannel: MethodChannel? = null
     private var pcmStreamHandler: HermesPcmStreamHandler? = null
     private var fullDuplexCaptureHandler: HermesFullDuplexCaptureHandler? = null
@@ -150,6 +151,30 @@ class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         AppLockAttempts.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        localVisionChannel?.setMethodCallHandler(null)
+        localVisionChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "hermes/local_vision",
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method != "open") {
+                    result.notImplemented()
+                } else if (call.arguments != null || !hasWindowFocus() || isFinishing) {
+                    result.error("unavailable", "Live Vision needs the foreground Tools screen.", null)
+                } else {
+                    try {
+                        val visionIntent = Intent(
+                            this,
+                            com.hermesagent.hermes_android.vision.VisionActivity::class.java,
+                        ).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        startActivity(visionIntent)
+                        result.success(null)
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        result.error("unavailable", "Live Vision could not open.", null)
+                    }
+                }
+            }
+        }
         TransactionalTurnOutbox.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -478,6 +503,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        localVisionChannel?.setMethodCallHandler(null)
+        localVisionChannel = null
         detachLocalVoiceClonePicker()
         super.cleanUpFlutterEngine(flutterEngine)
     }

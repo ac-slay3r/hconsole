@@ -169,6 +169,14 @@
       "size": 129795
     },
     {
+      "kind": "model",
+      "license": "Apache-2.0",
+      "licenseEvidence": "ASSET_PROVENANCE.md",
+      "path": "android/app/src/main/assets/vision/efficientdet_lite0_detection.tflite",
+      "sha256": "33a3b622c7cac0762f96089353cd61495f3e993968d133af7871bfc2d5396704",
+      "size": 4561184
+    },
+    {
       "kind": "asset",
       "license": "GPL-3.0-only",
       "licenseEvidence": "assets/branding/android-launcher-splash.sha256",
@@ -929,5 +937,5 @@
       "size": 7657
     }
   ],
-  "inputFingerprint": "6e3096e694cf832b8d1680abbcb6cbdd2868c75e937726b3a748d31819c8475a"
+  "inputFingerprint": "09b923eb6c7defd1059e48afa8fe140e85ae897148e55ca9b4b1c6c962395576"
 }

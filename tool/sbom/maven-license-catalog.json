@@ -18,6 +18,24 @@
       "evidence": "https://repo1.maven.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.pom"
     },
     {
+      "group": "com.google.ai.edge.litert",
+      "artifact": "litert",
+      "license": "Apache-2.0",
+      "evidence": "https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert/1.4.2/litert-1.4.2.pom"
+    },
+    {
+      "group": "com.google.ai.edge.litert",
+      "artifact": "litert-api",
+      "license": "Apache-2.0",
+      "evidence": "https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert-api/1.4.2/litert-api-1.4.2.pom"
+    },
+    {
+      "group": "com.google.auto.value",
+      "artifact": "auto-value-annotations",
+      "license": "Apache-2.0",
+      "evidence": "https://github.com/google/auto/blob/auto-value-1.6.3/LICENSE.txt"
+    },
+    {
       "group": "com.google.code.gson",
       "license": "Apache-2.0",
       "evidence": "https://repo1.maven.org/maven2/com/google/code/gson/gson/2.13.2/gson-2.13.2.pom"
