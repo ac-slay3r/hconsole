@@ -12,6 +12,12 @@ unchanged 4,561,184-byte EfficientDet-Lite0 detection model from
 which declares `Apache-2.0`. Its SHA-256 is
 `33a3b622c7cac0762f96089353cd61495f3e993968d133af7871bfc2d5396704`.
 
+`android/app/src/main/assets/vision/object_embedder.tflite` is the unchanged
+Google MediaPipe MobileNetV3 Small float32 v1 image-embedding model. The source,
+embedded Apache-2.0 metadata, and exact model revision are recorded in
+`OBJECT-EMBEDDER-ATTRIBUTION.txt` alongside the asset. Its SHA-256 is
+`bbbb4c51a55a53905af1daec995ca1aae355046f8839bb8c9f5ce9271394bc40`.
+
 ## Hermes Console identity
 
 The project owner states that the current gold woman-and-circuit logo was

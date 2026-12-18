@@ -139,7 +139,7 @@ Keystore. The in-memory cache is not persisted.
 | ACCESS_NETWORK_STATE | Retry as soon as connectivity returns |
 | POST_NOTIFICATIONS | Only for local notifications |
 | RECORD_AUDIO | User-initiated dictation and conversation |
-| CAMERA | User-initiated QR scanning, chat photo capture, or foreground Live Vision. Vision runs on-device without recording, retaining, or uploading camera frames or detections. |
+| CAMERA | User-initiated QR scanning, chat photo capture, or foreground Live Vision. Vision does not record video or upload camera data. Only when the user explicitly saves a My Objects view, the chosen crop, derived visual reference, label and notes are kept in app-private storage excluded from backup. Full frames and unsaved crops are not retained. |
 | FOREGROUND_SERVICE_MICROPHONE | Opt-in voice continuity with a notification |
 | FOREGROUND_SERVICE_MEDIA_PLAYBACK | Requested TTS and voice replies |
 | FOREGROUND_SERVICE_DATA_SYNC | SSH/SFTP and fallback opt-in listening on API ≤34 |

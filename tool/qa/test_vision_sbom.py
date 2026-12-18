@@ -12,18 +12,21 @@ assert SPEC and SPEC.loader
 sbom = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sbom)
 MODEL = 'assets/vision/efficientdet_lite0_detection.tflite'
+EMBEDDER = 'assets/vision/object_embedder.tflite'
 
 
 class VisionSbomTest(unittest.TestCase):
     def test_model_and_runtime_have_exact_license_evidence(self):
-        source_path = ROOT / 'android/app/src/main' / MODEL
-        self.assertEqual(sbom.asset_licence(source_path), ('Apache-2.0', 'ASSET_PROVENANCE.md'))
+        for model in (MODEL, EMBEDDER):
+            source_path = ROOT / 'android/app/src/main' / model
+            self.assertEqual(sbom.asset_licence(source_path), ('Apache-2.0', 'ASSET_PROVENANCE.md'))
         for artifact in ('litert', 'litert-api'):
             self.assertEqual(sbom.curated_maven_licence('com.google.ai.edge.litert', artifact)[0], 'Apache-2.0')
 
     def test_packaged_vision_binaries_are_covered_but_near_matches_are_not(self):
         expected = {
             MODEL,
+            EMBEDDER,
             'lib/arm64-v8a/libtensorflowlite_jni.so',
             'lib/arm64-v8a/libimage_processing_util_jni.so',
             'lib/arm64-v8a/libsurface_util_jni.so',

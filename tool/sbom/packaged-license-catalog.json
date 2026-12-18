@@ -2,6 +2,12 @@
   "schema": 1,
   "entries": [
     {
+      "pathPattern": "^assets/vision/object_embedder\\.tflite$",
+      "component": "Google MediaPipe MobileNetV3 Small image embedder float32 v1",
+      "license": "Apache-2.0",
+      "evidence": "ASSET_PROVENANCE.md"
+    },
+    {
       "pathPattern": "^assets/vision/efficientdet_lite0_detection\\.tflite$",
       "component": "LiteRT Community EfficientDet-Lite0 detection model (revision 971d935f3679eabbcce7b4d3733f351d403ff2b9)",
       "license": "Apache-2.0",

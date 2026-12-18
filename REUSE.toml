@@ -49,6 +49,13 @@ precedence = "override"
 SPDX-FileCopyrightText = "Copyright (c) 2026 XPeta Lab"
 SPDX-License-Identifier = "GPL-3.0-only"
 
+# Bundled third-party weights retain their upstream license.
+[[annotations]]
+path = ["android/app/src/main/assets/vision/object_embedder.tflite", "android/app/src/main/assets/vision/efficientdet_lite0_detection.tflite"]
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright Google LLC and the models' respective authors"
+SPDX-License-Identifier = "Apache-2.0"
+
 # This notice contains both project-authored commentary and the preserved MIT
 # attribution/text for the upstream fork.
 [[annotations]]

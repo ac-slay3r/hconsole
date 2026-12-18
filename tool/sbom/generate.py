@@ -465,7 +465,10 @@ def gradle_components(
 
 def asset_licence(path: Path) -> tuple[str, str]:
     relative = path.relative_to(ROOT)
-    if relative.as_posix() == "android/app/src/main/assets/vision/efficientdet_lite0_detection.tflite":
+    if relative.as_posix() in {
+        "android/app/src/main/assets/vision/efficientdet_lite0_detection.tflite",
+        "android/app/src/main/assets/vision/object_embedder.tflite",
+    }:
         return "Apache-2.0", "ASSET_PROVENANCE.md"
     if relative.parts[:2] == ("assets", "fonts") and (ROOT / "assets/fonts/OFL.txt").is_file():
         return "OFL-1.1", "assets/fonts/OFL.txt"

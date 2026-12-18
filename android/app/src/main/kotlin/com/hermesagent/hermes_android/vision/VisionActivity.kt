@@ -16,6 +16,7 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.util.Size
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -26,6 +27,7 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -41,8 +43,11 @@ import androidx.camera.view.transform.CoordinateTransform
 import androidx.camera.view.transform.ImageProxyTransformFactory
 import androidx.camera.view.transform.OutputTransform
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /** An explicitly started, foreground-only rear-camera preview. */
@@ -55,6 +60,26 @@ class VisionActivity : ComponentActivity() {
     private lateinit var overlay: BoxOverlay
     private lateinit var start: Button
     private lateinit var stop: Button
+    private lateinit var inspect: Button
+    private lateinit var myObjects: Button
+    private lateinit var inspection: VisionInspectUi
+    private var pendingInspect: InspectRequest? = null
+    private val captureTimeout = Runnable {
+        if (pendingInspect != null) {
+            clearInspectCapture()
+            status.text = "No fresh image. Try Inspect again."
+            updateControls()
+        }
+    }
+    private val inspectBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            if (inspection.isOpen) inspection.back() else {
+                clearInspectCapture()
+                status.text = "Camera on · processing on device"
+                updateControls()
+            }
+        }
+    }
     private lateinit var status: TextView
     private lateinit var detectionCount: TextView
     private var resumed = false
@@ -78,9 +103,11 @@ class VisionActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Save fields can open IME without resizing or revoking the camera viewport.
+        window.setSoftInputMode(if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN)
         displayManager = requireNotNull(getSystemService(DisplayManager::class.java))
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val host = FrameLayout(this).apply {
             setBackgroundColor(Color.rgb(19, 23, 31))
             setOnApplyWindowInsetsListener { view, insets ->
                 val safe = insets.getInsetsCompat()
@@ -88,12 +115,14 @@ class VisionActivity : ComponentActivity() {
                 insets
             }
         }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        host.addView(root, fillPreview())
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(4))
         }
         header.addView(text("Live detection", 22f).apply { isAccessibilityHeading = true })
-        header.addView(text("On-device only. Nothing is recorded or sent.", 14f))
+        header.addView(text("On-device only. Only crops you explicitly save are kept.", 14f))
         root.addView(header)
 
         previewHost = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -141,6 +170,19 @@ class VisionActivity : ComponentActivity() {
         actions.addView(start, LinearLayout.LayoutParams(0, -2, 1f))
         actions.addView(stop, LinearLayout.LayoutParams(0, -2, 1f))
         controls.addView(actions)
+        val objectActions = LinearLayout(this)
+        inspect = Button(this).apply {
+            text = "Inspect"
+            contentDescription = "Inspect an object in the center of the camera"
+            setOnClickListener { requestInspect(InspectRequest(0.5f, 0.5f)) }
+        }
+        myObjects = Button(this).apply {
+            text = "My Objects"
+            setOnClickListener { openObjectLibrary() }
+        }
+        objectActions.addView(inspect, LinearLayout.LayoutParams(0, -2, 1f))
+        objectActions.addView(myObjects, LinearLayout.LayoutParams(0, -2, 1f))
+        controls.addView(objectActions)
         status = text(IDLE, 14f).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             gravity = Gravity.CENTER_VERTICAL
@@ -156,8 +198,11 @@ class VisionActivity : ComponentActivity() {
         }
         controls.addView(detectionCount)
         root.addView(controls)
-        setContentView(root)
-        root.requestApplyInsets()
+        val inspectionState = ViewModelProvider(this)[InspectionState::class.java]
+        inspection = VisionInspectUi(this, host, root, ::canUseCamera, inspectionState.writeNotice) { updateControls() }
+        onBackPressedDispatcher.addCallback(this, inspectBack)
+        setContentView(host)
+        host.requestApplyInsets()
         updateControls()
     }
 
@@ -190,6 +235,7 @@ class VisionActivity : ComponentActivity() {
 
     override fun onDestroy() {
         stopSession(null)
+        inspection.close()
         super.onDestroy()
     }
 
@@ -211,7 +257,7 @@ class VisionActivity : ComponentActivity() {
     }
 
     private fun startFromUser() {
-        if (!canUseCamera() || session != null || closingSession || permissionPending) return
+        if (!canUseCamera() || inspection.isOpen || session != null || closingSession || permissionPending) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             permissionPending = true
             updateControls()
@@ -273,13 +319,15 @@ class VisionActivity : ComponentActivity() {
                     previewView.previewStreamState.observe(this) {
                         if (session !== active) return@observe
                         if (it == PreviewView.StreamState.STREAMING) {
-                            status.text = "Camera on · processing on device"
+                            status.text = "Camera on · tap an object to inspect"
                         } else {
+                            clearInspectCapture()
                             latest = null
                             main.removeCallbacks(expireFrame)
                             overlay.clear()
                             status.text = "Waiting for rear camera…"
                         }
+                        updateControls()
                     }
                 } catch (_: Exception) {
                     if (session === active) stopSession("Could not start the rear camera.")
@@ -302,10 +350,17 @@ class VisionActivity : ComponentActivity() {
 
     private fun stopForForegroundLoss() = stopSession(
         if (session != null) "Camera stopped. Tap Start to resume." else null,
-    )
+    ).also { inspection.dismiss() }
+
+    private fun openObjectLibrary() {
+        if (!canUseCamera() || !myObjects.isEnabled) return
+        stopSession(IDLE)
+        inspection.openLibrary()
+    }
 
     private fun stopSession(message: String?) {
         val active = session
+        clearInspectCapture()
         session = null
         latest = null
         main.removeCallbacks(expireFrame)
@@ -314,6 +369,8 @@ class VisionActivity : ComponentActivity() {
         if (active != null) {
             closingSession = true
             active.cancelled = true
+            active.inspectRequest.set(null)
+            active.frozen.getAndSet(null)?.bitmap?.recycle()
             active.removeObservers?.invoke()
             // Unbind only our own use cases, never another hconsole camera user.
             val preview = active.preview
@@ -351,6 +408,7 @@ class VisionActivity : ComponentActivity() {
 
     private fun analyze(active: Session, image: ImageProxy) {
         try {
+            val request = active.inspectRequest.get()
             val (source, bitmap, age) = synchronized(active.proxyLock) {
                 active.dispatch.readFresh(image::close) { age ->
                     val began = SystemClock.elapsedRealtime()
@@ -364,6 +422,9 @@ class VisionActivity : ComponentActivity() {
             if (active.cancelled || !age.isFresh()) return
             val detections = detector.detect(bitmap)
             if (active.cancelled || !age.isFresh()) return
+            if (request != null && active.inspectRequest.compareAndSet(request, null)) {
+                publishInspection(active, request, source, bitmap, detections, age)
+            }
             // A blocked UI must not accumulate pending renders.
             if (!active.renderPending.compareAndSet(false, true)) return
             val frame = Frame(age, source, bitmap.width, bitmap.height, detections)
@@ -378,6 +439,90 @@ class VisionActivity : ComponentActivity() {
                     if (session === active) stopSession("On-device detection could not continue.")
                 }
             }
+        }
+    }
+
+    private fun requestInspect(request: InspectRequest) {
+        val active = session ?: return
+        if (!canUseCamera() || !inspect.isEnabled || inspection.isOpen || geometry() != active.geometry) return
+        pendingInspect = request
+        active.inspectRequest.set(request)
+        status.text = "Freezing one frame…"
+        main.postDelayed(captureTimeout, INSPECT_TIMEOUT_MS)
+        updateControls()
+    }
+
+    private fun clearInspectCapture() {
+        overlay.cancelTap()
+        pendingInspect = null
+        main.removeCallbacks(captureTimeout)
+        session?.let { active ->
+            active.inspectRequest.set(null)
+            active.frozen.getAndSet(null)?.bitmap?.recycle()
+        }
+    }
+
+    private fun publishInspection(active: Session, request: InspectRequest, source: OutputTransform,
+        bitmap: Bitmap, detections: List<VisionDetection>, age: VisionFrameAge) {
+        val copy = try { bitmap.copy(Bitmap.Config.ARGB_8888, false) } catch (_: RuntimeException) { null }
+            ?: return // The request timeout reports capture failure without stopping Fast detection.
+        val capture = InspectCapture(copy)
+        if (active.cancelled || !active.frozen.compareAndSet(null, capture)) {
+            copy.recycle()
+            return
+        }
+        if (active.cancelled) {
+            if (active.frozen.compareAndSet(capture, null)) copy.recycle()
+            return
+        }
+        main.post {
+            if (!active.frozen.compareAndSet(capture, null)) return@post
+            if (pendingInspect !== request || !requireForeground(active) || !age.isFresh() ||
+                geometry() != active.geometry || previewView.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+                copy.recycle()
+                return@post
+            }
+            val target = previewView.outputTransform
+            if (target == null) {
+                copy.recycle()
+                return@post
+            }
+            val transform = CoordinateTransform(target, source)
+            fun mapped(crop: VisionInspectCrop): VisionInspectCrop? {
+                val rect = RectF(crop.left * overlay.width, crop.top * overlay.height,
+                    crop.right * overlay.width, crop.bottom * overlay.height)
+                transform.mapRect(rect)
+                return VisionInspectCrop.clipped(rect.left / copy.width, rect.top / copy.height,
+                    rect.right / copy.width, rect.bottom / copy.height)
+            }
+            val current = detections.mapNotNull {
+                VisionInspectCrop.clipped(it.left, it.top, it.right, it.bottom)?.let { crop ->
+                    VisionInspectBox(it.label, crop)
+                }
+            }
+            val tapped = request.tapped
+            val crop = if (tapped == null) {
+                mapped(VisionInspectCrop.around(request.x, request.y))
+            } else {
+                val tap = floatArrayOf(request.x * overlay.width, request.y * overlay.height)
+                transform.mapPoints(tap)
+                mapped(tapped.crop)?.let { old ->
+                    visionInspectRevalidate(tap[0] / copy.width, tap[1] / copy.height, tapped.copy(crop = old), current)
+                }
+            }
+            clearInspectCapture()
+            if (crop == null) {
+                copy.recycle()
+                status.text = if (tapped != null) "Object changed. Tap the object again to reselect it."
+                    else "The selected area could not be frozen. Try Inspect again."
+            } else {
+                val people = current.filter { it.label == "Person" }.map { it.crop } +
+                    request.visiblePeople.mapNotNull(::mapped)
+                // The callback owns this copy now; camera teardown must not retire the review.
+                stopSession(IDLE)
+                inspection.openReview(copy, crop, people)
+            }
+            updateControls()
         }
     }
 
@@ -434,8 +579,13 @@ class VisionActivity : ComponentActivity() {
     }
 
     private fun updateControls() {
-        start.isEnabled = canUseCamera() && !permissionPending && !closingSession && session == null
-        stop.isEnabled = session != null
+        val available = canUseCamera() && !inspection.isOpen
+        start.isEnabled = available && !permissionPending && !closingSession && session == null
+        stop.isEnabled = available && session != null
+        inspect.isEnabled = available && !inspection.isBusy && pendingInspect == null && session != null &&
+            previewView.previewStreamState.value == PreviewView.StreamState.STREAMING
+        myObjects.isEnabled = available && !inspection.isBusy && pendingInspect == null
+        inspectBack.isEnabled = inspection.isOpen || pendingInspect != null
     }
 
     private fun fillPreview() = FrameLayout.LayoutParams(-1, -1)
@@ -448,6 +598,7 @@ class VisionActivity : ComponentActivity() {
 
     private inner class BoxOverlay : View(this) {
         private var boxes: List<Box> = emptyList()
+        private var tap: InspectRequest? = null
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(92, 255, 177)
             style = Paint.Style.STROKE
@@ -466,6 +617,39 @@ class VisionActivity : ComponentActivity() {
         }
 
         fun clear() = show(emptyList())
+
+        fun cancelTap() { tap = null }
+
+        private fun inspectBoxes(): List<VisionInspectBox> = boxes.mapNotNull { (box, label) ->
+            VisionInspectCrop.clipped(box.left / width, box.top / height, box.right / width, box.bottom / height)
+                ?.let { VisionInspectBox(label, it) }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (!inspect.isEnabled || width <= 0 || height <= 0) return false
+                    val x = (event.x / width).coerceIn(0f, 1f)
+                    val y = (event.y / height).coerceIn(0f, 1f)
+                    // An overlay refresh during the tap must not turn a box hit into a background crop.
+                    val visible = inspectBoxes()
+                    tap = InspectRequest(x, y, visionInspectHit(x, y, visible),
+                        visible.filter { it.label == "Person" }.map { it.crop })
+                }
+                MotionEvent.ACTION_UP -> {
+                    val request = tap
+                    cancelTap()
+                    if (request != null) {
+                        requestInspect(request)
+                        performClick()
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> cancelTap()
+            }
+            return true
+        }
+
+        override fun performClick(): Boolean = super.performClick()
 
         override fun onDraw(canvas: Canvas) {
             if (!canUseCamera() || latest?.age?.isFresh() != true) return
@@ -490,6 +674,8 @@ class VisionActivity : ComponentActivity() {
         // KEEP_ONLY_LATEST bounds camera delivery; no second proxy or callback queue.
         val dispatch = VisionAnalysisDispatch(executor, SystemClock::elapsedRealtime, MAX_BOX_AGE_MS) { cancelled }
         val renderPending = AtomicBoolean()
+        val inspectRequest = AtomicReference<InspectRequest?>()
+        val frozen = AtomicReference<InspectCapture?>()
         val pixels = VisionCameraPixels()
         val transforms = ImageProxyTransformFactory().apply {
             isUsingCropRect = true
@@ -504,6 +690,13 @@ class VisionActivity : ComponentActivity() {
         var removeObservers: (() -> Unit)? = null
     }
 
+    internal class InspectionState : ViewModel() {
+        val writeNotice = VisionInspectWriteNotice()
+    }
+
+    private class InspectRequest(val x: Float, val y: Float, val tapped: VisionInspectBox? = null,
+        val visiblePeople: List<VisionInspectCrop> = emptyList())
+    private class InspectCapture(val bitmap: Bitmap)
     private data class Geometry(val width: Int, val height: Int, val displayId: Int, val rotation: Int)
     private data class Box(val rect: RectF, val label: String)
     @OptIn(markerClass = [TransformExperimental::class])
@@ -527,6 +720,7 @@ class VisionActivity : ComponentActivity() {
         const val CAMERA_PERMISSION = 100
         const val MIN_ANALYSIS_INTERVAL_MS = 100L
         const val MAX_BOX_AGE_MS = 750L
+        const val INSPECT_TIMEOUT_MS = 1_500L
         const val IDLE = "Camera off. Tap Start when ready."
         const val RESIZED = "Preview changed. Tap Start to reopen the camera."
     }
