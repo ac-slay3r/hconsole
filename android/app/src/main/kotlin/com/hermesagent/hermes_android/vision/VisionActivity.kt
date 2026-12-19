@@ -5,8 +5,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +21,7 @@ import android.text.TextUtils
 import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
@@ -30,6 +35,8 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -53,7 +60,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /** An explicitly started, foreground-only rear-camera preview. */
-@OptIn(markerClass = [TransformExperimental::class])
+@OptIn(markerClass = [TransformExperimental::class, ExperimentalCamera2Interop::class])
 class VisionActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var displayManager: DisplayManager
@@ -64,12 +71,16 @@ class VisionActivity : ComponentActivity() {
     private lateinit var stop: Button
     private lateinit var inspect: Button
     private lateinit var myObjects: Button
+    private lateinit var saveItems: Button
+    private lateinit var savedCaptures: Button
     private lateinit var inspection: VisionInspectUi
-    private var pendingInspect: InspectRequest? = null
+    private var pendingInspect: CaptureRequest? = null
     private val captureTimeout = Runnable {
-        if (pendingInspect != null) {
+        val request = pendingInspect
+        if (request != null) {
             clearInspectCapture()
-            status.text = "No fresh image. Tap again or use Check center."
+            status.text = if (request is BatchRequest) "No fresh image. Tap Save items in view again."
+                else "No fresh image. Tap again or use Check center."
             updateControls()
         }
     }
@@ -184,9 +195,23 @@ class VisionActivity : ComponentActivity() {
             text = "My Objects"
             setOnClickListener { openObjectLibrary() }
         }
+        saveItems = Button(this).apply {
+            text = "Save items in view"
+            minHeight = dp(48)
+            setOnClickListener { requestBatch() }
+        }
+        savedCaptures = Button(this).apply {
+            text = "Saved captures"
+            minHeight = dp(48)
+            setOnClickListener { openSavedCaptures() }
+        }
         objectActions.addView(inspect, LinearLayout.LayoutParams(0, -2, 1f))
-        objectActions.addView(myObjects, LinearLayout.LayoutParams(0, -2, 1f))
+        objectActions.addView(saveItems, LinearLayout.LayoutParams(0, -2, 1f))
         controls.addView(objectActions)
+        val libraryActions = LinearLayout(this)
+        libraryActions.addView(myObjects, LinearLayout.LayoutParams(0, -2, 1f))
+        libraryActions.addView(savedCaptures, LinearLayout.LayoutParams(0, -2, 1f))
+        controls.addView(libraryActions)
         status = text(IDLE, 14f).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             gravity = Gravity.CENTER_VERTICAL
@@ -204,6 +229,7 @@ class VisionActivity : ComponentActivity() {
         root.addView(controls)
         val inspectionState = ViewModelProvider(this)[InspectionState::class.java]
         inspection = VisionInspectUi(this, host, root, ::canUseCamera, inspectionState.writeNotice,
+            captureWriteNotice = inspectionState.captureWriteNotice,
             onScanAgain = ::startFromUser) { updateControls() }
         onBackPressedDispatcher.addCallback(this, inspectBack)
         setContentView(host)
@@ -317,6 +343,10 @@ class VisionActivity : ComponentActivity() {
                         .addUseCase(preview).addUseCase(analysis).build()
                     if (!requireForeground(active)) return@addListener
                     val camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group)
+                    active.realtimeSensorClock = runCatching {
+                        Camera2CameraInfo.from(camera.cameraInfo)
+                            .getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+                    }.getOrNull() == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
                     val state = camera.cameraInfo.cameraState
                     active.removeObservers = {
                         state.removeObservers(this)
@@ -366,6 +396,12 @@ class VisionActivity : ComponentActivity() {
         if (!canUseCamera() || !myObjects.isEnabled) return
         stopSession(IDLE)
         inspection.openLibrary()
+    }
+
+    private fun openSavedCaptures() {
+        if (!canUseCamera() || !savedCaptures.isEnabled) return
+        stopSession(IDLE)
+        inspection.openSavedCaptures()
     }
 
     private fun stopSession(message: String?) {
@@ -419,12 +455,19 @@ class VisionActivity : ComponentActivity() {
     private fun analyze(active: Session, image: ImageProxy) {
         try {
             val request = active.inspectRequest.get()
-            val (source, bitmap, age) = synchronized(active.proxyLock) {
+            val (source, bitmap, age, exposureNanos, batchAnalysis) = synchronized(active.proxyLock) {
                 active.dispatch.readFresh(image::close) { age ->
                     val began = SystemClock.elapsedRealtime()
                     if (active.analysisFailed || began < active.nextAnalysisAt) return@readFresh null
                     active.nextAnalysisAt = began + MIN_ANALYSIS_INTERVAL_MS
-                    Triple(active.transforms.getOutputTransform(image), active.pixels.read(image), age)
+                    // KEEP_ONLY_LATEST may hand off a cached pre-tap frame after the tap.
+                    // Reject an invalid stamp at receipt; it must not age into validity during inference.
+                    val exposureNanos = if (request is BatchRequest) {
+                        image.imageInfo.timestamp.takeIf { request.accepts(it) }
+                    } else null
+                    val batch = if (exposureNanos != null) batchAnalysis(image) else null
+                    AnalysisInput(active.transforms.getOutputTransform(image), active.pixels.read(image), age,
+                        exposureNanos, batch)
                 }
             } ?: return
             if (active.cancelled || !age.isFresh()) return
@@ -432,8 +475,8 @@ class VisionActivity : ComponentActivity() {
             if (active.cancelled || !age.isFresh()) return
             val detections = detector.detect(bitmap)
             if (active.cancelled || !age.isFresh()) return
-            if (request != null && active.inspectRequest.compareAndSet(request, null)) {
-                publishInspection(active, request, source, bitmap, detections, age)
+            if (request != null && request.accepts(exposureNanos) && active.inspectRequest.compareAndSet(request, null)) {
+                publishInspection(active, request, source, bitmap, detections, age, exposureNanos, batchAnalysis)
             }
             // A blocked UI must not accumulate pending renders.
             if (!active.renderPending.compareAndSet(false, true)) return
@@ -462,6 +505,26 @@ class VisionActivity : ComponentActivity() {
         updateControls()
     }
 
+    private fun requestBatch() {
+        val active = session ?: return
+        if (!canUseCamera() || !saveItems.isEnabled || inspection.isOpen || geometry() != active.geometry ||
+            previewView.previewStreamState.value != PreviewView.StreamState.STREAMING) return
+        if (!active.realtimeSensorClock) {
+            status.text = "Batch unavailable on this camera. Use Check center."
+            return
+        }
+        val preview = batchPreview() ?: run {
+            status.text = BATCH_PREVIEW_UNAVAILABLE
+            return
+        }
+        val request = BatchRequest(SystemClock.elapsedRealtimeNanos(), preview)
+        pendingInspect = request
+        active.inspectRequest.set(request)
+        status.text = "Checking items in view…"
+        main.postDelayed(captureTimeout, INSPECT_TIMEOUT_MS)
+        updateControls()
+    }
+
     private fun clearInspectCapture() {
         overlay.cancelTap()
         pendingInspect = null
@@ -472,8 +535,64 @@ class VisionActivity : ComponentActivity() {
         }
     }
 
-    private fun publishInspection(active: Session, request: InspectRequest, source: OutputTransform,
-        bitmap: Bitmap, detections: List<VisionDetection>, age: VisionFrameAge) {
+    private fun batchAnalysis(image: ImageProxy): VisionBatchAnalysis? {
+        val info = image.imageInfo
+        val transform = batchTransform(info.sensorToBufferTransformMatrix) ?: return null
+        val crop = image.cropRect
+        if (crop.left < 0 || crop.top < 0 || crop.right > image.width || crop.bottom > image.height ||
+            crop.isEmpty) return null
+        return VisionBatchAnalysis(transform, VisionBatchPixelBounds(crop.left, crop.top, crop.right, crop.bottom),
+            info.rotationDegrees)
+    }
+
+    private fun batchTransform(matrix: Matrix?): VisionBatchTransform? {
+        matrix ?: return null
+        // Copy the coefficients; keep no CameraX Matrix or ImageProxy beyond this call.
+        val values = FloatArray(9).also(matrix::getValues)
+        return VisionBatchTransform.read(DoubleArray(9) { values[it].toDouble() })
+    }
+
+    private fun batchRect(rect: Rect) = VisionBatchRect(rect.left.toDouble(), rect.top.toDouble(),
+        rect.right.toDouble(), rect.bottom.toDouble())
+
+    // Tap and publication both run on main. Transform is in local PreviewView coordinates.
+    private fun batchPreview(): BatchPreview? {
+        if (previewView.scaleType != PreviewView.ScaleType.FILL_CENTER || !previewView.matrix.isIdentity ||
+            previewView.scrollX != 0 || previewView.scrollY != 0) return null
+        val transform = batchTransform(previewView.sensorToViewTransform) ?: return null
+        val rect = Rect()
+        if (!previewView.isShown || !previewView.getLocalVisibleRect(rect) ||
+            !rect.intersect(0, 0, previewView.width, previewView.height)) return null
+        previewView.clipBounds?.let { if (!rect.intersect(it)) return null }
+
+        // COMPATIBLE uses a TextureView; cap the local visible rect to the real rendered surface.
+        // FILL_CENTER places the viewport crop over the view (no fit-mode letterbox).
+        val texture = previewView.getChildAt(0) as? TextureView ?: return null
+        if (previewView.childCount != 1 || !texture.isShown || !texture.isAvailable) return null
+        val surface = texture.surfaceTexture ?: return null
+        val textureRect = Rect(0, 0, texture.width, texture.height)
+        val correction = batchTransform(texture.getTransform(null)) ?: return null
+        val content = correction.map(batchRect(textureRect)) ?: return null
+        texture.clipBounds?.let { if (!textureRect.intersect(it)) return null }
+        val local = content.intersect(batchRect(textureRect)) ?: return null
+        val placement = batchTransform(texture.matrix) ?: return null
+        val rendered = placement.map(local)?.translate(texture.left, texture.top) ?: return null
+        val bounds = batchRect(rect).intersect(rendered) ?: return null
+        return BatchPreview(transform, bounds, surface, correction, placement)
+    }
+
+    private fun batchVisiblePixels(request: BatchRequest, analysis: VisionBatchAnalysis?, width: Int,
+        height: Int): VisionBatchPixelBounds? {
+        val current = batchPreview() ?: return null
+        if (current != request.preview) return null
+        // Do not use the shared ViewPort's normalized transform: preview and analysis round
+        // their crop rectangles independently. The sensor is the common coordinate space.
+        return analysis?.visiblePixels(current.sensorToView, current.bounds, width, height)
+    }
+
+    private fun publishInspection(active: Session, request: CaptureRequest, source: OutputTransform,
+        bitmap: Bitmap, detections: List<VisionDetection>, age: VisionFrameAge, exposureNanos: Long?,
+        batchAnalysis: VisionBatchAnalysis?) {
         val copy = try { bitmap.copy(Bitmap.Config.ARGB_8888, false) } catch (_: RuntimeException) { null }
             ?: return // The request timeout reports capture failure without stopping Fast detection.
         val capture = InspectCapture(copy)
@@ -488,7 +607,50 @@ class VisionActivity : ComponentActivity() {
         main.post {
             if (!active.frozen.compareAndSet(capture, null)) return@post
             if (pendingInspect !== request || !requireForeground(active) || !age.isFresh() ||
+                !request.accepts(exposureNanos) ||
                 geometry() != active.geometry || previewView.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+                copy.recycle()
+                return@post
+            }
+            val current = detections.mapNotNull {
+                VisionInspectCrop.clipped(it.left, it.top, it.right, it.bottom)?.let { crop ->
+                    VisionInspectBox(it.label, crop)
+                }
+            }
+            if (request is BatchRequest) {
+                val visible = batchVisiblePixels(request, batchAnalysis, copy.width, copy.height)
+                clearInspectCapture()
+                if (visible == null) {
+                    copy.recycle()
+                    status.text = BATCH_PREVIEW_UNAVAILABLE
+                } else {
+                    // Keep all current visible detections, including people beyond the review row cap.
+                    val visibleBoxes = current.mapNotNull {
+                        visible.rebase(it.crop, copy.width, copy.height)?.let { crop -> it.copy(crop = crop) }
+                    }
+                    if (visibleBoxes.isEmpty()) {
+                        copy.recycle()
+                        status.text = "No items detected in view. Aim at items and try again."
+                    } else {
+                        // Physically remove offscreen pixels before the review can resample any crop.
+                        val visibleBitmap = try {
+                            Bitmap.createBitmap(copy, visible.left, visible.top, visible.width, visible.height)
+                        } catch (_: RuntimeException) { null }
+                        if (visibleBitmap !== copy) copy.recycle()
+                        if (visibleBitmap == null || !request.accepts(exposureNanos)) {
+                            visibleBitmap?.recycle()
+                            status.text = "No fresh image. Tap Save items in view again."
+                        } else {
+                            // Ownership was claimed above; stopping the camera cannot recycle this bitmap.
+                            stopSession(IDLE)
+                            inspection.openBatchReview(visibleBitmap, visibleBoxes)
+                        }
+                    }
+                }
+                updateControls()
+                return@post
+            }
+            if (request !is InspectRequest) {
                 copy.recycle()
                 return@post
             }
@@ -504,11 +666,6 @@ class VisionActivity : ComponentActivity() {
                 transform.mapRect(rect)
                 return VisionInspectCrop.clipped(rect.left / copy.width, rect.top / copy.height,
                     rect.right / copy.width, rect.bottom / copy.height)
-            }
-            val current = detections.mapNotNull {
-                VisionInspectCrop.clipped(it.left, it.top, it.right, it.bottom)?.let { crop ->
-                    VisionInspectBox(it.label, crop)
-                }
             }
             val tapped = request.tapped
             val mappedHit = tapped?.let { hit -> mapped(hit.crop)?.let { hit.copy(crop = it) } }
@@ -612,7 +769,9 @@ class VisionActivity : ComponentActivity() {
         stop.isEnabled = available && session != null
         inspect.isEnabled = available && !inspection.isBusy && pendingInspect == null && session != null &&
             previewView.previewStreamState.value == PreviewView.StreamState.STREAMING
+        saveItems.isEnabled = inspect.isEnabled
         myObjects.isEnabled = available && !inspection.isBusy && pendingInspect == null
+        savedCaptures.isEnabled = myObjects.isEnabled
         inspectBack.isEnabled = inspection.isOpen || pendingInspect != null
         overlay.invalidate()
     }
@@ -754,7 +913,7 @@ class VisionActivity : ComponentActivity() {
         // KEEP_ONLY_LATEST bounds camera delivery; no second proxy or callback queue.
         val dispatch = VisionAnalysisDispatch(executor, SystemClock::elapsedRealtime, MAX_BOX_AGE_MS) { cancelled }
         val renderPending = AtomicBoolean()
-        val inspectRequest = AtomicReference<InspectRequest?>()
+        val inspectRequest = AtomicReference<CaptureRequest?>()
         val frozen = AtomicReference<InspectCapture?>()
         val pixels = VisionCameraPixels()
         val transforms = ImageProxyTransformFactory().apply {
@@ -764,6 +923,7 @@ class VisionActivity : ComponentActivity() {
         var detector: VisionDetector? = null // Worker-only, including disposal.
         var analysisFailed = false // Worker-only; report failure at most once.
         var nextAnalysisAt = 0L
+        var realtimeSensorClock = false // Main-thread only; set from the actual bound camera.
         var provider: ProcessCameraProvider? = null
         var preview: Preview? = null
         var analysis: ImageAnalysis? = null
@@ -772,11 +932,25 @@ class VisionActivity : ComponentActivity() {
 
     internal class InspectionState : ViewModel() {
         val writeNotice = VisionInspectWriteNotice()
+        val captureWriteNotice = VisionInspectWriteNotice()
     }
 
+    private sealed interface CaptureRequest {
+        fun accepts(exposureNanos: Long?) = true
+    }
     private class InspectRequest(val x: Float, val y: Float, val tapped: VisionInspectBox? = null,
-        val visiblePeople: List<VisionInspectCrop> = emptyList())
+        val visiblePeople: List<VisionInspectCrop> = emptyList()) : CaptureRequest
+    private class BatchRequest(private val requestedAt: Long, val preview: BatchPreview) : CaptureRequest {
+        override fun accepts(exposureNanos: Long?) = visionBatchExposureIsFresh(requestedAt, exposureNanos,
+            SystemClock.elapsedRealtimeNanos(), MAX_BOX_AGE_MS * 1_000_000L, INSPECT_TIMEOUT_MS * 1_000_000L)
+    }
+    private data class BatchPreview(val sensorToView: VisionBatchTransform, val bounds: VisionBatchRect,
+        val surface: SurfaceTexture, val textureCorrection: VisionBatchTransform,
+        val texturePlacement: VisionBatchTransform)
     private class InspectCapture(val bitmap: Bitmap)
+    @OptIn(markerClass = [TransformExperimental::class])
+    private data class AnalysisInput(val source: OutputTransform, val bitmap: Bitmap, val age: VisionFrameAge,
+        val exposureNanos: Long?, val batchAnalysis: VisionBatchAnalysis?)
     private data class Geometry(val width: Int, val height: Int, val displayId: Int, val rotation: Int)
     private data class Box(val rect: RectF, val label: String)
     @OptIn(markerClass = [TransformExperimental::class])
@@ -801,6 +975,7 @@ class VisionActivity : ComponentActivity() {
         const val MIN_ANALYSIS_INTERVAL_MS = 100L
         const val MAX_BOX_AGE_MS = 750L
         const val INSPECT_TIMEOUT_MS = 1_500L
+        const val BATCH_PREVIEW_UNAVAILABLE = "Preview not ready for batch. Try again or use Check center."
         const val IDLE = "Camera off. Tap Start when ready."
         const val LIVE = "Camera on · tap an object to detect"
         const val RESIZED = "Preview changed. Tap Start to reopen the camera."

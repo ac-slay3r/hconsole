@@ -62,7 +62,8 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         activity = (VISION / 'VisionActivity.kt').read_text(encoding='utf-8')
         self.assertTrue('ViewModelProvider(this)[InspectionState::class.java]' in activity,
                         'The warning needs to outlive the old Activity UI')
-        self.assertRegex(activity, r'VisionInspectUi\(this, host, root, ::canUseCamera, inspectionState\.writeNotice,\s*onScanAgain = ::startFromUser\)')
+        self.assertRegex(activity, r'VisionInspectUi\(this, host, root, ::canUseCamera, inspectionState\.writeNotice,\s*'
+                         r'captureWriteNotice = inspectionState\.captureWriteNotice,\s*onScanAgain = ::startFromUser\)')
         self.assertNotIn('checkAfterInterruptedWrite', self.ui)
         library = self.section('openLibrary')
         self.assertLess(library.index('writeNotice.needsReadback'), library.index('library.entries()'))
@@ -129,6 +130,19 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         self.assertIn('else -> fallback', message)
         for page in ('matchCrop', 'submit', 'openLibrary', 'edit', 'confirmDelete', 'confirmReset'):
             self.assertIn('storeMessage(outcome.exceptionOrNull()', self.section(page))
+
+    def test_failed_claimed_reset_can_retry_against_the_fresh_confirmed_snapshot(self):
+        # A failed claimed reset may leave only the unreadable snapshot, so the normal
+        # successful list readback cannot be acknowledged before that exact file is reset.
+        self.assertIn('if (entries != null && warning != null)', self.section('openLibrary'))
+        reset = self.section('confirmReset')
+        self.assertIn('resetConfirmation = confirmation', reset)
+        self.assertIn('library.reset(lease = lease, confirmation = confirmation)', reset)
+        self.assertIn('if (outcome.isSuccess) openLibrary()', reset)
+        guard = self.section('runWrite')
+        self.assertIn('resetConfirmation: VisionObjectLibrary.ResetConfirmation? = null', guard)
+        self.assertIn('resetConfirmation == null && showReadbackBeforeSaving()', guard)
+        self.assertEqual(self.ui.count('resetConfirmation = confirmation'), 1)
 
     def test_only_corrupt_or_unrecognized_library_offers_reset_and_confirmation_defaults_to_preserve(self):
         library = self.section('openLibrary')

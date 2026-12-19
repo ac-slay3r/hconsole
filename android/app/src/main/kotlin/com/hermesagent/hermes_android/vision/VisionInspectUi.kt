@@ -11,6 +11,8 @@ import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.text.InputFilter
 import android.text.InputType
 import android.view.View
@@ -19,6 +21,7 @@ import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -27,6 +30,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.Executors
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -39,6 +43,7 @@ internal class VisionInspectUi(
     private val cameraLayer: View,
     private val foreground: () -> Boolean,
     private val writeNotice: VisionInspectWriteNotice,
+    private val captureWriteNotice: VisionInspectWriteNotice,
     private val onScanAgain: (() -> Unit) -> Unit,
     private val controlsChanged: () -> Unit,
 ) : AutoCloseable {
@@ -47,6 +52,7 @@ internal class VisionInspectUi(
     // Library access also works without a camera session. At most one job may be outstanding.
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "VisionObjectInspection") }
     private val library by lazy { VisionObjectLibrary(context) }
+    private val captureStore by lazy { VisionCaptureStore(context) }
     @Volatile private var generation = 0L
     private var panel: View? = null
     private var backAction: () -> Unit = ::dismiss
@@ -54,6 +60,7 @@ internal class VisionInspectUi(
     private var review: Review? = null
     private var scanAgainButton: Button? = null
     private var scanAgainReady = false
+    private var hideScanUntilReady = false
     private val thumbnails = mutableListOf<ImageView>()
     var isBusy = false
         private set
@@ -75,7 +82,13 @@ internal class VisionInspectUi(
     }
 
     private class Reference(val crop: VisionInspectCrop, val vector: FloatArray, val entries: List<VisionObjectEntry>)
-    private class PageWrite(val lease: VisionObjectWriteLease, val status: TextView)
+    private class PageWrite(
+        val lease: VisionObjectWriteLease,
+        val status: TextView,
+        val notice: VisionInspectWriteNotice,
+    )
+
+    private class BatchItem(val label: String, val person: Boolean, val overlapsPerson: Boolean, val bitmap: Bitmap)
 
     fun openReview(bitmap: Bitmap, crop: VisionInspectCrop, personRegions: List<VisionInspectCrop>, detectedLabel: String?) {
         if (!foreground() || isOpen || isBusy) {
@@ -121,6 +134,7 @@ internal class VisionInspectUi(
     fun setScanAgainReady(ready: Boolean) {
         scanAgainReady = ready
         scanAgainButton?.isEnabled = ready
+        if (hideScanUntilReady) scanAgainButton?.visibility = if (ready) View.VISIBLE else View.GONE
     }
 
     private fun scanAgain() {
@@ -366,6 +380,289 @@ internal class VisionInspectUi(
         }
     }
 
+    /** Takes ownership of one upright frozen frame; only the bounded crops outlive preparation. */
+    fun openBatchReview(bitmap: Bitmap, detections: List<VisionInspectBox>) {
+        if (!foreground() || isOpen || isBusy) {
+            bitmap.recycle()
+            return
+        }
+        val selectedFrameBoxes = detections.take(VISION_MAX_DETECTIONS)
+        val personRegions = detections.filter { it.label.equals("Person", ignoreCase = true) }.map { it.crop }
+        val page = page("Review captures")
+        val result = status(page, "Preparing crops from this frame…")
+        button(page, "Close", ::back)
+        run(task = { valid ->
+            val items = mutableListOf<BatchItem>()
+            var people = 0
+            var objects = 0
+            try {
+                for (box in selectedFrameBoxes) {
+                    if (!valid()) break
+                    val effectiveCrop = box.crop.forReview()
+                    val person = box.label.equals("Person", ignoreCase = true)
+                    val overlapsPerson = !person && CropImage.overlapsPerson(bitmap, effectiveCrop, personRegions)
+                    val crop = CropImage.copyCrop(bitmap, effectiveCrop) ?: continue
+                    val name = if (person) "Person ${++people}" else "${box.label.ifBlank { "Object" }} ${++objects}"
+                    items.add(BatchItem(name, person, overlapsPerson, crop))
+                }
+                items
+            } catch (error: Throwable) {
+                items.forEach { it.bitmap.recycle() }
+                throw error
+            } finally {
+                bitmap.recycle()
+            }
+        }, discard = { items -> items.forEach { it.bitmap.recycle() } }) { outcome ->
+            val items = outcome.getOrNull()
+            if (items.isNullOrEmpty()) {
+                result.text = if (items == null) "Could not prepare the crops." else "No crops to review in this frame."
+                addBatchScanAgain(page)
+            } else showBatchReview(items)
+        }
+    }
+
+    private fun showBatchReview(items: List<BatchItem>) {
+        val page = page("Review captures")
+        page.isFocusableInTouchMode = true
+        page.requestFocus()
+        page.addView(label("Select crops to keep on this device. Detected people and crops that overlap them start unselected."))
+        val result = status(page, "")
+        val save = button(page, "")
+        val includePeople = if (items.any { it.person }) checkBox(page, "Include all people") else null
+        val rows = items.map { item ->
+            val row = LinearLayout(activityContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, dp(8))
+            }
+            page.addView(row, LinearLayout.LayoutParams(-1, -2))
+            row.addView(ImageView(activityContext).apply {
+                contentDescription = "Crop of ${item.label}"
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(item.bitmap)
+                thumbnails.add(this)
+            }, LinearLayout.LayoutParams(dp(80), dp(80)))
+            val choices = LinearLayout(activityContext).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(8), 0, 0, 0)
+            }
+            row.addView(choices, LinearLayout.LayoutParams(0, -2, 1f))
+            val choice = if (item.overlapsPerson) "Include ${item.label}\nOverlaps a detected person"
+                else "Include ${item.label}"
+            val check = checkBox(choices, choice).apply { isChecked = !item.person && !item.overlapsPerson }
+            val name = if (item.person) null else field(choices, "Label for ${item.label}", item.label, MAX_CAPTURE_LABEL)
+                .apply { setSingleLine(true) }
+            Triple(item, check, name)
+        }
+        fun sync(busy: Boolean) {
+            val count = rows.count { it.second.isChecked }
+            save.text = "Save selected ($count)"
+            save.isEnabled = !busy && count > 0
+            includePeople?.apply {
+                isChecked = rows.filter { it.first.person }.all { it.second.isChecked }
+                isEnabled = !busy
+            }
+            rows.forEach { (_, check, name) ->
+                check.isEnabled = !busy
+                name?.isEnabled = !busy && check.isChecked
+            }
+        }
+        rows.forEach { (_, check) -> check.setOnClickListener { sync(isBusy) } }
+        includePeople?.let { group ->
+            group.setOnClickListener {
+                rows.filter { it.first.person }.forEach { it.second.isChecked = group.isChecked }
+                sync(isBusy)
+            }
+        }
+        save.setOnClickListener {
+            if (!foreground() || isBusy) return@setOnClickListener
+            val selected = rows.filter { it.second.isChecked }.map { (item, _, name) ->
+                val label = name?.text?.toString()?.trim()?.ifBlank { item.label } ?: item.label
+                label to item.bitmap
+            }
+            saveBatch(selected, result, ::sync)
+        }
+        sync(false)
+        button(page, "Close", ::back)
+    }
+
+    private fun saveBatch(selected: List<Pair<String, Bitmap>>, result: TextView, setBusy: (Boolean) -> Unit) {
+        if (!foreground() || isBusy || selected.isEmpty()) return
+        if (captureWriteNotice.needsReadback) {
+            openSavedCaptures()
+            return
+        }
+        setBusy(true)
+        runWrite(result, "Saving selected crops…", notice = captureWriteNotice, task = { lease ->
+            // The worker holds only the selected immutable bitmaps, not the frame or the form.
+            val drafts = selected.map { (name, crop) ->
+                check(lease.isActive())
+                VisionCaptureDraft(name, encodeJpeg(crop))
+            }
+            val saved = captureStore.save(drafts, lease)
+            val readback = captureStore.gallery()
+            val byId = readback.entries.associateBy { it.id }
+            check(saved.size == drafts.size && saved.all { byId[it.id] == it })
+            check(readback.pendingToken != null)
+            saved.size to readback
+        }) { outcome ->
+            val saved = outcome.getOrNull()
+            val error = outcome.exceptionOrNull()
+            if (saved != null) showBatchResult(saved.first, saved.second)
+            else if (error is VisionCapturePendingReadbackException) openSavedCaptures()
+            else {
+                result.text = captureWriteError(error, "Could not save the selected crops.")
+                setBusy(false)
+            }
+        }
+    }
+
+    private fun showBatchResult(count: Int, readback: VisionCaptureGallery) {
+        val message = if (count == 1) "Saved 1 capture on this device." else "Saved $count captures on this device."
+        showCaptureGallery(message, verified = readback, savedBatch = true)
+    }
+
+    private fun addBatchScanAgain(page: LinearLayout) {
+        hideScanUntilReady = true
+        scanAgainButton = button(page, "Scan again", ::scanAgain)
+        setScanAgainReady(scanAgainReady)
+    }
+
+    fun openSavedCaptures() = showCaptureGallery()
+
+    private fun showCaptureGallery(
+        message: String? = null,
+        verified: VisionCaptureGallery? = null,
+        savedBatch: Boolean = false,
+    ) {
+        if (!foreground() || isBusy) return
+        val page = page(if (savedBatch) "Captures saved" else "Saved captures")
+        page.addView(label("Crops you chose to keep on this device. These are separate from My Objects."))
+        if (message != null) status(page, message)
+        val result = status(page, "Loading saved captures…")
+        val notices = LinearLayout(activityContext).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(notices)
+        if (savedBatch) addBatchScanAgain(page)
+        val rows = LinearLayout(activityContext).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(rows)
+        button(page, "Close", ::back)
+        fun showReadback(readback: VisionCaptureGallery) {
+            result.text = if (readback.entries.isEmpty()) "No saved captures yet." else "Choose a capture to view it."
+            readback.entries.forEach { entry -> button(rows, entry.label) { showSavedCapture(entry) } }
+            val token = readback.pendingToken
+            if (token != null || captureWriteNotice.needsReadback) {
+                val notice = if (verified != null) "Acknowledge this result before making another capture change."
+                    else "A previous capture change may have finished. Review these captures before acknowledging."
+                addCaptureAcknowledgement(notices, token, notice)
+            }
+        }
+        if (verified != null) showReadback(verified)
+        else run(task = { captureStore.gallery() }) { outcome ->
+            val readback = outcome.getOrNull()
+            if (readback != null) showReadback(readback)
+            else {
+                result.text = "Could not load saved captures. Reopen Saved captures to check before trying again."
+            }
+        }
+    }
+
+    private fun addCaptureAcknowledgement(page: LinearLayout, token: String?, message: String) {
+        val notice = status(page, message)
+        val acknowledge = button(page, "Acknowledge change")
+        acknowledge.setOnClickListener {
+            if (!foreground() || isBusy) return@setOnClickListener
+            acknowledge.isEnabled = false
+            run(task = { token == null || captureStore.acknowledgeReadback(token) }) { outcome ->
+                if (outcome.getOrNull() == true) {
+                    captureWriteNotice.acknowledgeReadback()
+                    notice.text = "Change acknowledged."
+                    page.removeView(acknowledge)
+                } else if (outcome.isSuccess) {
+                    showCaptureGallery("Saved captures changed. Review the current list before trying again.")
+                } else {
+                    notice.text = "Could not acknowledge the change. Try again or reopen Saved captures."
+                    acknowledge.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun showSavedCapture(entry: VisionCaptureEntry) {
+        if (!foreground() || isBusy) return
+        val page = page(entry.label, ::backToCaptures)
+        val result = status(page, "Loading crop…")
+        val preview = ImageView(activityContext).apply {
+            contentDescription = "Saved crop: ${entry.label}"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+        page.addView(preview, LinearLayout.LayoutParams(-1, dp(240)))
+        button(page, "Delete capture") { if (!isBusy) confirmCaptureDelete(entry) }
+        button(page, "Back to Saved captures", ::back)
+        run(task = { valid ->
+            if (valid()) captureStore.crop(entry.id)?.let(::decodeCropJpeg) else null
+        }, discard = { it?.recycle() }) { outcome ->
+            val crop = outcome.getOrNull()
+            if (crop == null) result.text = "Could not load this capture."
+            else {
+                result.visibility = View.GONE
+                preview.setImageBitmap(crop)
+                thumbnails.add(preview)
+                preview.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun confirmCaptureDelete(entry: VisionCaptureEntry) {
+        if (captureWriteNotice.needsReadback) {
+            openSavedCaptures()
+            return
+        }
+        val page = page("Delete saved capture?") { if (isBusy) dismiss() else showSavedCapture(entry) }
+        page.addView(label("Permanently delete ${entry.label} from this device?"))
+        val result = status(page, "")
+        button(page, "Delete permanently") {
+            if (captureWriteNotice.needsReadback) {
+                openSavedCaptures()
+                return@button
+            }
+            runWrite(result, "Deleting capture…", notice = captureWriteNotice, task = { lease ->
+                if (!captureStore.delete(entry.id, lease)) return@runWrite null
+                val readback = captureStore.gallery()
+                check(readback.pendingToken != null && readback.entries.none { it.id == entry.id })
+                readback
+            }) { outcome ->
+                val readback = outcome.getOrNull()
+                val error = outcome.exceptionOrNull()
+                if (readback != null) showCaptureGallery("Capture deleted.", verified = readback)
+                else if (error is VisionCapturePendingReadbackException) openSavedCaptures()
+                else result.text = captureWriteError(error, "Could not delete this capture.", deleting = true)
+            }
+        }
+        button(page, "Cancel", ::back)
+    }
+
+    private fun backToCaptures() {
+        if (isBusy) dismiss() else openSavedCaptures()
+    }
+
+    private fun captureWriteError(error: Throwable?, fallback: String, deleting: Boolean = false): String {
+        // Android may expose ENOSPC as a cause or flatten it into a Java I/O error.
+        if (deleting && generateSequence(error) { it.cause }.take(8).any {
+                (it is ErrnoException && it.errno == OsConstants.ENOSPC) ||
+                    (it is IOException && (it.message?.contains("ENOSPC", ignoreCase = true) == true ||
+                        it.message?.contains("no space left on device", ignoreCase = true) == true ||
+                        it.message?.contains("disk quota exceeded", ignoreCase = true) == true))
+            }) return if (captureWriteNotice.needsReadback) {
+            "Could not verify the deletion. Free some device storage and check Saved captures before trying again."
+        } else "Could not delete this capture. Free some device storage and try again."
+        if (captureWriteNotice.needsReadback) return "Could not verify the change. Check Saved captures before trying again."
+        return when ((error as? VisionObjectStoreException)?.kind) {
+            VisionObjectFailure.OBJECT_LIMIT, VisionObjectFailure.STORAGE_LIMIT ->
+                "Saved captures is full. Delete a saved capture or select fewer crops and try again."
+            else -> fallback
+        }
+    }
+
     fun openLibrary() {
         if (!foreground() || isBusy) return
         val page = page("My Objects")
@@ -483,7 +780,7 @@ internal class VisionInspectUi(
         val result = status(page, "")
         button(page, "Keep saved data", ::back)
         button(page, "Reset permanently") {
-            runWrite(result, "Resetting My Objects…", task = { lease ->
+            runWrite(result, "Resetting My Objects…", resetConfirmation = confirmation, task = { lease ->
                 library.reset(lease = lease, confirmation = confirmation)
             }) { outcome ->
                 if (outcome.isSuccess) openLibrary()
@@ -511,21 +808,29 @@ internal class VisionInspectUi(
     private fun retirePageWrite() {
         val write = pageWrite ?: return
         pageWrite = null
-        writeNotice.retire(write.lease)
+        if (write.notice === captureWriteNotice) captureWriteNotice.retire(write.lease)
+        else writeNotice.retire(write.lease)
     }
 
     private fun <T> runWrite(
         status: TextView,
         pending: String,
+        notice: VisionInspectWriteNotice = writeNotice,
+        resetConfirmation: VisionObjectLibrary.ResetConfirmation? = null,
         task: (VisionObjectWriteLease) -> T,
         done: (Result<T>) -> Unit,
     ) {
         if (isBusy || !foreground() || !isOpen) return
+        // An unreadable list cannot be acknowledged. Only the reset bound to that exact
+        // confirmed snapshot may proceed; it does not acknowledge the previous notice.
+        if (notice === writeNotice && resetConfirmation == null && showReadbackBeforeSaving()) return
         val lease = VisionObjectWriteLease()
-        pageWrite = PageWrite(lease, status)
+        pageWrite = PageWrite(lease, status, notice)
         status.text = pending
         run(task = { task(lease) }) { result ->
             pageWrite = null
+            // A capture commit can succeed even when its readback fails.
+            if (notice === captureWriteNotice && result.isFailure) notice.retire(lease)
             done(result)
         }
     }
@@ -584,6 +889,7 @@ internal class VisionInspectUi(
 
     private fun removePanel() {
         scanAgainButton = null
+        hideScanUntilReady = false
         thumbnails.forEach { it.setImageDrawable(null) }
         thumbnails.clear()
         panel?.let {
@@ -611,6 +917,13 @@ internal class VisionInspectUi(
         text = value
         minHeight = dp(48)
         if (action != null) setOnClickListener { if (foreground()) action() }
+        page.addView(this)
+    }
+
+    private fun checkBox(page: LinearLayout, value: String) = CheckBox(activityContext).apply {
+        text = value
+        setTextColor(Color.WHITE)
+        minHeight = dp(48)
         page.addView(this)
     }
     private fun field(page: LinearLayout, title: String, value: String, maximum: Int, multiline: Boolean = false) =
@@ -673,31 +986,49 @@ internal class VisionInspectUi(
             }
         }
 
-        private fun cropBounds(bitmap: Bitmap, crop: VisionInspectCrop, bounds: Rect): Boolean {
-            val left = floor(crop.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
-            val top = floor(crop.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
-            val right = ceil(crop.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
-            val bottom = ceil(crop.bottom * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
-            bounds.set(left, top, right, bottom)
-            return bounds.width() != bitmap.width || bounds.height() != bitmap.height
-        }
-
         fun copyCrop(crop: VisionInspectCrop): Bitmap? {
             val bitmap = frame ?: return null
-            val bounds = Rect()
-            if (!cropBounds(bitmap, crop, bounds)) return null
-            val w = bounds.width()
-            val h = bounds.height()
-            val scale = (MAX_SAVED_CROP_EDGE.toFloat() / maxOf(w, h)).coerceAtMost(1f)
-            val width = (w * scale).roundToInt().coerceIn(1, MAX_SAVED_CROP_EDGE)
-            val height = (h * scale).roundToInt().coerceIn(1, MAX_SAVED_CROP_EDGE)
-            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-                Canvas(it).drawBitmap(bitmap, bounds, Rect(0, 0, width, height), imagePaint)
+            return copyCrop(bitmap, crop, imagePaint)
+        }
+
+        companion object {
+            private fun cropBounds(bitmap: Bitmap, crop: VisionInspectCrop, bounds: Rect): Boolean {
+                val left = floor(crop.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+                val top = floor(crop.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+                val right = ceil(crop.right * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
+                val bottom = ceil(crop.bottom * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
+                bounds.set(left, top, right, bottom)
+                return bounds.width() != bitmap.width || bounds.height() != bitmap.height
+            }
+
+            fun overlapsPerson(bitmap: Bitmap, crop: VisionInspectCrop, people: List<VisionInspectCrop>): Boolean {
+                val bounds = Rect()
+                // Compare the same rounded source pixels shown in review and sent to JPEG.
+                if (!cropBounds(bitmap, crop, bounds)) return false
+                return people.any {
+                    bounds.left < it.right * bitmap.width && bounds.right > it.left * bitmap.width &&
+                        bounds.top < it.bottom * bitmap.height && bounds.bottom > it.top * bitmap.height
+                }
+            }
+
+            fun copyCrop(bitmap: Bitmap, crop: VisionInspectCrop, paint: Paint = Paint(Paint.FILTER_BITMAP_FLAG)): Bitmap? {
+                val bounds = Rect()
+                if (!cropBounds(bitmap, crop, bounds)) return null
+                val w = bounds.width()
+                val h = bounds.height()
+                val scale = (MAX_SAVED_CROP_EDGE.toFloat() / maxOf(w, h)).coerceAtMost(1f)
+                val width = (w * scale).roundToInt().coerceIn(1, MAX_SAVED_CROP_EDGE)
+                val height = (h * scale).roundToInt().coerceIn(1, MAX_SAVED_CROP_EDGE)
+                return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                    Canvas(it).drawBitmap(bitmap, bounds, Rect(0, 0, width, height), paint)
+                }
             }
         }
     }
 
-    private fun encodeCropJpeg(bitmap: Bitmap): ByteArray {
+    private fun encodeCropJpeg(bitmap: Bitmap): ByteArray = encodeJpeg(bitmap)
+
+    private fun encodeJpeg(bitmap: Bitmap): ByteArray {
         return ByteArrayOutputStream().use { output ->
             check(bitmap.compress(Bitmap.CompressFormat.JPEG, 80, output))
             check(output.size() in 1..MAX_SAVED_CROP_BYTES)
@@ -718,6 +1049,7 @@ internal class VisionInspectUi(
         const val MAX_SAVED_CROP_EDGE = 256
         const val MAX_SAVED_CROP_BYTES = 64 * 1024
         const val MAX_SAVED_VIEWS = 8
+        const val MAX_CAPTURE_LABEL = 80
         const val CHECKING = "Checking the selected area on device…"
         const val PERSON_BLOCKED = "Person detected. People cannot be matched or saved. Adjust the crop around an object."
     }
