@@ -5,11 +5,12 @@ import test_vision_camera as camera
 
 
 class VisionTapCameraUiTest(unittest.TestCase):
-    def test_touch_reads_drawn_boxes_not_the_queued_frame(self):
+    def test_live_overlay_draws_boxes_but_tap_cannot_use_them_as_frozen_identity(self):
         activity = camera.VisionCameraContract().source('VisionActivity.kt')
-        self.assertIn('boxes.visible(width, height)', activity,
-                      'hit testing must not consult queued boxes before onDraw')
-        draw = activity.split('override fun onDraw(', 1)[1].split('private class Session(', 1)[0]
+        touch = activity.split('override fun onTouchEvent(', 1)[1].split('override fun ', 1)[0]
+        self.assertNotIn('boxes.', touch)
+        self.assertNotIn('visionInspectHit(', touch)
+        draw = activity.split('private inner class BoxOverlay', 1)[1].split('override fun onDraw(', 1)[1]
         self.assertLess(draw.index('boxes.draw('), draw.index('canvas.drawRect(rect, outline)'))
         expire = activity.split('private val expireFrame', 1)[1].split('private val displayListener', 1)[0]
         self.assertIn('overlay.show(emptyList())', expire)
@@ -36,30 +37,28 @@ class VisionTapCameraUiTest(unittest.TestCase):
         self.assertIn('onScanAgain(::dismiss)', scan)
         self.assertNotIn('dismiss()', scan)
 
-    def test_frozen_detection_supplies_review_crop_and_label(self):
-        activity = camera.VisionCameraContract().source('VisionActivity.kt')
-        publish = activity.split('private fun publishInspection(', 1)[1].split('private fun render(', 1)[0]
-        self.assertIn('transform.mapPoints(tap)', publish)
-        self.assertIn('visionInspectSelect(', publish)
-        self.assertIn('request.visiblePeople.mapNotNull(::mapped)', publish)
-        self.assertIn('current.filter { it.label == "Person" }', publish)
-        review = 'inspection.openReview(copy, crop, people, detectedLabel)'
-        self.assertLess(publish.index('stopSession(IDLE)'), publish.index(review))
-        self.assertIn('onScanAgain = ::startFromUser', activity)
-
     def test_preview_explains_tap_and_offers_check_center_without_boxes(self):
         activity = camera.VisionCameraContract().source('VisionActivity.kt')
-        self.assertIn('Tap an object in the preview', activity)
+        self.assertIn('Tap the preview', activity)
         self.assertIn('text = "Check center"', activity)
-        self.assertIn('requestInspect(this@VisionActivity.overlay.centerRequest())', activity)
+        self.assertIn('capturePreview(this@VisionActivity.overlay.centerRequest())', activity)
         center = activity.split('fun centerRequest()', 1)[1].split('private fun ', 1)[0]
-        self.assertIn('InspectRequest(0.5f, 0.5f,', center)
-        self.assertIn('visiblePeople', center)
+        self.assertIn('VisionPreviewTap(width / 2f, height / 2f)', center)
         controls = activity.split('private fun updateControls()', 1)[1].split('private fun ', 1)[0]
         self.assertNotIn('latest', controls)
         self.assertNotIn('boxes', controls)
-        draw = activity.split('override fun onDraw(', 1)[1].split('private class Session(', 1)[0]
+        draw = activity.split('private inner class BoxOverlay', 1)[1].split('override fun onDraw(', 1)[1]
         self.assertLess(draw.index('canvas.drawCircle('), draw.index('latest?.age?.isFresh()'))
+
+    def test_overlay_refresh_between_touch_down_and_up_cannot_retarget_the_manual_focus(self):
+        activity = camera.VisionCameraContract().source('VisionActivity.kt')
+        touch = activity.split('override fun onTouchEvent(', 1)[1].split('override fun ', 1)[0]
+        down, up = touch.split('ACTION_UP', 1)
+        self.assertIn('tap = VisionPreviewTap(event.x, event.y)', down)
+        self.assertIn('capturePreview(request)', up)
+        self.assertNotIn('VisionPreviewTap(', up)
+        stop = activity.split('private fun stopSession(', 1)[1].split('private fun ', 1)[0]
+        self.assertIn('overlay.cancelTap()', stop)
 
     def test_drag_cancel_or_second_finger_does_not_capture(self):
         activity = camera.VisionCameraContract().source('VisionActivity.kt')
@@ -69,4 +68,4 @@ class VisionTapCameraUiTest(unittest.TestCase):
         move, _, up = touch.partition('MotionEvent.ACTION_UP ->')
         self.assertIn('if (!staysWithinTapSlop(event, request)) cancelTap()', move)
         self.assertIn('MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> cancelTap()', touch)
-        self.assertLess(up.index('staysWithinTapSlop(event, request)'), up.index('requestInspect(request)'))
+        self.assertLess(up.index('staysWithinTapSlop(event, request)'), up.index('capturePreview(request)'))

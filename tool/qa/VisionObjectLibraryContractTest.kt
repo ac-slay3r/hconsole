@@ -110,7 +110,8 @@ private fun appendDoesNotUndoAnEdit() = fixture { directory, library ->
     val stale = library.saveFixture("Old name", "Old notes", reference)
     val updated = libraryAt(directory).edit(stale.id, "New name", "New notes")
     val append = library.saveFixture(stale.name, stale.notes, reference, stale.id)
-    check(append == updated.copy(referenceCount = 2))
+    check(append.copy(rowFingerprint = null) == updated.copy(referenceCount = 2, rowFingerprint = null))
+    check(append.rowFingerprint != updated.rowFingerprint)
 }
 
 private fun productionDimensions() = fixture { directory, _ ->
@@ -137,6 +138,47 @@ private fun ambiguityAndDuplicateNames() = fixture { _, library ->
     check(library.match(floatArrayOf(0.60f, 0.48f, 0.64f)) == null)
     check(library.delete(similar.id))
     check(library.match(floatArrayOf(1f, 0f, 0f))?.id == first.id)
+}
+
+private fun staleObjectConfirmationCannotRemoveAppendedReference() = fixture { directory, library ->
+    val saved = library.saveFixture("Cup", "Original", floatArrayOf(1f, 0f))
+    val expected = library.entries().single()
+    check(expected == saved)
+    val reopened = libraryAt(directory)
+    reopened.saveFixture("Ignored", "Ignored", floatArrayOf(0f, 1f), saved.id)
+    val bytes = Files.readAllBytes(directory.committed())
+    val staleLease = VisionObjectWriteLease()
+    check(!library.deleteIfUnchanged(expected, staleLease)) { "Stale confirmation removed a newly appended reference" }
+    check(staleLease.revoke())
+    check(Files.readAllBytes(directory.committed()).contentEquals(bytes))
+    check(library.crops(saved.id).size == 2)
+    val fresh = reopened.entries().single()
+    check(fresh.id == saved.id && fresh.referenceCount == 2)
+    val noTokenLease = VisionObjectWriteLease()
+    check(!library.deleteIfUnchanged(fresh.copy(rowFingerprint = null), noTokenLease) && noTokenLease.revoke())
+    check(library.deleteIfUnchanged(fresh, VisionObjectWriteLease()))
+    check(reopened.entries().isEmpty())
+    val absentLease = VisionObjectWriteLease()
+    check(!library.deleteIfUnchanged(fresh, absentLease) && absentLease.revoke())
+}
+
+private fun objectConfirmationIncludesReferencePayload() = fixture { directory, library ->
+    library.saveFixture("Cup", "Original", floatArrayOf(1f, 0f))
+    val expected = library.entries().single()
+    val file = directory.committed()
+    val replacement = Files.readAllBytes(file).also {
+        val footer = it.size - Int.SIZE_BYTES
+        val data = ByteBuffer.wrap(it)
+        // Replace a normalized vector without changing any UUID, metadata, or reference count.
+        data.putFloat(footer - 2 * Float.SIZE_BYTES, 0f).putFloat(footer - Float.SIZE_BYTES, 1f)
+        data.putInt(footer, CRC32().apply { update(it, 0, footer) }.value.toInt())
+    }
+    Files.write(file, replacement)
+    val lease = VisionObjectWriteLease()
+    check(!library.deleteIfUnchanged(expected, lease)) { "Confirmation ignored replaced reference payload" }
+    check(lease.revoke())
+    check(Files.readAllBytes(file).contentEquals(replacement))
+    check(library.deleteIfUnchanged(library.entries().single(), VisionObjectWriteLease()))
 }
 
 private fun dimensionAndModelMismatch() = fixture { directory, library ->
@@ -345,7 +387,10 @@ private fun objectAndViewCaps() = fixture { _, library ->
         library.saveFixture(saved.name, saved.notes, reference, saved.id)
     }
     failsWith(VisionObjectFailure.VIEW_LIMIT) { library.saveFixture("Would rename", "Would edit", reference, saved.id) }
-    check(library.entries().single() == saved.copy(referenceCount = VisionObjectLibrary.MAX_REFERENCES))
+    val full = library.entries().single()
+    check(full.copy(rowFingerprint = null) ==
+        saved.copy(referenceCount = VisionObjectLibrary.MAX_REFERENCES, rowFingerprint = null))
+    check(full.rowFingerprint != saved.rowFingerprint)
     repeat(VisionObjectLibrary.MAX_OBJECTS - 1) { library.saveFixture("Other $it", "", reference) }
     failsWith(VisionObjectFailure.OBJECT_LIMIT) { library.saveFixture("Over limit", "", reference) }
     check(library.entries().size == VisionObjectLibrary.MAX_OBJECTS)
@@ -519,6 +564,7 @@ private fun recognizesModerateViewChangeButNotUnrelated() = fixture { _, library
 fun main() {
     val cases = listOf(::abandonedPendingIsNotRecovered, ::persistence, ::multipleViews, ::cropRoundTripAndRemoval,
         ::appendDoesNotUndoAnEdit, ::productionDimensions,
+        ::staleObjectConfirmationCannotRemoveAppendedReference, ::objectConfirmationIncludesReferencePayload,
         ::ambiguityAndDuplicateNames, ::recognizesModerateViewChangeButNotUnrelated, ::oldResetCannotEraseInPlaceRestoration,
         ::schemaBitDamageIsUnrecognized, ::oversizedStoreHasNoResetConfirmation,
         ::unsupportedSchemaPreservesCommittedBytes,

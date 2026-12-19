@@ -1,4 +1,4 @@
-"""Host source contracts for the CameraX batch action; no device required."""
+"""Explicitly frozen PreviewView still and native integration contracts."""
 import unittest
 
 import test_vision_camera as camera
@@ -6,110 +6,116 @@ import test_vision_camera as camera
 
 class VisionBatchCameraTest(unittest.TestCase):
     def setUp(self):
-        self.activity = camera.VisionCameraContract().source('VisionActivity.kt')
+        self.contract = camera.VisionCameraContract()
+        self.activity = self.contract.source('VisionActivity.kt')
 
     def method(self, name):
         _, found, body = self.activity.partition(f'private fun {name}(')
         self.assertTrue(found, f'Camera action must define {name}')
         return body.split('\n    private ', 1)[0]
 
-    def callback(self, name):
-        return self.activity.split(f'override fun {name}(', 1)[1].split('\n    override ', 1)[0]
+    def test_capture_reviews_visible_pixels_without_the_0150_batch_readiness_gate(self):
+        # The reported error came from batchPreview() (or its transform comparison on return).
+        # A host can't reproduce a vendor stream, but it can prevent reintroducing that gate
+        # and verify that the Android wiring feeds the snapshot, not the analysis frame, to review.
+        self.assertNotIn('Preview not ready for batch', self.activity)
+        self.assertNotRegex(self.activity, r'sensorToViewTransform|sensorToBufferTransformMatrix|SENSOR_INFO_TIMESTAMP_SOURCE|imageInfo\.timestamp')
+        self.assertIn('text = "Capture"', self.activity)
+        self.assertIn('setOnClickListener { capturePreview() }', self.activity)
+        request = self.method('capturePreview')
+        self.assertLess(request.index('previewView.bitmap'), request.index('stopSession('))
+        self.assertIn('PreviewView.StreamState.STREAMING', request)
+        self.assertIn('visible.crop', request)
+        self.assertLess(request.index('showFrozenCapture('), request.index('stopSession('))
+        stop = self.method('stopSession')
+        self.assertLess(stop.index('active.provider?.unbind('), stop.index('detectFrozen('))
+        detect = self.method('detectFrozen')
+        self.assertIn('detector.detect(capture.bitmap)', detect)
+        self.assertIn('capture.bitmap.copy(Bitmap.Config.ARGB_8888, false)', detect)
+        self.assertIn('inspection.openBatchReview(prepared.bitmap, prepared.boxes, focus', self.method('openFrozenReview'))
+        self.assertNotIn('peopleOnly', detect)
+        self.assertNotIn('openBatchReview', self.method('analyze'))
 
-    def test_explicit_action_reviews_the_one_shot_frame_not_the_overlay(self):
-        create = self.callback('onCreate')
-        self.assertIn('text = "Save items in view"', create)
-        self.assertIn('setOnClickListener { requestBatch() }', create)
-        request = self.method('requestBatch')
-        self.assertIn('pendingInspect = request', request)
-        self.assertIn('active.inspectRequest.set(request)', request)
-        self.assertIn('main.postDelayed(captureTimeout', request)
-        analyze = self.method('analyze')
-        infer = analyze.index('detector.detect(bitmap)')
-        claim = analyze.index('active.inspectRequest.compareAndSet(request, null)')
-        self.assertLess(infer, claim)
-        self.assertIn('publishInspection(active, request, source, bitmap, detections, age, exposureNanos,', analyze[claim:])
-        publish = self.method('publishInspection')
-        branch = publish.index('if (request is BatchRequest)')
-        batch = publish[branch:publish.index('if (request !is InspectRequest)')]
-        for fragment in ('clearInspectCapture()', 'visibleBoxes.isEmpty()', 'copy.recycle()',
-                         'No items detected', 'return@post'):
-            self.assertIn(fragment, batch)
-        self.assertLess(batch.index('stopSession(IDLE)'), batch.index('inspection.openBatchReview(visibleBitmap, visibleBoxes)'))
-        boxes = publish[publish.index('val current = detections.mapNotNull'):branch]
-        self.assertIn('VisionInspectCrop.clipped(it.left, it.top, it.right, it.bottom)', boxes)
-        self.assertIn('VisionInspectBox(it.label, crop)', boxes)
-        self.assertNotRegex(boxes + batch, r'peopleOnly|latest|overlay|take\(|\.filter')
+    def test_cancellation_fences_late_review_and_does_not_restart_camera(self):
+        self.assertIn('clearFrozenCapture()', self.method('stopSession'))
+        clear = self.method('clearFrozenCapture')
+        self.assertIn('capture.cancelled = true', clear)
+        self.assertIn('previewHost.removeView(', clear)
+        self.assertNotIn('capture.bitmap.recycle()', clear)
+        self.assertIn('capture.review.cancel()?.bitmap?.recycle()', clear)
+        detect = self.method('detectFrozen')
+        self.assertLess(detect.index('pendingCapture !== capture'), detect.index('capture.review.complete('))
+        self.assertIn('prepared?.bitmap?.recycle()', detect)
+        self.assertIn('!canUseCamera()', detect)
+        self.assertNotIn('startFromUser', detect)
 
-    def test_batch_requires_stable_preview_and_removes_offscreen_pixels_before_review(self):
-        request = self.method('requestBatch')
-        self.assertLess(request.index('batchPreview()'), request.index('active.inspectRequest.set(request)'))
-        preview = self.method('batchPreview')
-        self.assertIn('previewView.sensorToViewTransform', preview)
-        self.assertIn('previewView.getLocalVisibleRect', preview)
-        self.assertIn('TextureView', preview)
-        analyze = self.method('analyze')
-        self.assertIn('batchAnalysis(image)', analyze[analyze.index('active.dispatch.readFresh(image::close)'):])
-        self.assertIn('info.sensorToBufferTransformMatrix', self.method('batchAnalysis'))
-        visible = self.method('batchVisiblePixels')
-        self.assertIn('current != request.preview', visible)
-        self.assertNotRegex(visible, r'CoordinateTransform|OutputTransform')
-        publish = self.method('publishInspection')
-        self.assertLess(publish.index('batchVisiblePixels('), publish.index('Bitmap.createBitmap(copy,'))
-        self.assertIn('visible.rebase(it.crop, copy.width, copy.height)', publish)
-        self.assertLess(publish.index('Bitmap.createBitmap(copy,'), publish.index('inspection.openBatchReview('))
+    def test_frozen_result_does_not_wait_for_a_layout_of_the_replacement_live_view(self):
+        # Stop posts a *new* PreviewView before still inference publishes. If the new view
+        # has not been laid out, its geometry is null even in a correctly frozen viewport.
+        detect = self.method('detectFrozen')
+        self.assertIn('geometry(previewHost) != capture.geometry', detect)
+        self.assertNotIn('geometry() != capture.geometry', detect)
+        self.assertIn('geometry(previewHost)', self.method('checkGeometry'))
 
-    def test_host_visible_preview_inverse_mapping_and_pixel_clipping(self):
-        camera.VisionCameraContract().run_kotlin_contract('VisionBatchCapture.kt', 'VisionBatchVisibilityTest.kt',
-                                                         'VisionInspectCrop.kt', 'VisionCameraGeometry.kt')
-
-    def test_batch_checks_streaming_and_freshness_before_it_can_open(self):
-        request = self.method('requestBatch')
-        for guard in ('!canUseCamera()', '!saveItems.isEnabled', 'inspection.isOpen',
-                      'geometry() != active.geometry', 'PreviewView.StreamState.STREAMING'):
-            self.assertIn(guard, request)
-        analyze = self.method('analyze')
-        claim = analyze.index('active.inspectRequest.compareAndSet(request, null)')
-        self.assertIn('request.accepts(exposureNanos)', analyze[:claim])
-        read = analyze.index('active.dispatch.readFresh(image::close)')
-        self.assertIn('image.imageInfo.timestamp', analyze[read:analyze.index('detector.detect(bitmap)')])
-        self.assertIn('BatchRequest(SystemClock.elapsedRealtimeNanos()', request)
-        self.assertLess(request.index('!active.realtimeSensorClock'), request.index('active.inspectRequest.set(request)'))
-        self.assertIn('Check center', request)
-        bind = self.method('startFromUser')
-        self.assertIn('Camera2CameraInfo.from(camera.cameraInfo)', bind[bind.index('provider.bindToLifecycle('):])
-        self.assertIn('CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME', bind)
-        publish = self.method('publishInspection')
-        fences = publish[:publish.index('if (request is BatchRequest)')]
-        for guard in ('active.frozen.compareAndSet(capture, null)', 'pendingInspect !== request',
-                      '!requireForeground(active)', '!age.isFresh()', 'geometry() != active.geometry',
-                      'PreviewView.StreamState.STREAMING', 'copy.recycle()'):
-            self.assertIn(guard, fences)
-        self.assertIn('!request.accepts(exposureNanos)', fences)
-        self.assertIn('clearInspectCapture()', self.method('stopSession'))
-        self.assertIn('active.frozen.getAndSet(null)?.bitmap?.recycle()', self.method('clearInspectCapture'))
-        self.assertIn('saveItems.isEnabled = inspect.isEnabled', self.method('updateControls'))
-
-    def test_host_sensor_exposure_must_be_after_request_and_observed_before_deadline(self):
-        camera.VisionCameraContract().run_kotlin_contract('VisionBatchCapture.kt', 'VisionBatchExposureTest.kt',
-                                                         'VisionInspectCrop.kt', 'VisionCameraGeometry.kt')
-
-    def test_saved_captures_opens_with_camera_off_and_stops_live_session_first(self):
-        create = self.callback('onCreate')
-        self.assertIn('text = "Saved captures"', create)
-        self.assertIn('setOnClickListener { openSavedCaptures() }', create)
+    def test_live_to_frozen_does_not_remeasure_the_camera_controls(self):
+        # A wrap-content control grows if its longer replacement label wraps. This will
+        # shrink the weighted preview and cause its own frozen frame to fail the guard.
         controls = self.method('updateControls')
-        self.assertIn('savedCaptures.isEnabled = myObjects.isEnabled', controls)
-        self.assertIn('myObjects.isEnabled = available && !inspection.isBusy && pendingInspect == null', controls)
-        open_saved = self.method('openSavedCaptures')
-        self.assertLess(open_saved.index('stopSession('), open_saved.index('inspection.openSavedCaptures()'))
-        self.assertNotIn('session ?: return', open_saved)
+        self.assertNotRegex(controls, r'\b(stop|cancelCapture)\.text\s*=')
+        self.assertIn('stop.visibility = if (frozen == null) View.VISIBLE else View.INVISIBLE', controls)
+        self.assertIn('cancelCapture.visibility = if (frozen == null) View.INVISIBLE else View.VISIBLE', controls)
+        self.assertIn('cancelCapture.isEnabled = available && frozen != null', controls)
+        self.assertIn('addView(stop, FrameLayout.LayoutParams(-1, -2))', self.activity)
+        self.assertIn('addView(cancelCapture, FrameLayout.LayoutParams(-1, -2))', self.activity)
+        # The full-width review label must also reserve its own wrapped height while hidden.
+        self.assertIn('addView(reviewFrozen, FrameLayout.LayoutParams(-1, -2))', self.activity)
+        self.assertIn('if (actual != expected) stopSession(RESIZED)', self.method('checkGeometry'))
+
+    def test_library_is_one_action_available_with_camera_off(self):
+        self.assertIn('text = "Library"', self.activity)
+        self.assertNotIn('text = "My Objects"', self.activity)
+        self.assertNotIn('text = "Saved captures"', self.activity)
+        action = self.method('openLibrary')
+        self.assertLess(action.index('stopSession('), action.index('inspection.openLibrary()'))
+        self.assertNotIn('session ?: return', action)
+
+    def test_texture_can_latch_b_before_draw_and_review_needs_an_explicit_frozen_action(self):
+        # A is on screen; CameraX readback may acquire B. B must now be shown as a
+        # frozen still and explicitly opened, not treated as the target the user tapped in A.
+        capture = self.method('capturePreview')
+        self.assertLess(capture.index('previewView.bitmap'), capture.index('showFrozenCapture(capture)'))
+        self.assertIn('registerFrameCommitCallback', self.method('showFrozenCapture'))
+        self.assertIn('text = "Review frozen frame"', self.activity)
+        self.assertIn('setOnClickListener { openFrozenReview() }', self.activity)
+        detect = self.method('detectFrozen')
+        self.assertNotIn('openBatchReview', detect)
+        self.assertIn('detector.detect(capture.bitmap)', detect)
+        review = self.method('openFrozenReview')
+        self.assertLess(review.index('!canUseCamera()'), review.index('inspection.openBatchReview('))
+        self.assertLess(review.index('capture.review.claim()'), review.index('inspection.openBatchReview('))
+        self.assertIn('forceManual = capture.tap != null', review)
+        self.assertIn('expectedLabel = null', review)
+
+    def test_viewport_camera_stream_and_readback_are_bounded_before_allocation(self):
+        request = self.method('capturePreview')
+        self.assertLess(request.index('previewSnapshotBounds()'), request.index('previewView.bitmap'))
+        self.assertIn('VisionSnapshotLimits.canReadBack(', self.method('previewSnapshotBounds'))
+        self.assertIn('VisionSnapshotLimits.fitViewport(', self.activity)
+        self.assertEqual(self.method('startFromUser').count('setResolutionFilter'), 2)
+        provider = self.method('startFromUser').split('preview.setSurfaceProvider', 1)[1]
+        self.assertLess(provider.index('VisionSnapshotLimits.acceptRaw('), provider.index('onSurfaceRequested(request)'))
+        self.assertIn('request.willNotProvideSurface()', provider)
+        self.assertLess(self.method('analyze').index('VisionSnapshotLimits.acceptRaw('),
+                        self.method('analyze').index('active.pixels.read(image)'))
+
+    def test_host_visible_snapshot_crop_and_frozen_tap_selection(self):
+        self.contract.run_kotlin_contract('VisionVisibleSnapshot.kt', 'VisionVisibleSnapshotTest.kt')
 
     def test_captures_retain_a_notice_separate_from_my_objects(self):
         state = self.activity.split('class InspectionState', 1)[1].split('\n    }', 1)[0]
         self.assertIn('val writeNotice = VisionInspectWriteNotice()', state)
         self.assertIn('val captureWriteNotice = VisionInspectWriteNotice()', state)
-        constructor = self.callback('onCreate').split('inspection = VisionInspectUi', 1)[1]
+        constructor = self.activity.split('inspection = VisionInspectUi', 1)[1].split('\n    }', 1)[0]
         self.assertIn('inspectionState.writeNotice', constructor)
         self.assertLess(constructor.index('captureWriteNotice = inspectionState.captureWriteNotice'),
                         constructor.index('onScanAgain = ::startFromUser'))

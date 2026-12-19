@@ -1,5 +1,7 @@
 """Host coverage for one-shot native inspection and its normalized crop."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import test_vision_camera as camera
 
@@ -11,61 +13,37 @@ class VisionInspectTest(unittest.TestCase):
     def test_crop_hit_testing_and_adjustment(self):
         camera.VisionCameraContract().run_kotlin_contract('VisionInspectCrop.kt', 'VisionInspectCropTest.kt')
 
-    def test_user_capture_joins_existing_analyzer_and_is_revoked_on_stop(self):
-        activity = self.source('VisionActivity.kt')
-        self.assertIn('text = "Check center"', activity)
-        self.assertIn('requestInspect(this@VisionActivity.overlay.centerRequest())', activity)
-        self.assertIn('text = "My Objects"', activity)
-        self.assertIn('active.inspectRequest.compareAndSet(request, null)', activity)
-        self.assertIn('CoordinateTransform(target, source)', activity)
-        stop = activity.split('private fun stopSession(', 1)[1].split('private fun ', 1)[0]
-        self.assertIn('active.inspectRequest.set(null)', stop)
-        analyze = activity.split('private fun analyze(', 1)[1].split('private fun ', 1)[0]
-        self.assertNotIn('VisionObjectEmbedder', analyze)
+    def test_actual_recognition_worker_embeds_only_one_confirmed_saved_object(self):
+        ui = self.source('VisionInspectUi.kt')
+        match = 'fun matchCrop(' + ui.split('private fun matchCrop(', 1)[1].split('\n    private fun ', 1)[0]
+        eligible = ui.split('private fun canUseForRecognition(', 1)[1].split('\n    private fun ', 1)[0]
+        wrapper = '''package com.hermesagent.hermes_android.vision
+            internal class RecognitionWorker(private val context: Fixture) {
+                private val library = Library()
+                private val PERSON_BLOCKED = "Person"
+                private val OBJECT_UNCONFIRMED = "Unconfirmed"
+                private fun storeMessage(error: Throwable?, fallback: String) = error?.message ?: fallback
+                private fun <T> run(task: (() -> Boolean) -> T, done: (Result<T>) -> Unit) {
+                    done(runCatching { task { true } })
+                }
+        '''
+        with tempfile.TemporaryDirectory(prefix='vision-recognition-source-') as output:
+            source = Path(output) / 'RecognitionWorker.kt'
+            source.write_text(wrapper + 'private fun canUseForRecognition(' + eligible + match + '\n}',
+                              encoding='utf-8')
+            camera.VisionCameraContract().run_kotlin_contract(
+                str(source), 'VisionRecognitionUiHostTest.kt', 'VisionInspectCrop.kt', 'VisionDetectionGeometry.kt')
 
-    def test_panels_revoked_camera_before_taking_foreground(self):
+    def test_teardown_releases_the_camera_and_dismisses_review_on_foreground_loss(self):
         activity = self.source('VisionActivity.kt')
-        library = activity.partition('private fun openObjectLibrary()')[2].split('private fun ', 1)[0]
-        publish = activity.split('private fun publishInspection(', 1)[1].split('private fun render(', 1)[0]
-        for section, show in ((library, 'inspection.openLibrary()'), (publish, 'inspection.openReview(')):
-            with self.subTest(panel=show):
-                self.assertIn('stopSession(IDLE)', section)
-                self.assertLess(section.index('stopSession(IDLE)'), section.index(show))
-                self.assertNotIn('startFromUser()', section)
         stop = activity.split('private fun stopSession(', 1)[1].split('private fun ', 1)[0]
         self.assertNotIn('inspection.dismiss()', stop)
         for teardown in ('overlay.clear()', 'active.cancelled = true', 'clearAnalyzer()', 'unbind(preview, analysis)'):
             self.assertLess(stop.index('session = null'), stop.index(teardown))
         self.assertIn('inspection.dismiss()', activity.split('private fun stopForForegroundLoss()', 1)[1]
                       .split('private fun ', 1)[0])
-        callback = publish.split('main.post {', 1)[1]
-        for fence in ('active.frozen.compareAndSet(capture, null)', 'pendingInspect !== request',
-                      '!requireForeground(active)', '!age.isFresh()', 'geometry() != active.geometry'):
-            self.assertLess(callback.index(fence), callback.index('inspection.openReview('))
-        render = activity.split('private fun render(', 1)[1].split('private fun ', 1)[0]
-        self.assertLess(render.index('requireForeground(active)'), render.index('overlay.show('))
-
-    def test_visible_hit_requires_frozen_frame_confirmation(self):
-        activity = self.source('VisionActivity.kt')
-        publish = activity.split('private fun publishInspection(', 1)[1].split('private fun render(', 1)[0]
-        self.assertIn('mapped(VisionInspectCrop.around(request.x, request.y))', publish)
-        self.assertLess(publish.index('detections.mapNotNull'), publish.index('visionInspectSelect('))
-        self.assertIn('if (tapped != null && mappedHit == null) null', publish)
-        self.assertLess(publish.index('Tap the object again to reselect it.'), publish.index('inspection.openReview('))
-        self.assertIn('val (crop, detectedLabel) = selection', publish)
-        self.assertIn('inspection.openReview(copy, crop, people, detectedLabel)', publish)
-
-    def test_overlay_refresh_between_touch_down_and_up_cannot_erase_hit(self):
-        activity = self.source('VisionActivity.kt')
-        touch = activity.split('override fun onTouchEvent(', 1)[1].split('override fun ', 1)[0]
-        self.assertIn('ACTION_DOWN', touch)
-        down, up = touch.split('ACTION_UP', 1)
-        self.assertIn('visionInspectHit(', down)
-        self.assertIn('requestInspect(request)', up)
-        self.assertNotIn('inspectBoxes()', up)
-        self.assertIn('ACTION_CANCEL', touch)
-        clear = activity.split('private fun clearInspectCapture()', 1)[1].split('private fun ', 1)[0]
-        self.assertIn('overlay.cancelTap()', clear)
+        analyze = activity.split('private fun analyze(', 1)[1].split('private fun ', 1)[0]
+        self.assertNotIn('VisionObjectEmbedder', analyze)
 
     def test_only_explicit_scan_again_can_restart_camera_from_review(self):
         review = self.source('VisionInspectUi.kt')
@@ -92,7 +70,7 @@ class VisionInspectTest(unittest.TestCase):
         self.assertIn('detectedLabel: String?', opening)
         result = ui.partition('private fun showReview(')[2].split('\n    private fun ', 1)[0]
         self.assertIn('page(active.detectedLabel ?: "Selected object")', result)
-        self.assertIn('showCrop(page, active, adjusting = false)', result)
+        self.assertIn('showCrop(page, active)', result)
         self.assertIn('field(page, "Name",', result)
         self.assertIn('button(page, "Save")', result)
         self.assertNotIn('slider(', result)
@@ -105,15 +83,16 @@ class VisionInspectTest(unittest.TestCase):
         self.assertIn('page.requestFocus()', result)
         self.assertNotIn('name.requestFocus()', result)
 
-    def test_adjust_crop_invalidates_the_result_and_done_rechecks(self):
+    def test_only_capture_review_offers_crop_adjustment(self):
         ui = self.source('VisionInspectUi.kt')
-        self.assertIn('button(page, "Adjust crop")', ui)
-        adjust = ui.partition('private fun adjustCrop(')[2].split('\n    private fun ', 1)[0]
-        self.assertIn('active.reference = null', adjust)
-        self.assertLess(adjust.index('active.reference = null'), adjust.index('slider('))
-        done = adjust.partition('button(page, "Done")')[2]
-        self.assertIn('active.detectedLabel = null', done)
-        self.assertIn('checkCrop(active)', done)
+        form = ui.split('private fun showReview(', 1)[1].split('\n    private fun ', 1)[0]
+        preview = ui.split('private fun showCrop(', 1)[1].split('\n    private fun ', 1)[0]
+        self.assertNotIn('Adjust crop', form)
+        self.assertIn('Capture review', form)
+        self.assertIn('adjusting = false', preview)
+        self.assertNotIn('fun adjustCrop(', ui)
+        self.assertNotIn('active.crop =', ui)
+        self.assertIn('"Adjust crop") { if (!isBusy) adjustBatchCrop(', ui)
 
     def test_no_saved_objects_is_a_normal_result_and_matches_stay_uncertain(self):
         ui = self.source('VisionInspectUi.kt')
@@ -130,15 +109,15 @@ class VisionInspectTest(unittest.TestCase):
         self.assertIn('"Add another view"', review)
         self.assertIn('"Delete permanently"', review)
         self.assertEqual(review.count('library.save('), 1)
-        self.assertEqual(review.count('encodeCropJpeg('), 2)  # declaration and explicit submit only
         save = review.split('private fun submit(', 1)[1].split('fun openLibrary', 1)[0]
         self.assertIn('active.reference !== reference || active.crop != reference.crop', save)
-        self.assertLess(save.index('copyCrop(reference.crop)'), save.index('encodeCropJpeg(crop)'))
+        self.assertIn('val jpeg = active.savedJpeg', save)
+        self.assertNotIn('encodeJpeg(', save.split('fun openBatchReview(', 1)[0])
         self.assertIn('library.save(chosenName, chosenNotes, reference.vector, jpeg, entry?.id, lease = lease)', save)
         render = review.split('override fun onDraw(', 1)[1].split('private fun cropBounds(', 1)[0]
         self.assertIn('else if (!cropBounds(bitmap, crop, source)) return', render)
         self.assertIn('canvas.drawBitmap(bitmap, source, area, imagePaint)', render)
-        crop = review.split('fun copyCrop(', 1)[1].split('private fun encodeCropJpeg(', 1)[0]
+        crop = review.split('fun copyCrop(', 1)[1].split('private fun encodeJpeg(', 1)[0]
         self.assertIn('if (!cropBounds(bitmap, crop, bounds)) return null', crop)
         self.assertIn('Canvas(it).drawBitmap(bitmap, bounds,', crop)
         self.assertIn('return bounds.width() != bitmap.width || bounds.height() != bitmap.height', review)
@@ -152,8 +131,8 @@ class VisionInspectTest(unittest.TestCase):
     def test_people_never_enter_named_matching_or_save(self):
         review = self.source('VisionInspectUi.kt')
         match = review.split('private fun matchCrop(', 1)[1].split('private fun ', 1)[0]
-        self.assertLess(match.index('personRegions.any'), match.index('VisionObjectEmbedder('))
-        self.assertLess(match.index('detector.detect(bitmap).any'), match.index('VisionObjectEmbedder('))
+        self.assertLess(match.index('active.savedCapture.overlapsPerson'), match.index('VisionObjectEmbedder('))
+        self.assertLess(match.index('detections.any'), match.index('VisionObjectEmbedder('))
         self.assertIn('Possible match:', match)
         self.assertIn('People cannot be matched or saved', review)
 

@@ -23,7 +23,9 @@ QA = ROOT / "tool/qa"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--android-compile", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--android-compile", action="store_true")
+    mode.add_argument("--case", help="Run one JVM contract case by its exact printed name")
     args = parser.parse_args()
     settings = (ROOT / "android/settings.gradle.kts").read_text()
     match = re.search(r'id\("org.jetbrains.kotlin.android"\) version "([^"]+)"', settings)
@@ -75,6 +77,7 @@ def main():
             java, "-Djava.io.tmpdir=" + output,
             "-cp", output + os.pathsep + classpath,
             "com.hermesagent.hermes_android.vision.VisionCaptureStoreContractTestKt",
+            *(["--case", args.case] if args.case is not None else []),
         ], check=True)
 
 

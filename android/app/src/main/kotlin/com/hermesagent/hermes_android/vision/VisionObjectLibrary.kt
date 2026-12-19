@@ -7,6 +7,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -17,10 +18,28 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import java.util.zip.CRC32
 
-data class VisionObjectEntry(val id: String, val name: String, val notes: String, val referenceCount: Int)
+data class VisionObjectEntry(
+    val id: String,
+    val name: String,
+    val notes: String,
+    val referenceCount: Int,
+    internal val rowFingerprint: String? = null,
+)
+
+/** Hash the bounded, canonical record bytes without copying its crop or embedding payloads. */
+internal fun visionRowFingerprint(write: (DataOutputStream) -> Unit): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val sink = object : OutputStream() {
+        override fun write(value: Int) = digest.update(value.toByte())
+        override fun write(bytes: ByteArray, offset: Int, length: Int) = digest.update(bytes, offset, length)
+    }
+    write(DataOutputStream(sink))
+    return Base64.getEncoder().encodeToString(digest.digest())
+}
 
 internal class VisionObjectView(val vector: FloatArray, val cropJpeg: ByteArray)
 
@@ -30,7 +49,21 @@ internal data class VisionObjectRecord(
     val notes: String,
     val views: List<VisionObjectView>,
 ) {
-    fun summary() = VisionObjectEntry(id.toString(), name, notes, views.size)
+    fun summary() = VisionObjectEntry(id.toString(), name, notes, views.size, visionRowFingerprint { writeTo(it) })
+
+    fun writeTo(output: DataOutputStream, beforeView: (VisionObjectView) -> Unit = {}) {
+        output.writeLong(id.mostSignificantBits)
+        output.writeLong(id.leastSignificantBits)
+        output.writeUTF(name)
+        output.writeUTF(notes)
+        output.writeInt(views.size)
+        for (view in views) {
+            beforeView(view)
+            output.writeInt(view.cropJpeg.size)
+            output.write(view.cropJpeg)
+            for (value in view.vector) output.writeFloat(value)
+        }
+    }
 }
 
 /** One no-backup file with metadata, normalized embeddings, and explicitly saved crop JPEGs. */
@@ -132,14 +165,22 @@ class VisionObjectLibrary internal constructor(
         updated.summary()
     }
 
-    internal fun delete(id: String, lease: VisionObjectWriteLease = VisionObjectWriteLease()): Boolean = synchronized(lock) {
-        if (!lease.isActive()) throw cancelled()
-        val state = read()
-        val remaining = state.objects.filterNot { it.id.toString() == id }
-        if (remaining.size == state.objects.size) return@synchronized false
-        write(state.copy(objects = remaining), lease)
-        true
-    }
+    internal fun delete(id: String, lease: VisionObjectWriteLease = VisionObjectWriteLease()): Boolean =
+        deleteMatching(id, lease) { true }
+
+    /** Only a row observed with the same metadata, crops and embeddings authorizes removal. */
+    internal fun deleteIfUnchanged(expected: VisionObjectEntry, lease: VisionObjectWriteLease): Boolean =
+        deleteMatching(expected.id, lease) { expected.rowFingerprint != null && it.summary() == expected }
+
+    private fun deleteMatching(id: String, lease: VisionObjectWriteLease, matches: (VisionObjectRecord) -> Boolean): Boolean =
+        synchronized(lock) {
+            if (!lease.isActive()) throw cancelled()
+            val state = read()
+            val target = state.objects.firstOrNull { it.id.toString() == id } ?: return@synchronized false
+            if (!matches(target)) return@synchronized false
+            write(state.copy(objects = state.objects.filterNot { it.id == target.id }), lease)
+            true
+        }
 
     /** Erase only the exact unreadable snapshot shown by a specific confirmation prompt. */
     internal fun reset(lease: VisionObjectWriteLease, confirmation: ResetConfirmation?) = synchronized(lock) {
@@ -280,19 +321,11 @@ class VisionObjectLibrary internal constructor(
         output.writeInt(checkNotNull(state.dimensions))
         output.writeInt(state.objects.size)
         for (entry in state.objects) {
-            output.writeLong(entry.id.mostSignificantBits)
-            output.writeLong(entry.id.leastSignificantBits)
-            output.writeUTF(entry.name)
-            output.writeUTF(entry.notes)
-            output.writeInt(entry.views.size)
-            for (view in entry.views) {
+            entry.writeTo(output) { view ->
                 val viewSize = Int.SIZE_BYTES + view.cropJpeg.size + view.vector.size * Float.SIZE_BYTES
                 if (output.size() > MAX_BYTES - Int.SIZE_BYTES - viewSize) {
                     throw VisionObjectStoreException(VisionObjectFailure.STORAGE_LIMIT, "Object library storage limit reached")
                 }
-                output.writeInt(view.cropJpeg.size)
-                output.write(view.cropJpeg)
-                for (value in view.vector) output.writeFloat(value)
             }
         }
         val bytes = buffer.toByteArray()

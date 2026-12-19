@@ -139,7 +139,7 @@ Keystore. The in-memory cache is not persisted.
 | ACCESS_NETWORK_STATE | Retry as soon as connectivity returns |
 | POST_NOTIFICATIONS | Only for local notifications |
 | RECORD_AUDIO | User-initiated dictation and conversation |
-| CAMERA | User-initiated QR scanning, chat photo capture, or foreground Live Vision. Vision does not record video or upload camera data. Explicitly saved My Objects views keep the chosen crop, visual reference, label and notes. The separate Saved captures gallery keeps only explicitly selected crops and labels. Crops of detected people and object crops overlapping a detected person start unselected. Overlapping object crops require individual selection, and no face template or identity is stored. Both stores are private and excluded from backup. Full frames and unsaved crops are not retained. |
+| CAMERA | User-initiated QR scanning, chat photo capture, or foreground Live Vision. Vision does not record video or upload camera data. Library shows explicitly selected object and person crops and existing object references together. Capture type, detector label, capture time, and user-entered metadata stay on device. Recognition references require a separate explicit action on an eligible object; no face template or identity is inferred or stored. The stores are private and excluded from backup. Full frames and unsaved crops are not retained. |
 | FOREGROUND_SERVICE_MICROPHONE | Opt-in voice continuity with a notification |
 | FOREGROUND_SERVICE_MEDIA_PLAYBACK | Requested TTS and voice replies |
 | FOREGROUND_SERVICE_DATA_SYNC | SSH/SFTP and fallback opt-in listening on API ≤34 |

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from xml.etree import ElementTree
 
+import test_vision_camera as camera
 from test_app_lock_commit import CACHE, artifact
 from test_vision_camera import ROOT, VISION
 
@@ -23,16 +24,58 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         start = match.start()
         return re.split(r'\n    (?:private |override )?fun ', self.ui[start:], maxsplit=1)[0]
 
+    def test_actual_delete_confirmation_keeps_replacement_and_reopens_library(self):
+        wrapper = '''package com.hermesagent.hermes_android.vision
+            @Suppress("UNUSED_PARAMETER")
+            internal class DeleteWorker(private val captureStore: CaptureStore, private val library: Library) {
+                private val captureWriteNotice = Notice()
+                private val isBusy = false
+                private lateinit var currentPage: Page
+                var refreshed = false
+                var notice = ""
+                fun pressDelete() = currentPage.buttons.getValue("Delete permanently").invoke()
+                private fun page(title: String, back: () -> Unit) = Page().also {
+                    currentPage = it
+                    refreshed = false
+                    notice = ""
+                }
+                private fun label(text: String) = TextView(text)
+                private fun status(page: Page, text: String) = TextView(text)
+                private fun button(page: Page, text: String, action: () -> Unit) { page.buttons[text] = action }
+                private fun dismiss() = Unit
+                private fun back() = Unit
+                private fun showSavedCapture(entry: VisionCaptureEntry) = Unit
+                private fun edit(entry: VisionObjectEntry) = Unit
+                private fun openSavedCaptures() = showCaptureGallery()
+                private fun openLibrary() = showCaptureGallery()
+                private fun showCaptureGallery(message: String? = null, verified: VisionCaptureGallery? = null) {
+                    refreshed = verified == null
+                    notice = message.orEmpty()
+                }
+                private fun captureWriteError(error: Throwable?, fallback: String, deleting: Boolean) = fallback
+                private fun storeMessage(error: Throwable?, fallback: String) = fallback
+                private fun <T> runWrite(status: TextView, pending: String, notice: Notice? = null,
+                    task: (VisionObjectWriteLease) -> T, done: (Result<T>) -> Unit) {
+                    done(runCatching { task(VisionObjectWriteLease()) })
+                }
+        '''
+        with tempfile.TemporaryDirectory(prefix='vision-delete-source-') as output:
+            source = Path(output) / 'DeleteWorker.kt'
+            source.write_text(wrapper + self.section('confirmCaptureDelete') + self.section('confirmDelete') + '\n}',
+                              encoding='utf-8')
+            camera.VisionCameraContract().run_kotlin_contract(str(source), 'VisionDeleteUiHostTest.kt')
+
     def test_every_mutation_uses_the_page_owned_lease_at_commit(self):
         for method, args in (
             ('save', r'chosenName, chosenNotes, reference\.vector, jpeg, entry\?\.id, '),
             ('edit', r'entry\.id, newName, newNotes, '),
-            ('delete', r'entry\.id, '),
+            ('deleteIfUnchanged', r'entry, '),
         ):
             with self.subTest(method=method):
                 self.assertEqual(self.ui.count(f'library.{method}('), 1)
                 self.assertTrue(re.search(rf'library\.{method}\(\s*{args}lease = lease,?\s*\)', self.ui),
                                 f'{method} must pass its lease as the last named argument')
+        self.assertNotIn('library.delete(', self.ui)
         write = self.section('runWrite')
         self.assertIn('VisionObjectWriteLease()', write)
         self.assertIn('pageWrite =', write)
@@ -65,9 +108,9 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         self.assertRegex(activity, r'VisionInspectUi\(this, host, root, ::canUseCamera, inspectionState\.writeNotice,\s*'
                          r'captureWriteNotice = inspectionState\.captureWriteNotice,\s*onScanAgain = ::startFromUser\)')
         self.assertNotIn('checkAfterInterruptedWrite', self.ui)
-        library = self.section('openLibrary')
+        library = self.section('showCaptureGallery')
         self.assertLess(library.index('writeNotice.needsReadback'), library.index('library.entries()'))
-        self.assertRegex(library, r'if \(entries != null && warning != null\) \{\s*val acknowledge = button\([^\n]+\)\s*acknowledge.setOnClickListener \{\s*if \(foreground\(\)\) \{\s*writeNotice.acknowledgeReadback\(\)')
+        self.assertRegex(library, r'if \(entries != null && warning != null\) \{\s*val acknowledge = button\([^\n]+\)\s*acknowledge.setOnClickListener \{\s*if \(foreground\(\) && !isBusy\) \{\s*writeNotice.acknowledgeReadback\(')
 
     def test_direct_save_retry_routes_to_readback_before_copy_or_storage(self):
         new = self.section('showReview').split('save.setOnClickListener', 1)[1]
@@ -76,7 +119,7 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         self.assertLess(append.index('if (showReadbackBeforeSaving()) return'), append.index('page("Add another view"'))
         self.assertIn('submit(active, reference, selected, result)', append)
         submit = self.section('submit')
-        for action in ('copyCrop(', 'runWrite(', 'library.save('):
+        for action in ('active.savedJpeg', 'runWrite(', 'library.save('):
             self.assertLess(submit.index('if (showReadbackBeforeSaving()) return'), submit.index(action))
         route = self.section('showReadbackBeforeSaving')
         self.assertIn('if (!writeNotice.needsReadback) return false', route)
@@ -128,13 +171,14 @@ class VisionInspectStorageUiTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertRegex(message, rf'{kind}"? -> "[^"\n]*{action}')
         self.assertIn('else -> fallback', message)
-        for page in ('matchCrop', 'submit', 'openLibrary', 'edit', 'confirmDelete', 'confirmReset'):
+        self.assertIn('storeMessage(referenceResult.exceptionOrNull()', self.section('showCaptureGallery'))
+        for page in ('matchCrop', 'submit', 'edit', 'confirmDelete', 'confirmReset'):
             self.assertIn('storeMessage(outcome.exceptionOrNull()', self.section(page))
 
     def test_failed_claimed_reset_can_retry_against_the_fresh_confirmed_snapshot(self):
         # A failed claimed reset may leave only the unreadable snapshot, so the normal
         # successful list readback cannot be acknowledged before that exact file is reset.
-        self.assertIn('if (entries != null && warning != null)', self.section('openLibrary'))
+        self.assertIn('if (entries != null && warning != null)', self.section('showCaptureGallery'))
         reset = self.section('confirmReset')
         self.assertIn('resetConfirmation = confirmation', reset)
         self.assertIn('library.reset(lease = lease, confirmation = confirmation)', reset)
@@ -145,7 +189,7 @@ class VisionInspectStorageUiTest(unittest.TestCase):
         self.assertEqual(self.ui.count('resetConfirmation = confirmation'), 1)
 
     def test_only_corrupt_or_unrecognized_library_offers_reset_and_confirmation_defaults_to_preserve(self):
-        library = self.section('openLibrary')
+        library = self.section('showCaptureGallery')
         self.assertIn('val confirmation = error?.resetConfirmation', library)
         self.assertRegex(library, r'if \(confirmation != null &&\s*\(failure == VisionObjectFailure\.CORRUPT \|\| failure == VisionObjectFailure\.UNRECOGNIZED_SCHEMA\)\) \{\s*button\(rows, "Reset My Objects"\) \{ confirmReset\(confirmation\) \}')
         self.assertNotIn('INCOMPATIBLE', library)
