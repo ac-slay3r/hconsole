@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +16,7 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import android.text.InputFilter
 import android.text.InputType
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -67,6 +69,7 @@ internal class VisionInspectUi(
     private var scanAgainReady = false
     private var hideScanUntilReady = false
     private val thumbnails = mutableListOf<ImageView>()
+    private val reviewChoices = mutableListOf<CheckBox>()
     var isBusy = false
         private set
     val isOpen get() = panel != null
@@ -100,9 +103,16 @@ internal class VisionInspectUi(
         var crop: VisionInspectCrop,
         var bitmap: Bitmap,
         var selected: Boolean,
-        var name: String = label,
     ) {
         val person get() = detectedLabel.equals("Person", ignoreCase = true)
+        val eligibleForBulkSelection get() = !person && !overlapsPerson && !detectedLabel.isNullOrBlank() &&
+            !detectedLabel.equals("Unknown", ignoreCase = true)
+
+        fun visibleIn(filter: TypeFilter) = when (filter) {
+            TypeFilter.ALL -> true
+            TypeFilter.OBJECTS -> !person && detectedLabel != null
+            TypeFilter.PEOPLE -> person
+        }
     }
     private data class SelectedCrop(
         val label: String,
@@ -117,6 +127,15 @@ internal class VisionInspectUi(
         val capturedAtMillis = System.currentTimeMillis()
         val items = mutableListOf<BatchItem>()
         var filter = TypeFilter.ALL
+        var showSelectionTools = false
+
+        private fun selectableInFilter(item: BatchItem) = item.visibleIn(filter) && item.eligibleForBulkSelection && !item.selected
+
+        val canSelectVisibleObjects get() = items.any(::selectableInFilter)
+
+        fun selectVisibleObjects() { items.forEach { if (selectableInFilter(it)) it.selected = true } }
+
+        fun clearSelection() { items.forEach { it.selected = false } }
     }
     private enum class TypeFilter(val title: String) { ALL("All"), OBJECTS("Objects"), PEOPLE("People") }
 
@@ -448,104 +467,152 @@ internal class VisionInspectUi(
             setPadding(dp(16), dp(4), dp(16), dp(8))
         }
         val page = layoutPage("Capture review", footer = footer)
-        page.isFocusableInTouchMode = true
-        page.requestFocus()
+        val reviewGeneration = generation
+        fun currentReview() = batch === active && generation == reviewGeneration && foreground()
+        fun canChangeSelection() = currentReview() && !isBusy
         page.addView(label(if (active.items.isEmpty()) "No detections in this frame. Draw a crop to save an area."
-            else "Select the crops to keep on this device. Nothing is saved until you tap Save."))
+            else "Tap crops to select them. You can add names, notes, and tags in Library after saving."))
         val result = status(page, "")
         val save = button(footer, "")
         val manual = button(page, "Draw manual crop") {
-            if (!isBusy) adjustBatchCrop(active, active.items.firstOrNull { it.label == MANUAL_CROP })
+            if (canChangeSelection()) adjustBatchCrop(active, active.items.firstOrNull { it.label == MANUAL_CROP })
         }
+        val disclosure = button(page, "").apply { isAllCaps = false }
         val filterArea = LinearLayout(activityContext).apply { orientation = LinearLayout.VERTICAL }
         page.addView(filterArea)
-        val cropRows = mutableListOf<View>()
-        val rows = active.items.map { item ->
+        val typeOptions = LinearLayout(activityContext).apply { orientation = LinearLayout.VERTICAL }
+        filterArea.addView(typeOptions)
+        val selectVisible = button(filterArea, "Select visible objects")
+        val clear = button(filterArea, "Clear selection (all crops)")
+        val emptyFilter = label("No crops match this filter.")
+        page.addView(emptyFilter)
+        val rows = active.items.mapIndexed { index, item ->
             val row = LinearLayout(activityContext).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(8), 0, dp(8))
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
             }
             page.addView(row, LinearLayout.LayoutParams(-1, -2))
-            cropRows.add(row)
-            row.addView(ImageView(activityContext).apply {
-                contentDescription = "Crop of ${item.label}"
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageBitmap(item.bitmap)
-                thumbnails.add(this)
-            }, LinearLayout.LayoutParams(dp(80), dp(80)))
-            val choices = LinearLayout(activityContext).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(8), 0, 0, 0)
+            val check = reviewCropChoice(row, item)
+            val adjust = Button(activityContext, null, android.R.attr.borderlessButtonStyle).apply {
+                text = "Adjust crop"
+                isAllCaps = false
+                minHeight = dp(48)
+                setTextColor(Color.WHITE)
+                contentDescription = "Adjust crop of ${item.label}"
+                setOnClickListener {
+                    if (canChangeSelection() && row.visibility == View.VISIBLE) adjustBatchCrop(active, active.items[index])
+                }
             }
-            row.addView(choices, LinearLayout.LayoutParams(0, -2, 1f))
-            val choice = if (item.overlapsPerson) "Include ${item.label}\nMay include a detected person" else "Include ${item.label}"
-            val check = checkBox(choices, choice).apply { isChecked = item.selected }
-            val name = field(choices, "Label for ${item.label}", item.name, MAX_CAPTURE_LABEL).apply { setSingleLine(true) }
-            val adjust = button(choices, "Adjust crop") { if (!isBusy) adjustBatchCrop(active, item) }
-            adjust.contentDescription = "Adjust crop of ${item.label}"
-            Triple(check, name, adjust)
+            row.addView(adjust, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END })
+            Triple(row, check, adjust)
         }
-        showReviewFilter(filterArea, active, cropRows)
+        val scan = addBatchScanAgain(page)
+        fun syncBulk(busy: Boolean) {
+            selectVisible.isEnabled = !busy && active.canSelectVisibleObjects
+            clear.isEnabled = !busy && active.items.any { it.selected }
+        }
         fun sync(busy: Boolean) {
             val count = active.items.count { it.selected }
             save.text = "Save selected ($count)"
             save.isEnabled = !busy && count > 0
+            scan.text = if (count > 0) "Discard selection and scan again" else "Scan again"
             manual.isEnabled = !busy
-            rows.forEachIndexed { index, (check, name, adjust) ->
+            rows.forEachIndexed { index, (_, check, adjust) ->
                 check.isEnabled = !busy
-                val selected = active.items[index].selected
-                name.isEnabled = !busy && selected
-                name.visibility = if (selected) View.VISIBLE else View.GONE
-                (name.parent as? LinearLayout)?.let { fields ->
-                    for (i in 0 until fields.childCount) {
-                        fields.getChildAt(i).takeIf { it.labelFor == name.id }?.visibility = name.visibility
-                    }
-                }
+                check.isChecked = active.items.getOrNull(index)?.selected == true
                 adjust.isEnabled = !busy
             }
+            syncBulk(busy)
         }
-        rows.forEachIndexed { index, (check, name) ->
-            val item = active.items[index]
-            check.setOnCheckedChangeListener { _, checked -> item.selected = checked; sync(isBusy) }
-            name.addTextChangedListener(onTextChanged { item.name = it })
+        fun renderFilter() {
+            var shown = 0
+            rows.forEachIndexed { index, (row) ->
+                val visible = active.items[index].visibleIn(active.filter)
+                row.visibility = if (visible) View.VISIBLE else View.GONE
+                if (visible) shown++
+            }
+            emptyFilter.visibility = if (shown == 0 && active.items.isNotEmpty()) View.VISIBLE else View.GONE
+            filterArea.visibility = if (active.showSelectionTools) View.VISIBLE else View.GONE
+            val title = "Filter & selection · ${active.filter.title} ($shown)"
+            val state = if (active.showSelectionTools) "Expanded" else "Collapsed"
+            disclosure.text = "$title ${if (active.showSelectionTools) "▴" else "▾"}"
+            if (Build.VERSION.SDK_INT >= 30) {
+                disclosure.contentDescription = title
+                disclosure.stateDescription = state
+            } else disclosure.contentDescription = "$title, $state"
+        }
+        typeFilter(typeOptions, active.filter, stacked = true) { filter ->
+            if (!currentReview() || !active.showSelectionTools) return@typeFilter
+            active.filter = filter
+            renderFilter()
+            syncBulk(isBusy)
+        }
+        disclosure.setOnClickListener {
+            if (!currentReview()) return@setOnClickListener
+            active.showSelectionTools = !active.showSelectionTools
+            renderFilter()
+        }
+        selectVisible.setOnClickListener {
+            if (!canChangeSelection() || !active.showSelectionTools) return@setOnClickListener
+            active.selectVisibleObjects()
+            sync(false)
+        }
+        clear.setOnClickListener {
+            if (!canChangeSelection() || !active.showSelectionTools) return@setOnClickListener
+            active.clearSelection()
+            sync(false)
+        }
+        rows.forEachIndexed { index, (row, check) ->
+            // The framework has already toggled the one native checkbox. Persist that value,
+            // then render from the model. Programmatic sync does not dispatch click callbacks.
+            check.setOnClickListener {
+                if (generation != reviewGeneration) return@setOnClickListener
+                if (canChangeSelection() && row.visibility == View.VISIBLE) {
+                    active.items[index].selected = check.isChecked
+                }
+                sync(isBusy)
+            }
         }
         save.setOnClickListener {
-            if (!foreground() || isBusy) return@setOnClickListener
+            if (!canChangeSelection()) return@setOnClickListener
             val selected = active.items.filter { it.selected }.map { item ->
                 val kind = when {
                     item.person -> VisionCaptureKind.PERSON
                     item.detectedLabel != null -> VisionCaptureKind.OBJECT
                     else -> VisionCaptureKind.UNKNOWN
                 }
-                SelectedCrop(item.name.trim().ifBlank { item.label }, item.bitmap, kind, item.detectedLabel,
+                SelectedCrop(item.label.trim(), item.bitmap, kind, item.detectedLabel,
                     active.capturedAtMillis, item.overlapsPerson)
             }
             saveBatch(selected, result, ::sync)
         }
+        renderFilter()
         sync(false)
-        button(page, "Close", ::back)
+        button(page, "Return to camera", pageAction(::back))
     }
 
-    private fun showReviewFilter(page: LinearLayout, active: BatchReview, rows: List<View>) {
-        fun render(filter: TypeFilter) {
-            active.filter = filter
-            rows.forEachIndexed { index, row ->
-                val item = active.items[index]
-                val visible = when (filter) {
-                    TypeFilter.ALL -> true
-                    TypeFilter.OBJECTS -> !item.person && item.detectedLabel != null
-                    TypeFilter.PEOPLE -> item.person
-                }
-                row.visibility = if (visible) View.VISIBLE else View.GONE
+    private fun reviewCropChoice(row: LinearLayout, item: BatchItem): CheckBox {
+        val choice = if (item.overlapsPerson) "${item.label}\nMay include a detected person" else item.label
+        return checkBox(row, choice).apply {
+            // The crop is part of the checkbox hit target, not a second focus node.
+            val limit = dp(56)
+            val scale = limit.toFloat() / maxOf(item.bitmap.width, item.bitmap.height)
+            val thumbnail = BitmapDrawable(resources, item.bitmap).apply {
+                setBounds(0, 0, (item.bitmap.width * scale).roundToInt().coerceAtLeast(1),
+                    (item.bitmap.height * scale).roundToInt().coerceAtLeast(1))
             }
+            minHeight = dp(64)
+            compoundDrawablePadding = dp(8)
+            setCompoundDrawablesRelative(null, null, thumbnail, null)
+            reviewChoices.add(this)
         }
-        typeFilter(page, active.filter, ::render)
-        render(active.filter)
     }
 
-    private fun typeFilter(page: LinearLayout, initial: TypeFilter, changed: (TypeFilter) -> Unit) {
+    private fun typeFilter(page: LinearLayout, initial: TypeFilter, stacked: Boolean = false, changed: (TypeFilter) -> Unit) {
         page.addView(label("Show by type"))
-        val options = RadioGroup(activityContext).apply { orientation = RadioGroup.HORIZONTAL }
+        val options = RadioGroup(activityContext).apply {
+            orientation = if (stacked) RadioGroup.VERTICAL else RadioGroup.HORIZONTAL
+        }
         val choices = TypeFilter.entries.associateBy { View.generateViewId() }
         choices.forEach { (choiceId, filter) ->
             options.addView(RadioButton(activityContext).apply {
@@ -553,7 +620,7 @@ internal class VisionInspectUi(
                 text = filter.title
                 setTextColor(Color.WHITE)
                 minHeight = dp(48)
-            }, RadioGroup.LayoutParams(0, -2, 1f))
+            }, if (stacked) RadioGroup.LayoutParams(-1, -2) else RadioGroup.LayoutParams(0, -2, 1f))
             if (filter == initial) options.check(choiceId)
         }
         options.setOnCheckedChangeListener { _, id -> choices[id]?.let(changed) }
@@ -567,6 +634,8 @@ internal class VisionInspectUi(
             ?: VisionInspectCrop.around(0.5f, 0.5f)
         var draft = original
         val page = page(if (item == null) "Draw manual crop" else "Adjust crop") { showBatchReview(active) }
+        val editorGeneration = generation
+        fun canEdit() = generation == editorGeneration && batch === active && foreground() && !isBusy
         if (item == null && active.forceManual) {
             page.addView(label("No detection is selected. The starting box marks the area you checked."))
         }
@@ -579,11 +648,16 @@ internal class VisionInspectUi(
         val y = slider(page, "Crop vertical center", 100, (draft.centerY * 100).roundToInt())
         val size = slider(page, "Crop size", 200, 100)
         var sizeBase = original
-        fun update(crop: VisionInspectCrop) {
+        fun update(crop: VisionInspectCrop, resetSize: Boolean = false) {
+            if (!canEdit()) return
             draft = crop.forReview()
             image.showCrop(draft, adjusting = true)
             x.progress = (draft.centerX * 100).roundToInt()
             y.progress = (draft.centerY * 100).roundToInt()
+            if (resetSize) {
+                sizeBase = draft
+                size.progress = 100
+            }
         }
         observeSlider(x) { update(draft.withCenter(it / 100f, draft.centerY)) }
         observeSlider(y) { update(draft.withCenter(draft.centerX, it / 100f)) }
@@ -591,14 +665,10 @@ internal class VisionInspectUi(
             val scale = if (it <= 100) 0.25f + 0.0075f * it else 1f + 0.02f * (it - 100)
             update(sizeBase.withScale(scale).withCenter(draft.centerX, draft.centerY))
         }
-        image.onDrawCrop = { crop ->
-            update(crop)
-            sizeBase = draft
-            size.progress = 100
-        }
+        image.onDrawCrop = { update(it, resetSize = true) }
         val result = status(page, "")
         button(page, "Done") {
-            if (batch !== active || isBusy) return@button
+            if (!canEdit()) return@button
             if (item != null && draft == original) {
                 showBatchReview(active)
                 return@button
@@ -617,16 +687,13 @@ internal class VisionInspectUi(
                 // Class describes only detector-confirmed pixels. Retain any prior person warning.
                 item.overlapsPerson = item.overlapsPerson || item.person || overlaps
                 item.detectedLabel = null
-                if (item.label != MANUAL_CROP) {
-                    if (item.name == item.label) item.name = ADJUSTED_CROP
-                    item.label = ADJUSTED_CROP
-                }
+                if (item.label != MANUAL_CROP) item.label = ADJUSTED_CROP
                 item.selected = false // A changed crop requires a fresh selection.
             }
             active.filter = TypeFilter.ALL
             showBatchReview(active)
         }
-        button(page, "Cancel", ::back)
+        button(page, "Cancel", pageAction(::back))
     }
 
     private fun observeSlider(bar: SeekBar, changed: (Int) -> Unit) {
@@ -679,10 +746,12 @@ internal class VisionInspectUi(
         showCaptureGallery(message, verified = readback, savedBatch = true)
     }
 
-    private fun addBatchScanAgain(page: LinearLayout) {
+    private fun addBatchScanAgain(page: LinearLayout): Button {
         hideScanUntilReady = true
-        scanAgainButton = button(page, "Scan again", ::scanAgain)
+        val scan = button(page, "Scan again", pageAction(::scanAgain))
+        scanAgainButton = scan
         setScanAgainReady(scanAgainReady)
+        return scan
     }
 
     // Compatibility for older camera callers. There is only one user-facing Library.
@@ -703,11 +772,14 @@ internal class VisionInspectUi(
         page.requestFocus()
         page.addView(label("Saved crops and recognition references stay on this device."))
         if (message != null) status(page, message)
-        if (savedBatch) addBatchScanAgain(page)
+        if (savedBatch) {
+            addBatchScanAgain(page)
+            button(page, "Return to camera", pageAction(::back))
+        }
         val loading = status(page, "Loading Library…")
         val content = LinearLayout(activityContext).apply { orientation = LinearLayout.VERTICAL }
         page.addView(content)
-        button(page, "Close", ::back)
+        if (!savedBatch) button(page, "Close", ::back)
         val warnReferences = writeNotice.needsReadback
         run(task = {
             val captures = if (verified != null) Result.success(verified) else runCatching { captureStore.gallery() }
@@ -1181,6 +1253,12 @@ internal class VisionInspectUi(
         }
     }
 
+    // Detached controls must not invoke actions against a replacement page's state.
+    private fun pageAction(action: () -> Unit): () -> Unit {
+        val pageGeneration = generation
+        return { if (generation == pageGeneration && isOpen && foreground()) action() }
+    }
+
     private fun page(title: String, onBack: () -> Unit = ::dismiss): LinearLayout = layoutPage(title, onBack)
 
     private fun layoutPage(title: String, onBack: () -> Unit = ::dismiss, footer: LinearLayout? = null): LinearLayout {
@@ -1232,6 +1310,8 @@ internal class VisionInspectUi(
         batchEditor = null
         thumbnails.forEach { it.setImageDrawable(null) }
         thumbnails.clear()
+        reviewChoices.forEach { it.setCompoundDrawablesRelative(null, null, null, null) }
+        reviewChoices.clear()
         panel?.let {
             val input = it.findFocus()
             if (input is EditText) {
@@ -1270,7 +1350,7 @@ internal class VisionInspectUi(
         text = value
         setTextColor(Color.WHITE)
         minHeight = dp(48)
-        page.addView(this)
+        page.addView(this, LinearLayout.LayoutParams(-1, -2))
     }
     private fun field(page: LinearLayout, title: String, value: String, maximum: Int, multiline: Boolean = false) =
         EditText(activityContext).apply {

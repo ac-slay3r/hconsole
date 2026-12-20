@@ -33,7 +33,7 @@ class VisionCameraContract(unittest.TestCase):
     def test_background_and_permission_callbacks_cannot_start_camera(self):
         activity = self.source('VisionActivity.kt')
         self.assertEqual(activity.count('ProcessCameraProvider.getInstance('), 1)
-        self.assertIn('setOnClickListener { startFromUser() }', activity)
+        self.assertIn('cameraAction("Start camera") { startFromUser() }', activity)
         permission = activity.split('override fun onRequestPermissionsResult(', 1)[1].split('private fun', 1)[0]
         self.assertNotIn('startFromUser()', permission)
         self.assertNotIn('bindCamera', permission)
@@ -81,7 +81,6 @@ class VisionCameraContract(unittest.TestCase):
         self.assertIn('ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST', activity)
         self.assertRegex(activity, r'active\.dispatch\.readFresh\(image::close\)')
         self.assertIn('postDelayed(expireFrame, remaining)', activity)
-        self.assertIn('it.label == "Person"', activity)
 
     def test_accessible_count_tracks_only_visible_boxes(self):
         activity = self.source('VisionActivity.kt')

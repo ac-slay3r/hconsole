@@ -86,13 +86,15 @@ class VisionInspectTest(unittest.TestCase):
     def test_only_capture_review_offers_crop_adjustment(self):
         ui = self.source('VisionInspectUi.kt')
         form = ui.split('private fun showReview(', 1)[1].split('\n    private fun ', 1)[0]
+        batch = ui.split('private fun showBatchReview(', 1)[1].split('\n    private fun ', 1)[0]
         preview = ui.split('private fun showCrop(', 1)[1].split('\n    private fun ', 1)[0]
         self.assertNotIn('Adjust crop', form)
         self.assertIn('Capture review', form)
         self.assertIn('adjusting = false', preview)
         self.assertNotIn('fun adjustCrop(', ui)
         self.assertNotIn('active.crop =', ui)
-        self.assertIn('"Adjust crop") { if (!isBusy) adjustBatchCrop(', ui)
+        self.assertIn('text = "Adjust crop"', batch)
+        self.assertIn('adjustBatchCrop(active, active.items[index])', batch)
 
     def test_no_saved_objects_is_a_normal_result_and_matches_stay_uncertain(self):
         ui = self.source('VisionInspectUi.kt')

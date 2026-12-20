@@ -21,9 +21,10 @@ class VisionBatchUiTest(unittest.TestCase):
             self.fail(f'missing {name}()')
         return re.split(r'\n    (?:private |override )?fun ', self.ui[match.start():], maxsplit=1)[0]
 
-    def test_actual_capture_editor_downgrades_changed_pixels_and_handles_forced_manual(self):
-        # Execute the real editor closures with simple view/bitmap ports on the JVM.
+    def test_actual_review_and_editor_actions_preserve_explicit_selection_and_provenance(self):
+        # Execute the real review/editor closures with simple view/bitmap ports on the JVM.
         item = self.ui.split('private class BatchItem(', 1)[1].split('private data class SelectedCrop', 1)[0]
+        selected = self.ui.split('private data class SelectedCrop(', 1)[1].split('private class BatchReview', 1)[0]
         review = self.ui.split('private class BatchReview(', 1)[1].split('\n    fun openReview(', 1)[0]
         wrapper = '''package com.hermesagent.hermes_android.vision
             import kotlin.math.roundToInt
@@ -36,34 +37,118 @@ class VisionBatchUiTest(unittest.TestCase):
                 private var batch: BatchReview? = null
                 private var batchEditor: CropImage? = null
                 private var currentPage = LinearLayout("Initial")
+                private var currentFooter = LinearLayout("Footer")
+                private var filterChanged: ((TypeFilter) -> Unit)? = null
+                private val reviewChoices = mutableListOf<CheckBox>()
+                private var generation = 0L
                 private val isBusy = false
-                private val isOpen = false
+                private var isOpen = false
+                private var backAction: () -> Unit = ::dismiss
+                private var scanAgainReady = true
+                private var hideScanUntilReady = false
+                private var scanAgainButton: Button? = null
+                var restarts = 0
+                    private set
+                private val onScanAgain: (() -> Unit) -> Unit = { dismiss -> restarts++; dismiss() }
                 private fun foreground() = true
-                private fun page(title: String, back: () -> Unit = {}) = LinearLayout(title).also { currentPage = it }
+                private fun removePanel() {
+                    scanAgainButton = null
+                    hideScanUntilReady = false
+                    batchEditor = null
+                    reviewChoices.clear()
+                    isOpen = false
+                }
+                private fun dismiss() {
+                    generation++
+                    removePanel()
+                    clearBatch()
+                    currentPage = LinearLayout("Camera")
+                }
+                private fun page(title: String, back: () -> Unit = ::dismiss) = LinearLayout(title).also {
+                    generation++
+                    removePanel()
+                    backAction = back
+                    isOpen = true
+                    currentPage = it
+                }
+                private fun layoutPage(title: String, footer: LinearLayout) = page(title).also { currentFooter = footer }
                 private fun label(text: String) = Text(text)
-                private fun status(page: LinearLayout, text: String) = Text(text)
-                private fun button(page: LinearLayout, text: String, action: () -> Unit) { page.actions[text] = action }
+                private fun status(page: LinearLayout, text: String) = Text(text).also { page.addView(it) }
+                private fun button(page: LinearLayout, value: String, action: (() -> Unit)? = null) =
+                    Button(activityContext).apply {
+                        text = value
+                        if (action != null) setOnClickListener { if (foreground()) action() }
+                        page.addView(this)
+                    }
+                private fun typeFilter(page: LinearLayout, initial: TypeFilter, stacked: Boolean, changed: (TypeFilter) -> Unit) {
+                    filterChanged = changed
+                }
+                private fun saveBatch(selected: List<SelectedCrop>, result: Text, setBusy: (Boolean) -> Unit) {
+                    dispatched.add(selected.map { it.kind.name })
+                }
                 private fun slider(page: LinearLayout, title: String, max: Int, value: Int) = Slider(value)
                 private fun observeSlider(slider: Slider, changed: (Int) -> Unit) = Unit
                 private fun dp(n: Int) = n
-                private fun back() = Unit
-                private fun showBatchReview(active: BatchReview) { batchEditor = null }
+                private fun back() { if (isOpen) backAction() }
+                fun closePage() { if (isOpen) dismiss() }
+                fun title() = currentPage.title
                 fun rows(): List<List<Any?>> = batch!!.items.map {
                     listOf(it.detectedLabel, it.person, it.overlapsPerson, it.selected, it.bitmap.sourceCrop)
                 }
+                val dispatched = mutableListOf<List<String>>()
+                fun choice(index: Int) = reviewChoices[index]
+                fun adjustChoice(index: Int) = currentPage.descendants().filterIsInstance<Button>()
+                    .filter { it.text == "Adjust crop" }.elementAt(index)
+                fun action(label: String, prefix: Boolean = false) = currentPage.descendants().filterIsInstance<Button>()
+                    .single { if (prefix) it.text.startsWith(label) else it.text == label }
+                fun pinnedSave() = currentFooter.descendants().filterIsInstance<Button>().single()
+                fun setFilter(filter: String) = filterChanged!!.invoke(TypeFilter.valueOf(filter))
+                fun drawManual() = action("Draw manual crop").tap()
                 fun editFirstRow() = adjustBatchCrop(batch!!, batch!!.items.first())
                 fun draw(crop: VisionInspectCrop) = batchEditor!!.onDrawCrop!!.invoke(crop)
-                fun pressDone() = currentPage.actions.getValue("Done").invoke()
+                fun pressDone() = action("Done").tap()
                 fun editorFrame() = batchEditor?.frame
                 fun editorDraft() = batchEditor?.draft
+                fun editor() = batchEditor!!
         '''
         with tempfile.TemporaryDirectory(prefix='vision-editor-source-') as output:
             source = Path(output) / 'BatchWorker.kt'
-            source.write_text(wrapper + 'private class BatchItem(' + item + 'private class BatchReview(' + review
-                              + '\n' + self.method('openBatchReview') + 'private ' + self.method('adjustBatchCrop')
+            methods = '\n'.join('private ' + self.method(name) for name in (
+                'showBatchReview', 'reviewCropChoice', 'checkBox', 'adjustBatchCrop',
+                'scanAgain', 'clearBatch', 'addBatchScanAgain', 'pageAction',
+            ))
+            source.write_text(wrapper + 'private class BatchItem(' + item + 'private data class SelectedCrop(' + selected
+                              + 'private class BatchReview(' + review + '\n' + self.method('openBatchReview')
+                              + methods + '\n' + self.method('setScanAgainReady')
                               + '\n}', encoding='utf-8')
             camera.VisionCameraContract().run_kotlin_contract(str(source), 'VisionBatchEditorUiHostTest.kt',
                                                               'VisionInspectCrop.kt', 'VisionDetectionGeometry.kt')
+
+    def test_review_uses_one_native_checkbox_touch_target_and_no_inline_editor(self):
+        form = self.method('showBatchReview')
+        choice = self.method('reviewCropChoice')
+        self.assertIn('checkBox(', choice)
+        self.assertIn('setCompoundDrawablesRelative(', choice)
+        self.assertNotIn('setOnClickListener', choice)
+        self.assertEqual(1, form.count('check.setOnClickListener'))
+        self.assertNotIn('setOnCheckedChangeListener', form)
+        self.assertNotIn('field(', form)
+        self.assertNotIn('EditText', form)
+        self.assertIn('"Adjust crop"', form)
+        self.assertIn('"Return to camera", pageAction(::back)', form)
+        self.assertIn('addBatchScanAgain(', form)
+        self.assertIn('"Label"', self.method('showSavedCapture'))
+
+    def test_review_discloses_bulk_actions_without_a_dialog_and_keeps_save_pinned(self):
+        form = self.method('showBatchReview')
+        self.assertIn('layoutPage("Capture review", footer = footer)', form)
+        self.assertIn('button(footer,', form)
+        self.assertIn('"Select visible objects"', form)
+        self.assertIn('"Clear selection (all crops)"', form)
+        self.assertIn('"Filter & selection', form)
+        self.assertIn('selectVisibleObjects()', form)
+        self.assertIn('clearSelection()', form)
+        self.assertNotIn('Dialog', form)
 
     def test_focused_and_empty_review_share_manual_crop_and_explicit_save(self):
         opening = self.method('openBatchReview')
@@ -109,10 +194,10 @@ class VisionBatchUiTest(unittest.TestCase):
         self.assertIn('selected = box === target && !overlapsPerson && (!person || explicitlyTargetedPerson)', review)
         self.assertIn('expectedLabel.equals("Person", ignoreCase = true)', review)
         form = self.method('showBatchReview')
-        self.assertIn('isChecked = item.selected', form)
+        self.assertIn('check.isChecked = active.items.getOrNull(index)?.selected == true', form)
         self.assertNotIn('Include all people', form)
         self.assertIn('"Save selected ($count)"', form)
-        self.assertIn('field(choices, "Label for ${item.label}"', form)
+        self.assertNotIn('field(', form)
 
     def test_mixed_crops_require_their_own_opt_in(self):
         review = self.method('openBatchReview')
@@ -120,19 +205,20 @@ class VisionBatchUiTest(unittest.TestCase):
         self.assertIn('val effectiveCrop = box.crop.forReview()', review)
         self.assertIn('CropImage.copyCrop(bitmap, effectiveCrop)', review)
         self.assertIn('CropImage.overlapsPerson(bitmap, effectiveCrop, personRegions)', review)
-        form = self.method('showBatchReview')
-        self.assertIn('if (item.overlapsPerson)', form)
-        self.assertIn('May include a detected person', form)
+        choice = self.method('reviewCropChoice')
+        self.assertIn('if (item.overlapsPerson)', choice)
+        self.assertIn('May include a detected person', choice)
         adjusted = self.method('adjustBatchCrop')
         self.assertIn('item.overlapsPerson = item.overlapsPerson ||', adjusted)
         self.assertIn('item.selected = false', adjusted)
 
     def test_review_filter_only_changes_visibility_and_saves_all_explicit_selections(self):
         form = self.method('showBatchReview')
-        filter_body = self.method('showReviewFilter')
+        filter_body = form.split('fun renderFilter()', 1)[1].split('disclosure.setOnClickListener', 1)[0]
         self.assertIn('row.visibility', filter_body)
         self.assertNotIn('.selected =', filter_body)
-        self.assertIn('showReviewFilter(', form)
+        self.assertNotIn('saveBatch(', filter_body)
+        self.assertIn('typeFilter(typeOptions, active.filter, stacked = true)', filter_body)
         self.assertIn('active.items.count { it.selected }', form)
         self.assertIn('active.items.filter { it.selected }', form)
         self.assertNotIn('active.filter', self.method('saveBatch'))
@@ -157,7 +243,6 @@ class VisionBatchUiTest(unittest.TestCase):
         self.assertNotIn('val person: Boolean', item)
         self.assertIn('val person get() = detectedLabel.equals("Person", ignoreCase = true)', item)
         self.assertIn('item.selected = false', changed)
-        self.assertIn('if (item.name == item.label) item.name = ADJUSTED_CROP', changed)
         self.assertIn('item.label = ADJUSTED_CROP', changed)
         save = self.method('showBatchReview')
         self.assertIn('else -> VisionCaptureKind.UNKNOWN', save)
@@ -206,7 +291,7 @@ class VisionBatchUiTest(unittest.TestCase):
         form = self.method('showBatchReview')
         self.assertLess(form.index('save.setOnClickListener'), form.index('saveBatch('))
         self.assertIn('item.bitmap', form)
-        self.assertIn('setImageBitmap(item.bitmap)', form)
+        self.assertIn('BitmapDrawable(resources, item.bitmap)', self.method('reviewCropChoice'))
         save = self.method('saveBatch')
         self.assertLess(save.index('captureWriteNotice.needsReadback'), save.index('encodeJpeg('))
         self.assertIn('selected.map', save)
@@ -217,8 +302,8 @@ class VisionBatchUiTest(unittest.TestCase):
         self.assertNotIn('VisionObjectEmbedder', save)
         self.assertEqual(self.ui.count('captureStore.save('), 1)
         self.assertIn('savedBatch = true', self.method('showBatchResult'))
-        self.assertIn('if (savedBatch) addBatchScanAgain(page)', self.method('showCaptureGallery'))
-        self.assertIn('"Scan again", ::scanAgain', self.method('addBatchScanAgain'))
+        self.assertRegex(self.method('showCaptureGallery'), r'if \(savedBatch\) \{\s*addBatchScanAgain\(page\)')
+        self.assertIn('"Scan again", pageAction(::scanAgain)', self.method('addBatchScanAgain'))
 
     def test_capture_delete_requires_confirmation_and_its_own_readback(self):
         gallery = self.method('showCaptureGallery')

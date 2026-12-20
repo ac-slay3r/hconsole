@@ -5,6 +5,16 @@ import test_vision_camera as camera
 
 
 class VisionTapCameraUiTest(unittest.TestCase):
+    def test_check_center_is_a_labeled_preview_action_outside_the_pixel_surface(self):
+        activity = camera.VisionCameraContract().source('VisionActivity.kt')
+        position = activity.find('private fun buildPreviewChrome(')
+        self.assertGreaterEqual(position, 0, 'Place Check center in the preview, not the bottom camera controls')
+        chrome = activity[position:].split('\n    private ', 1)[0]
+        self.assertIn('cameraAction("Check center")', chrome)
+        self.assertIn('contentDescription = "Check center of camera preview"', chrome)
+        self.assertLess(chrome.index('addView(inspect,'), chrome.index('addView(viewport,'))
+        self.assertNotRegex(chrome, r'Dialog|PopupWindow|startActivity|requestFocus')
+
     def test_live_overlay_draws_boxes_but_tap_cannot_use_them_as_frozen_identity(self):
         activity = camera.VisionCameraContract().source('VisionActivity.kt')
         touch = activity.split('override fun onTouchEvent(', 1)[1].split('override fun ', 1)[0]
@@ -40,7 +50,7 @@ class VisionTapCameraUiTest(unittest.TestCase):
     def test_preview_explains_tap_and_offers_check_center_without_boxes(self):
         activity = camera.VisionCameraContract().source('VisionActivity.kt')
         self.assertIn('Tap the preview', activity)
-        self.assertIn('text = "Check center"', activity)
+        self.assertIn('cameraAction("Check center")', activity)
         self.assertIn('capturePreview(this@VisionActivity.overlay.centerRequest())', activity)
         center = activity.split('fun centerRequest()', 1)[1].split('private fun ', 1)[0]
         self.assertIn('VisionPreviewTap(width / 2f, height / 2f)', center)

@@ -27,8 +27,6 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -84,7 +82,6 @@ class VisionActivity : ComponentActivity() {
     private var permissionPending = false
     private var closingSession = false
     private var session: Session? = null
-    private var peopleOnly = true
     private var latest: Frame? = null
     private val expireFrame = Runnable {
         latest = null
@@ -119,8 +116,7 @@ class VisionActivity : ComponentActivity() {
             setPadding(dp(16), dp(8), dp(16), dp(4))
         }
         header.addView(text("Live detection", 22f).apply { isAccessibilityHeading = true })
-        header.addView(text("Tap the preview or use Check center to freeze and crop.", 14f))
-        header.addView(text("On-device only. Only crops you explicitly save are kept.", 14f))
+        header.addView(text("On-device. Only crops you save are kept.", 14f))
         root.addView(header)
 
         previewHost = FrameLayout(this).apply {
@@ -130,89 +126,14 @@ class VisionActivity : ComponentActivity() {
         overlay = BoxOverlay().apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         previewHost.addView(overlay, fillPreview())
         installPreview()
-        root.addView(BoundedPreviewViewport().apply { addView(previewHost, ViewGroup.LayoutParams(-1, -1)) },
-            LinearLayout.LayoutParams(-1, 0, 1f))
+        val viewport = BoundedPreviewViewport().apply { addView(previewHost, ViewGroup.LayoutParams(-1, -1)) }
+        root.addView(buildPreviewChrome(viewport), LinearLayout.LayoutParams(-1, 0, 1f))
 
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(4), dp(12), dp(4))
         }
-        val filter = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        val people = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "People only"
-            setTextColor(Color.WHITE)
-            minHeight = dp(48)
-        }
-        val all = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "All objects"
-            setTextColor(Color.WHITE)
-            minHeight = dp(48)
-        }
-        filter.addView(people, RadioGroup.LayoutParams(0, -2, 1f))
-        filter.addView(all, RadioGroup.LayoutParams(0, -2, 1f))
-        filter.check(people.id)
-        filter.setOnCheckedChangeListener { _, checked ->
-            peopleOnly = checked == people.id
-            val active = session
-            val frame = latest
-            if (active != null && frame != null) render(active, frame) else overlay.show(emptyList())
-        }
-        controls.addView(filter)
-        val actions = LinearLayout(this)
-        start = Button(this).apply {
-            text = "Start camera"
-            setOnClickListener { startFromUser() }
-        }
-        stop = Button(this).apply {
-            text = "Stop camera"
-            setOnClickListener { stopSession(IDLE) }
-        }
-        cancelCapture = Button(this).apply {
-            text = "Cancel capture"
-            visibility = View.INVISIBLE
-            setOnClickListener { stopSession(IDLE) }
-        }
-        actions.addView(start, LinearLayout.LayoutParams(0, -2, 1f))
-        actions.addView(FrameLayout(this).apply {
-            // INVISIBLE children still take part in measurement. Reserve the larger
-            // wrapped label before entering frozen state, including at large font scales.
-            addView(stop, FrameLayout.LayoutParams(-1, -2))
-            addView(cancelCapture, FrameLayout.LayoutParams(-1, -2))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        controls.addView(actions)
-        val objectActions = LinearLayout(this)
-        inspect = Button(this).apply {
-            text = "Check center"
-            contentDescription = "Check center of camera preview"
-            minHeight = dp(48)
-            setOnClickListener { capturePreview(this@VisionActivity.overlay.centerRequest()) }
-        }
-        captureButton = Button(this).apply {
-            text = "Capture"
-            minHeight = dp(48)
-            setOnClickListener { capturePreview() }
-        }
-        reviewFrozen = Button(this).apply {
-            text = "Review frozen frame"
-            minHeight = dp(48)
-            visibility = View.INVISIBLE
-            setOnClickListener { openFrozenReview() }
-        }
-        library = Button(this).apply {
-            text = "Library"
-            minHeight = dp(48)
-            setOnClickListener { openLibrary() }
-        }
-        objectActions.addView(inspect, LinearLayout.LayoutParams(0, -2, 1f))
-        objectActions.addView(captureButton, LinearLayout.LayoutParams(0, -2, 1f))
-        controls.addView(FrameLayout(this).apply {
-            // Both actions stay measured, so freezing cannot change the preview geometry.
-            addView(objectActions, FrameLayout.LayoutParams(-1, -2))
-            addView(reviewFrozen, FrameLayout.LayoutParams(-1, -2))
-        })
-        controls.addView(library, LinearLayout.LayoutParams(-1, -2))
+        buildStageActions(controls)
         status = text(IDLE, 14f).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             gravity = Gravity.CENTER_VERTICAL
@@ -221,12 +142,6 @@ class VisionActivity : ComponentActivity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         controls.addView(status)
-        detectionCount = text("Detections: 0", 14f).apply {
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            setSingleLine(true)
-        }
-        controls.addView(detectionCount)
         root.addView(controls)
         val inspectionState = ViewModelProvider(this)[InspectionState::class.java]
         inspection = VisionInspectUi(this, host, root, ::canUseCamera, inspectionState.writeNotice,
@@ -236,6 +151,60 @@ class VisionActivity : ComponentActivity() {
         setContentView(host)
         host.requestApplyInsets()
         updateControls()
+    }
+
+    private fun buildPreviewChrome(viewport: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(Color.BLACK)
+        // Reserve an edge strip within the preview panel, outside the camera pixels.
+        // Check center never covers a detection or intercepts a tap on those pixels.
+        val strip = LinearLayout(this@VisionActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+            detectionCount = text("Detections: 0", 14f).apply {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_NONE
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                setLines(2)
+                gravity = Gravity.CENTER_VERTICAL
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            inspect = cameraAction("Check center") { capturePreview(this@VisionActivity.overlay.centerRequest()) }
+            inspect.contentDescription = "Check center of camera preview"
+            addView(detectionCount, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(inspect, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        addView(strip, LinearLayout.LayoutParams(-1, -2))
+        addView(viewport, LinearLayout.LayoutParams(-1, 0, 1f))
+    }
+
+    private fun buildStageActions(controls: LinearLayout) {
+        start = cameraAction("Start camera") { startFromUser() }
+        captureButton = cameraAction("Capture") { capturePreview() }
+        reviewFrozen = cameraAction("Review frozen frame", ::openFrozenReview)
+        controls.addView(actionSlot(start, captureButton, reviewFrozen), LinearLayout.LayoutParams(-1, -2))
+
+        stop = cameraAction("Stop camera") { stopSession(IDLE) }
+        cancelCapture = cameraAction("Cancel capture") { stopSession(IDLE) }
+        library = cameraAction("Library", ::openLibrary)
+        val secondary = LinearLayout(this)
+        secondary.addView(actionSlot(stop, cancelCapture), LinearLayout.LayoutParams(0, -2, 1f))
+        secondary.addView(library, LinearLayout.LayoutParams(0, -2, 1f))
+        controls.addView(secondary, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    private fun actionSlot(vararg actions: Button) = FrameLayout(this).apply {
+        // Measure every wrapped label, even when INVISIBLE, to keep the viewport fixed.
+        // Separate views keep a queued click on one stage from invoking the next stage.
+        actions.forEach { addView(it, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL)) }
+    }
+
+    private fun cameraAction(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        setAllCaps(false)
+        minHeight = dp(48)
+        visibility = View.INVISIBLE
+        isEnabled = false
+        setOnClickListener { if (isEnabled && visibility == View.VISIBLE) action() }
     }
 
     override fun onResume() {
@@ -648,8 +617,7 @@ class VisionActivity : ComponentActivity() {
         if (!frame.age.isFresh()) return
         val target = previewView.outputTransform ?: return
         val transform = CoordinateTransform(frame.source, target)
-        val labels = frame.detections.asSequence().filter { !peopleOnly || it.label == "Person" }
-        val boxes = labels.mapNotNull { box ->
+        val boxes = frame.detections.mapNotNull { box ->
             // The detector normalizes to the *rotated, cropped* bitmap, not the raw proxy.
             val rect = RectF(box.left * frame.width, box.top * frame.height,
                 box.right * frame.width, box.bottom * frame.height)
@@ -657,7 +625,7 @@ class VisionActivity : ComponentActivity() {
             transform.mapRect(rect)
             if (!rect.intersect(0f, 0f, overlay.width.toFloat(), overlay.height.toFloat())) return@mapNotNull null
             Box(rect, box.label)
-        }.toList()
+        }
         if (!requireForeground(active)) return
         val remaining = frame.age.remainingMillis()
         if (remaining <= 0L) return
@@ -709,25 +677,28 @@ class VisionActivity : ComponentActivity() {
         val available = canUseCamera() && !inspection.isOpen
         val cameraReady = canUseCamera() && !permissionPending && !closingSession && session == null &&
             pendingCapture == null && startViewport() != null
-        start.isEnabled = available && cameraReady
         inspection.setScanAgainReady(cameraReady && !inspection.isBusy &&
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
         val frozen = pendingCapture
-        stop.visibility = if (frozen == null) View.VISIBLE else View.INVISIBLE
-        stop.isEnabled = available && session != null && frozen == null
-        cancelCapture.visibility = if (frozen == null) View.INVISIBLE else View.VISIBLE
-        cancelCapture.isEnabled = available && frozen != null
-        inspect.isEnabled = available && !inspection.isBusy && pendingCapture == null && session != null &&
+        val running = frozen == null && session != null
+        val captureReady = available && !inspection.isBusy && running &&
             previewView.previewStreamState.value == PreviewView.StreamState.STREAMING
-        captureButton.isEnabled = inspect.isEnabled
-        inspect.visibility = if (frozen == null) View.VISIBLE else View.INVISIBLE
-        captureButton.visibility = inspect.visibility
-        reviewFrozen.visibility = if (frozen == null) View.INVISIBLE else View.VISIBLE
-        reviewFrozen.isEnabled = available && frozen?.review?.isReady == true
-        if (reviewFrozen.isEnabled) status.text = "Frame frozen. Review this image before choosing crops."
-        library.isEnabled = available && !inspection.isBusy && pendingCapture == null
-        inspectBack.isEnabled = inspection.isOpen || pendingCapture != null
+        val reviewReady = available && !inspection.isBusy && frozen?.review?.isReady == true
+        showAction(start, !running && frozen == null, available && cameraReady)
+        showAction(captureButton, running, captureReady)
+        showAction(reviewFrozen, frozen != null, reviewReady)
+        showAction(stop, running, available)
+        showAction(cancelCapture, frozen != null, available)
+        showAction(inspect, captureReady, captureReady)
+        showAction(library, true, available && !inspection.isBusy && frozen == null)
+        if (reviewReady) status.text = "Frame frozen. Review this image before choosing crops."
+        inspectBack.isEnabled = inspection.isOpen || frozen != null
         overlay.invalidate()
+    }
+
+    private fun showAction(button: Button, visible: Boolean, enabled: Boolean) {
+        button.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        button.isEnabled = visible && enabled
     }
 
     private fun fillPreview() = FrameLayout.LayoutParams(-1, -1)
@@ -947,7 +918,7 @@ class VisionActivity : ComponentActivity() {
         const val MAX_BOX_AGE_MS = 750L
         const val SNAPSHOT_UNAVAILABLE = "Could not freeze a camera frame. Try again."
         const val IDLE = "Camera off. Tap Start when ready."
-        const val LIVE = "Camera on · tap Capture or the preview"
+        const val LIVE = "Tap the preview or Capture."
         const val RESIZED = "Preview changed. Tap Start to reopen the camera."
     }
 }
