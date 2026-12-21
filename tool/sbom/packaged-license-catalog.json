@@ -2,6 +2,12 @@
   "schema": 1,
   "entries": [
     {
+      "pathPattern": "^(base/)?assets/flutter_assets/assets/voice_starters/field_notes\\.wav$",
+      "component": "hconsole Field Notes synthetic voice starter reference",
+      "license": "GPL-3.0-only",
+      "evidence": "ASSET_PROVENANCE.md"
+    },
+    {
       "pathPattern": "^assets/vision/object_embedder\\.tflite$",
       "component": "Google MediaPipe MobileNetV3 Small image embedder float32 v1",
       "license": "Apache-2.0",

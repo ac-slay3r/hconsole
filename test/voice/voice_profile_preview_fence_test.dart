@@ -53,7 +53,8 @@ void main() {
         selection: selection,
         checkModel: () async => true,
         readLegacyReference: () async => null,
-        prepareAudio: () async {
+        prepareAudio: (isCurrent) async {
+          expect(isCurrent(), isTrue);
           if (++preparations != 1) return;
           reached.complete();
           await release.future;
@@ -112,7 +113,7 @@ void main() {
         selection: selection,
         checkModel: () async => true,
         readLegacyReference: () async => null,
-        prepareAudio: () async {},
+        prepareAudio: (isCurrent) async => expect(isCurrent(), isTrue),
         canOwnAudio: () => true,
         synthesize: (_, _, _, _) async {
           reached.complete();

@@ -138,6 +138,25 @@ class SbomGeneratorTest(unittest.TestCase):
                     ],
                 )
 
+    def test_source_and_packaged_inventories_record_the_starter_wave(self):
+        path = "assets/voice_starters/field_notes.wav"
+        entries = {entry["path"]: entry for entry in self.sbom.source_assets()}
+        self.assertIn(path, entries)
+        source = entries[path]
+        self.assertEqual(source["kind"], "asset")
+        self.assertEqual(source["license"], "GPL-3.0-only")
+        self.assertEqual(source["licenseEvidence"], "ASSET_PROVENANCE.md")
+
+        artifact = self.directory / "fixture.apk"
+        packaged_path = "assets/flutter_assets/" + path
+        with zipfile.ZipFile(artifact, "w") as archive:
+            archive.write(ROOT / path, packaged_path)
+        (packaged,) = self.sbom.artifact_entries(artifact)
+        self.assertEqual(packaged["path"], packaged_path)
+        for field in ("kind", "sha256", "size", "license", "licenseEvidence"):
+            with self.subTest(field=field):
+                self.assertEqual(packaged[field], source[field])
+
     def test_artifact_archive_inventory_hashes_aar_and_jar_entries(self):
         artifact = self.directory / "release.aab"
         with zipfile.ZipFile(artifact, "w") as archive:

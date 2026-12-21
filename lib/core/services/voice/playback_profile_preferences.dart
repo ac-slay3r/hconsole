@@ -23,6 +23,9 @@ final class PlaybackProfilePreferences extends ChangeNotifier {
 
   final SharedPreferences _prefs;
   final _acknowledged = <String, String?>{};
+  // Entries exist during dispatch and until a positive acknowledgement. Even
+  // a failed clear (with no candidate ID to add) makes the key uncertain.
+  final _possiblyPersisted = <String, Set<String>>{};
   final _writing = <String>{};
 
   static String _defaultKey(PlaybackProfileRoute route) =>
@@ -37,32 +40,59 @@ final class PlaybackProfilePreferences extends ChangeNotifier {
           _ => '',
         };
 
-  String? defaultId(PlaybackProfileRoute route) => _read(_defaultKey(route));
+  String? defaultId(PlaybackProfileRoute route) {
+    final key = _defaultKey(route);
+    final acknowledged = _read(key);
+    // No acknowledged local voice for Manual while an explicit choice is
+    // uncertain. Fail local as for a corrupt ID; never use the standard voice.
+    if (route == PlaybackProfileRoute.manualReadAloud &&
+        acknowledged == null &&
+        _possiblyPersisted.containsKey(key)) {
+      return '';
+    }
+    return acknowledged;
+  }
+
+  bool selectionUncertain(PlaybackProfileRoute route) =>
+      _possiblyPersisted.containsKey(_defaultKey(route));
+
+  /// Later speculative cache values can hide an earlier write that reached
+  /// storage. Protect all candidates until an acknowledged replacement.
+  bool references(String id) => PlaybackProfileRoute.values.any((route) {
+    final key = _defaultKey(route);
+    return _read(key) == id ||
+        _prefs.get(key) == id ||
+        (_possiblyPersisted[key]?.contains(id) ?? false);
+  });
 
   Future<bool> setDefault(
     PlaybackProfileRoute route,
-    String? id,
-    Future<bool> Function() validate,
-  ) => _write(_defaultKey(route), id, validate);
-
-  Future<bool> _write(
-    String key,
-    String? id,
-    Future<bool> Function() validate,
-  ) async {
-    if (!_writing.add(key)) return false;
+    String? id, {
+    required bool Function() isCurrent,
+    Future<bool> Function(Future<bool> Function() commit)? withReference,
+  }) async {
+    final key = _defaultKey(route);
+    if (!isCurrent() || !_writing.add(key)) return false;
     try {
-      if (!await validate()) return false;
-      final prior = _read(key);
-      if (prior == id) return true;
-      _acknowledged[key] = prior;
-      final saved = id == null
-          ? await _prefs.remove(key)
-          : await _prefs.setString(key, id);
-      if (!saved) return false;
-      _acknowledged[key] = id;
-      notifyListeners();
-      return true;
+      Future<bool> commit() async {
+        if (!isCurrent()) return false;
+        final prior = _read(key);
+        if (prior == id && !_possiblyPersisted.containsKey(key)) return true;
+        _acknowledged[key] = prior;
+        final candidates = _possiblyPersisted.putIfAbsent(key, () => {});
+        if (id != null) candidates.add(id);
+        final saved = id == null
+            ? await _prefs.remove(key)
+            : await _prefs.setString(key, id);
+        if (!saved) return false;
+        _acknowledged[key] = id;
+        _possiblyPersisted.remove(key);
+        notifyListeners();
+        return true;
+      }
+
+      // Claim the route before reference validation and retain it through ACK.
+      return await (withReference == null ? commit() : withReference(commit));
     } catch (_) {
       return false;
     } finally {

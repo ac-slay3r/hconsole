@@ -310,12 +310,14 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
     required this.synthesize,
     TtsAudioPlaybackFactory? playbackFactory,
     this._ownsPlayback,
+    this.onCompleted,
   }) : _playbackFactory = playbackFactory ?? _AudioPlayerTtsPlayback.new;
 
   final Future<Uint8List> Function(String text, Future<void> cancelled)
   synthesize;
   final TtsAudioPlaybackFactory _playbackFactory;
   final bool Function()? _ownsPlayback;
+  final void Function()? onCompleted;
   final _operations = _TtsOperationGate();
   TtsAudioPlayback? _player;
   Future<void> _cleanup = Future<void>.value();
@@ -367,6 +369,9 @@ class LocalClonePlaybackEngine implements RateAwareTtsEngine {
       );
       if (outcome == _TtsPlaybackOutcome.timedOut) {
         throw TimeoutException('Local voice playback timed out');
+      }
+      if (outcome == _TtsPlaybackOutcome.completed && isCurrent()) {
+        onCompleted?.call();
       }
     } catch (_) {
       if (!isCurrent()) return;

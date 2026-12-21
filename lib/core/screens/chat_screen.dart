@@ -120,6 +120,7 @@ import 'foreground_conversation_reader.dart';
 import '../services/voice/conversation/native_voice.dart';
 import '../services/voice/conversation/native_voice_session_configurator.dart';
 import '../services/voice/conversation/local_voice_conversation_controller.dart';
+import '../services/voice/local_voice_profile.dart';
 import '../services/voice/read_aloud_session.dart';
 import '../services/voice/stt_engine.dart';
 import '../services/voice/voice_tool_phase.dart';
@@ -201,6 +202,7 @@ import '../widgets/reply_playback_speed_control.dart';
 import '../widgets/voice_disclosure_dialog.dart';
 import '../widgets/voice_stage.dart';
 import 'local_voice_profiles_screen.dart';
+import 'voice_studio_audition_screen.dart';
 import 'lock_screen.dart';
 import '../widgets/hermes_app_bar.dart';
 
@@ -1241,6 +1243,8 @@ class ChatScreen extends StatefulWidget {
   final VoidCallback? sendAttemptObserver;
   @visibleForTesting
   final ChatDraftStore? draftStoreOverride;
+  @visibleForTesting
+  final VoiceProfileStudio? auditionStudioForTesting;
 
   const ChatScreen({
     required this.connection,
@@ -1261,6 +1265,7 @@ class ChatScreen extends StatefulWidget {
     this.cancelStreamOverride,
     this.sendAttemptObserver,
     this.draftStoreOverride,
+    this.auditionStudioForTesting,
     super.key,
   });
 
@@ -1687,6 +1692,11 @@ class _ChatScreenState extends State<ChatScreen>
   late final (String, String, String, String, String?, String?)
   _autoReadViewScope;
   ChatReadAloudVoicePreferences? _readAloudVoicePreferences;
+  Expando<String> _auditionReplyText = Expando();
+  ({int epoch, Map<String, dynamic> user})? _auditionTurn;
+  bool _hasAuditionReply = false;
+  int _auditionVoiceEpoch = 0;
+  String? _auditionVoiceId;
 
   // Modo voz manos libres: TODA la orquestación (bucle, fases, feed de TTS) vive
   // en el controlador global. VoiceStage solo observa y proyecta ese estado.
@@ -4423,6 +4433,11 @@ class _ChatScreenState extends State<ChatScreen>
     super.didUpdateWidget(oldWidget);
     if (_chatBound && _autoReadScope(oldWidget) != _autoReadScope(widget)) {
       _autoReadRoutes[_chat] = null;
+      _auditionTurn = null;
+      _auditionReplyText = Expando();
+      _hasAuditionReply = false;
+      _auditionVoiceEpoch++;
+      _auditionVoiceId = null;
     }
   }
 
@@ -4433,7 +4448,12 @@ class _ChatScreenState extends State<ChatScreen>
     final voice = app.voice;
     if (!identical(_voiceService, voice)) {
       if (_chatBound) _autoReadRoutes[_chat] = null;
+      _voiceService?.playbackProfileChoices.removeListener(
+        _refreshAuditionVoice,
+      );
       _voiceService = voice;
+      voice.playbackProfileChoices.addListener(_refreshAuditionVoice);
+      unawaited(_refreshAuditionVoice());
       _readAloudVoicePreferences?.dispose();
       final preferences = _readAloudVoicePreferences =
           ChatReadAloudVoicePreferences(
@@ -4448,10 +4468,12 @@ class _ChatScreenState extends State<ChatScreen>
               // Preserve the legacy restore action when the manual route is
               // already inherited. Saved choices only set the manual default.
               if (id == null && voice.defaultPlaybackProfileId(route) == null) {
-                return voice.selectLocalReplyPlaybackProfile(
-                  null,
-                  isCurrent: isCurrent,
-                );
+                return voice
+                    .selectLocalReplyPlaybackProfile(null, isCurrent: isCurrent)
+                    .then((saved) {
+                      if (saved) unawaited(_refreshAuditionVoice());
+                      return saved;
+                    });
               }
               return voice.setDefaultPlaybackProfile(
                 route,
@@ -4540,6 +4562,7 @@ class _ChatScreenState extends State<ChatScreen>
       // Retain a known route on reattach, but do not give an unobserved turn
       // permission based on settings that may have changed since it started.
       _chat.replyLifecycle.addListener(_onAutoReadReplyLifecycle);
+      _chat.replyLifecycle.addListener(_onAuditionReplyLifecycle);
       if (_voiceForThisSession) _autoReadRoutes[_chat] = null;
       // Si volvemos a una sesión con el modo voz ya activo (sobrevivió a la
       // navegación), sincroniza VoiceStage con la fase actual.
@@ -5111,6 +5134,7 @@ class _ChatScreenState extends State<ChatScreen>
   void didPopNext() {
     _markChatVisible(true); // volvió al frente (pop de la de encima)
     unawaited(_readAloudVoicePreferences?.refresh());
+    unawaited(_refreshAuditionVoice());
     unawaited(_ensureDesktopRuntimeAndBootstrapContext());
     _syncPassiveTranscriptRefresh(refreshNow: true);
     // Recarga el perfil activo: pudo cambiarse en Perfiles mientras estábamos
@@ -5648,6 +5672,40 @@ class _ChatScreenState extends State<ChatScreen>
         ),
       );
     });
+  }
+
+  void _onAuditionReplyLifecycle() {
+    if (!mounted || _disposed || _editingMessagesSnapshot != null) return;
+    final boundary = _chat.replyLifecycle.value;
+    if (boundary == null) return;
+    if (boundary.event == ActiveChatEvent.started) {
+      final user = _chat.messages.where(isRealUserTurn).firstOrNull;
+      _auditionTurn = user == null ? null : (epoch: boundary.epoch, user: user);
+      return;
+    }
+    final turn = _auditionTurn;
+    _auditionTurn = null;
+    if (boundary.event != ActiveChatEvent.done ||
+        turn == null ||
+        turn.epoch != boundary.epoch ||
+        !_chat.isCurrentReplyTurn(boundary.epoch)) {
+      return;
+    }
+    final reply = _chat.completedAssistantReplyRow(boundary.epoch);
+    if (reply == null ||
+        !identical(
+          _chat.messages.where(isRealUserTurn).firstOrNull,
+          turn.user,
+        )) {
+      return;
+    }
+    final text = VoiceStudioAuditionScreen.boundedText(
+      GeneratedMediaService.stripDirectives(reply.text),
+    );
+    if (text.isEmpty) return;
+    _auditionReplyText[reply.row] = text;
+    _hasAuditionReply = true;
+    unawaited(_refreshAuditionVoice());
   }
 
   void _onChatEvent(ActiveChatEvent event) {
@@ -6380,6 +6438,7 @@ class _ChatScreenState extends State<ChatScreen>
     _markChatVisible(false);
     if (_chatBound) {
       _chat.replyLifecycle.removeListener(_onAutoReadReplyLifecycle);
+      _chat.replyLifecycle.removeListener(_onAuditionReplyLifecycle);
     }
     _chatSub?.cancel();
     _chatSub = null;
@@ -6462,6 +6521,7 @@ class _ChatScreenState extends State<ChatScreen>
     _compaction.dispose();
     _sessionContextMetrics.dispose();
     _readAloudVoicePreferences?.dispose();
+    _voiceService?.playbackProfileChoices.removeListener(_refreshAuditionVoice);
     super.dispose();
   }
 
@@ -6477,6 +6537,7 @@ class _ChatScreenState extends State<ChatScreen>
     }
     if (wasInForeground != _appInForeground && mounted && !_disposed) {
       setState(() {});
+      if (_appInForeground) unawaited(_refreshAuditionVoice());
     }
     _syncPassiveTranscriptRefresh(
       refreshNow:
@@ -12768,6 +12829,92 @@ class _ChatScreenState extends State<ChatScreen>
       ),
   ];
 
+  String? _selectedAuditionVoice(VoiceService voice) =>
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud) ??
+      voice.localVoiceProfiles.activeProfileId;
+
+  Future<void> _refreshAuditionVoice() async {
+    final epoch = ++_auditionVoiceEpoch;
+    final voice = _voice;
+    if (voice == null || !_hasAuditionReply || _disposed) return;
+    final id = _selectedAuditionVoice(voice);
+    bool current() =>
+        mounted &&
+        !_disposed &&
+        epoch == _auditionVoiceEpoch &&
+        identical(voice, _voice) &&
+        _selectedAuditionVoice(voice) == id;
+
+    String? available;
+    try {
+      final studio =
+          widget.auditionStudioForTesting ?? voice.localVoiceProfiles;
+      if (id != null &&
+          id.isNotEmpty &&
+          await studio.modelInstalled() &&
+          current()) {
+        final profiles = await studio.listProfiles();
+        if (current() && profiles.any((profile) => profile.id == id)) {
+          await studio.loadReference(id);
+          available = id;
+        }
+      }
+    } catch (_) {
+      // A missing or unreadable local voice does not qualify for audition.
+    }
+    if (current() && _auditionVoiceId != available) {
+      setState(() => _auditionVoiceId = available);
+    }
+  }
+
+  VoidCallback? _previewReplyAction(Map<String, dynamic> item) {
+    final text = _auditionReplyText[item];
+    final voice = _voice;
+    final id = _auditionVoiceId;
+    if (text == null ||
+        voice == null ||
+        id == null ||
+        _showingSavedPreview ||
+        _selectedAuditionVoice(voice) != id) {
+      return null;
+    }
+    return () {
+      if (!mounted ||
+          _disposed ||
+          !_appInForeground ||
+          !_chatRouteVisible ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !identical(voice, _voice) ||
+          _auditionReplyText[item] != text ||
+          _auditionVoiceId != id ||
+          _selectedAuditionVoice(voice) != id ||
+          !_chat.messages.any((row) => identical(row, item))) {
+        return;
+      }
+      final studio =
+          widget.auditionStudioForTesting ?? voice.localVoiceProfiles;
+      unawaited(
+        Navigator.of(context).push(
+          VoiceStudioAuditionScreen.route(
+            studio: studio,
+            initialText: text,
+            saved: () async {
+              final profiles = await studio.listProfiles();
+              final profile = profiles.firstWhere(
+                (profile) => profile.id == id,
+              );
+              return VoiceAuditionSample(
+                reference: await studio.loadReference(id),
+                transcript: profile.transcript,
+                tuning: profile.tuning,
+              );
+            },
+          ),
+        ),
+      );
+    };
+  }
+
   /// Alterna la sesión de lectura de una burbuja concreta. El servicio decide
   /// si el gesto pausa/reanuda o detiene/reinicia según la preferencia.
   Future<void> _toggleReadAloud(
@@ -14824,6 +14971,10 @@ class _ChatScreenState extends State<ChatScreen>
           // Lee la respuesta final, nunca el razonamiento interno (`<think>`).
           ? () => _toggleReadAloud(msg, spokenAnswer)
           : null,
+      onPreviewReply:
+          role == 'assistant' && !isStreaming && !isPipeline && !isCancelled
+          ? _previewReplyAction(msg)
+          : null,
       readAloud: _voice?.readAloud,
       readAloudMessageKey: readAloudMessageKey,
       readAloudPreferences: readAloudMessageKey == null
@@ -14925,6 +15076,9 @@ class _ChatScreenState extends State<ChatScreen>
       linkCache: _linkCache,
       fetchLinkPreview: _fetchLinkPreview,
       firstUrl: _firstUrl,
+      onPreviewReply: frame.isStreaming
+          ? null
+          : _previewReplyAction(frame.metadata),
       readAloud: _voice?.readAloud,
       readAloudStopBehavior:
           _voice?.settings.readAloudStopBehavior ??
@@ -16328,6 +16482,7 @@ class _MessageBubble extends StatelessWidget {
   final String? Function(String text) firstUrl;
 
   final VoidCallback? onSpeak;
+  final VoidCallback? onPreviewReply;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
   final List<Widget> readAloudPreferences;
@@ -16363,6 +16518,7 @@ class _MessageBubble extends StatelessWidget {
     this.verbose = false,
     this.metadata = const {},
     this.onSpeak,
+    this.onPreviewReply,
     this.readAloud,
     this.readAloudMessageKey,
     this.readAloudStopBehavior = ReadAloudStopBehavior.pauseAndResume,
@@ -16412,6 +16568,7 @@ class _MessageBubble extends StatelessWidget {
             fetchLinkPreview: fetchLinkPreview,
             firstUrl: firstUrl,
             onSpeak: onSpeak,
+            onPreviewReply: onPreviewReply,
             readAloud: readAloud,
             readAloudMessageKey: readAloudMessageKey,
             readAloudPreferences: readAloudPreferences,
@@ -17468,6 +17625,7 @@ class _AssistantMessage extends StatelessWidget {
   final Future<void> Function(String url) fetchLinkPreview;
   final String? Function(String text) firstUrl;
   final VoidCallback? onSpeak;
+  final VoidCallback? onPreviewReply;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
   final List<Widget> readAloudPreferences;
@@ -17494,6 +17652,7 @@ class _AssistantMessage extends StatelessWidget {
     this.verbose = false,
     this.metadata = const {},
     this.onSpeak,
+    this.onPreviewReply,
     this.readAloud,
     this.readAloudMessageKey,
     this.readAloudStopBehavior = ReadAloudStopBehavior.pauseAndResume,
@@ -17797,6 +17956,12 @@ class _AssistantMessage extends StatelessWidget {
           includeLinkUrls: true,
         ),
       ),
+      if (onPreviewReply != null)
+        ChatMessageActionButton(
+          icon: Icons.hearing_rounded,
+          label: 'Preview this reply',
+          onPressed: onPreviewReply,
+        ),
       if (onRegenerate != null)
         ChatMessageActionButton(
           icon: Icons.refresh_rounded,

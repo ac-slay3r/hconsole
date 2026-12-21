@@ -48,14 +48,16 @@ class VoicePronunciationStore {
     });
   }
 
-  /// Holds the metadata writer until both the scope and its profile are gone.
-  /// Never attempt audio deletion if clearing or verifying the scope fails.
+  /// Holds the pronunciation queue while the library preflights and deletes.
+  /// The library must call and await `clearRules` under its own queue, after
+  /// checking that the deletion is allowed and before unlinking the audio.
   Future<void> removeProfile(
     String profileId,
-    Future<void> Function() delete,
+    Future<void> Function(Future<void> Function() clearRules) delete,
   ) => _ordered('Could not delete the voice profile.', (dir) async {
-    await _replaceRules(dir, const [], profileId);
-    await delete();
+    await delete(() async {
+      await _replaceRules(dir, const [], profileId);
+    });
   });
 
   Future<VoicePronunciationDictionary> _replaceRules(

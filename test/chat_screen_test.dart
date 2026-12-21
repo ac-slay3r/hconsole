@@ -105,6 +105,7 @@ import 'package:hermes_android/core/services/ssh_session_service.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
 
+import 'package:hermes_android/core/services/voice/local_voice_profile.dart';
 import 'package:hermes_android/core/services/voice/read_aloud_session.dart';
 import 'package:hermes_android/core/services/voice/stt_engine.dart';
 import 'package:hermes_android/core/services/voice/stt_remote.dart';
@@ -493,6 +494,37 @@ class _ChatAutoReadPlayer implements TtsEngine {
 
   @override
   Future<void> dispose() async {}
+}
+
+class _ChatAuditionStudio implements VoiceProfileStudio {
+  _ChatAuditionStudio(this.profile);
+
+  final LocalVoiceProfile profile;
+  bool modelReady = false;
+  int modelChecks = 0;
+  int profileReads = 0;
+  final referenceIds = <String>[];
+
+  @override
+  Future<bool> modelInstalled() async {
+    modelChecks++;
+    return modelReady;
+  }
+
+  @override
+  Future<List<LocalVoiceProfile>> listProfiles() async {
+    profileReads++;
+    return [profile];
+  }
+
+  @override
+  Future<Uint8List> loadReference(String id) async {
+    referenceIds.add(id);
+    return Uint8List.fromList([42]);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _UiRewindGateway
@@ -2516,6 +2548,7 @@ void main() {
     Future<void> Function(CancelledTurnTombstone)? onCancelledTurn,
     CancelledTurnTombstoneStore? cancelledTurnStore,
     void Function(ActiveChat)? onChatCreated,
+    VoiceProfileStudio? auditionStudio,
   }) async {
     // Keep the legacy Spanish behavior fixtures independent of the English app.
     tester.platformDispatcher.localesTestValue = [const Locale('es')];
@@ -2674,6 +2707,7 @@ void main() {
           attachmentPrivateCopyDeleter: attachmentPrivateCopyDeleter,
           cancelStreamOverride: cancelStreamOverride,
           sendAttemptObserver: sendAttemptObserver,
+          auditionStudioForTesting: auditionStudio,
           initialStoredSessionId: initialStoredSessionId,
           missionBotProfile: missionBotProfile,
           missionAvatarCache: missionAvatarCache,
@@ -5023,6 +5057,216 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Chat auditions only the witnessed explicit public final reply', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const profile = LocalVoiceProfile(
+      id: 'synthetic-audition-voice',
+      name: 'Synthetic audition voice',
+      transcript: 'Synthetic reference',
+      tuning: VoiceProfileTuning(),
+    );
+    final studio = _ChatAuditionStudio(profile);
+    final gateway = _UiRewindGateway();
+    final chat = await pumpChat(
+      tester,
+      connection: _remoteConn('chat-audition'),
+      auditionStudio: studio,
+      desktopGateway: gateway,
+      initialStoredSessionId: 'sess-test',
+      acquireDesktopRuntimeBeforeMount: true,
+      registerActiveChatsTearDown: false,
+      messages: const [
+        {
+          'role': 'assistant',
+          'content': 'Public reply in 42 seconds.',
+          'id': 'old-a',
+        },
+        {'role': 'user', 'content': 'Old prompt', 'id': 'old-u'},
+      ],
+      initialPreferences: {
+        'local_voice_profile_active_for_read_aloud': profile.id,
+        'voice_tts_engine': 'elevenlabs',
+        'voice_auto_speak': false,
+      },
+    );
+    final app = tester.state<HermesAppState>(find.byType(HermesApp));
+    final voice = app.voice;
+    final standard = _ChatAutoReadPlayer()..hold = Completer<void>();
+    var providerCalls = 0;
+    voice.prepareReadAloudPlayback = () async => true;
+    voice.debugTtsFactory = () {
+      providerCalls++;
+      return standard;
+    };
+    final preview = find.byTooltip('Preview this reply');
+    Future<void> send(String prompt) async {
+      await tester.enterText(find.byType(TextField), prompt);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(gateway.submissions.last, prompt);
+    }
+
+    expect(preview, findsNothing);
+    await send('Explicit final');
+    gateway.emit('message.interim', const {'text': 'Public progress update.'});
+    await tester.pump(const Duration(milliseconds: 100));
+    gateway.emit('message.delta', const {'text': 'Discard this draft.'});
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(preview, findsNothing);
+    gateway.emit('message.complete', const {
+      'text': '<think>Hidden reasoning</think>\nPublic reply in 42 seconds.',
+    });
+    await tester.pump();
+    expect(chat.messages.first['content'], contains('Public progress update.'));
+    expect(
+      chat.completedAssistantReplyForPlayback,
+      'Public reply in 42 seconds.',
+    );
+    expect(studio.modelChecks, 1);
+    expect(preview, findsNothing);
+    expect(studio.referenceIds, isEmpty);
+    studio.modelReady = true;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(studio.modelChecks, greaterThanOrEqualTo(2));
+    expect(voice.localVoiceProfiles.activeProfileId, profile.id);
+    await tester.pump();
+    expect(studio.profileReads, 1);
+    expect(studio.referenceIds, [profile.id]);
+    expect(preview, findsOneWidget);
+    await voice.startAutoRead(
+      messageKey: 'unrelated-reply',
+      revision: 'v1',
+      markdown: 'Existing standard playback.',
+    );
+    await tester.pump();
+    expect(standard.words, ['Existing standard playback.']);
+    final readBefore = voice.readAloud.value;
+    expect(readBefore.isActive, isTrue);
+    await tester.ensureVisible(preview);
+    final staleTap = tester
+        .widget<InkWell>(
+          find.descendant(of: preview, matching: find.byType(InkWell)),
+        )
+        .onTap!;
+    await tester.tap(preview.hitTestable());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('Voice audition'), findsOneWidget);
+    final field = find.byType(TextField).hitTestable();
+    expect(
+      tester.widget<TextField>(field).controller!.text,
+      'Public reply in 42 seconds.',
+    );
+    expect(voice.localVoiceProfiles.activeProfileId, profile.id);
+    expect(voice.readAloud.value, same(readBefore));
+    expect(providerCalls, 1);
+    expect(studio.referenceIds, [profile.id]);
+    expect(gateway.submissions, ['Explicit final']);
+    Navigator.of(tester.element(field)).pop();
+    standard.hold!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    // A callback retained across hydration must not open audition for a
+    // replacement, even with the exact same public transcript projection.
+    final witnessedRow = chat.messages.first;
+    final [committed, ...tail] = chat.internalMessagesForTesting;
+    chat.internalMessagesForTesting = [
+      {...committed},
+      ...tail,
+    ];
+    expect(chat.messages.first, equals(witnessedRow));
+    expect(chat.messages.first, isNot(same(witnessedRow)));
+    staleTap();
+    await tester.pump();
+    expect(find.text('Voice audition'), findsNothing);
+
+    await send('Interim only');
+    gateway.emit('message.interim', const {
+      'text': 'This is not a final reply.',
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(chat.assistantContent, contains('This is not a final reply.'));
+    gateway.emit('message.complete', const {});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(chat.completedAssistantReplyForPlayback, isEmpty);
+    expect(preview, findsNothing);
+
+    await voice.localVoiceProfiles.usePreviousVoice();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(preview, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.activeChats.dispose();
+    await tester.pump();
+  });
+
+  for (final replacement in ['reordered old reply', 'rewritten live reply']) {
+    testWidgets('Chat rejects an explicit terminal on a $replacement', (
+      tester,
+    ) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const profile = LocalVoiceProfile(
+        id: 'synthetic-audition-voice',
+        name: 'Synthetic audition voice',
+        transcript: 'Synthetic reference',
+        tuning: VoiceProfileTuning(),
+      );
+      const answer = 'Identical public final.';
+      final studio = _ChatAuditionStudio(profile)..modelReady = true;
+      final gateway = _UiRewindGateway();
+      final chat = await pumpChat(
+        tester,
+        connection: _remoteConn('chat-audition-replacement'),
+        auditionStudio: studio,
+        desktopGateway: gateway,
+        initialStoredSessionId: 'sess-test',
+        acquireDesktopRuntimeBeforeMount: true,
+        registerActiveChatsTearDown: false,
+        messages: const [
+          {'role': 'assistant', 'content': answer, 'id': 'old-a'},
+          {'role': 'user', 'content': 'Old prompt', 'id': 'old-u'},
+        ],
+        initialPreferences: {
+          'local_voice_profile_active_for_read_aloud': profile.id,
+          'voice_auto_speak': false,
+        },
+      );
+      final app = tester.state<HermesAppState>(find.byType(HermesApp));
+      await tester.enterText(find.byType(TextField), 'New prompt');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(gateway.submissions, ['New prompt']);
+      final [live, user, oldReply, oldUser] = chat.internalMessagesForTesting;
+      expect(user['content'], 'New prompt');
+      expect(oldReply['content'], answer);
+      chat.internalMessagesForTesting = replacement == 'reordered old reply'
+          ? [oldReply, live, user, oldUser]
+          : [
+              {...live, 'content': answer, '_pipeline': false},
+              user,
+              oldReply,
+              oldUser,
+            ];
+      gateway.emit('message.complete', const {'text': answer});
+      await tester.pump();
+      expect(chat.completedAssistantReplyForPlayback, answer);
+      expect(studio.modelChecks, 0);
+      expect(find.byTooltip('Preview this reply'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.activeChats.dispose();
+      await tester.pump();
+    });
+  }
 
   for (final change in [
     'opt out',

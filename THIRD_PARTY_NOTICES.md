@@ -17,6 +17,12 @@ AAR's license, including the bundled attributions, is copied unchanged to
 `android/app/src/main/assets/vision/LiteRT-LICENSE.txt`. The detection weights have separate
 [model provenance](ASSET_PROVENANCE.md#hconsole-live-vision).
 
+## Voice Studio starter
+
+Field Notes was generated with Jonathan Duddington's eSpeak, used only as an
+offline authoring tool. Its executable and voice data are not bundled. See
+[starter provenance and upstream output permission](ASSET_PROVENANCE.md#voice-studio-starter-reference).
+
 ## Proyecto base (upstream)
 
 Partes de este proyecto derivan de:

@@ -10,27 +10,39 @@ import 'local_voice_profile_store.dart';
 import 'tts_engine.dart';
 import 'voice_pronunciation_store.dart';
 
+/// Optional playback evidence for surfaces that authorize saving a draft.
+abstract interface class VoiceProfileAuditionPlayback {
+  Future<bool> playToCompletion(Uint8List wav, {double attenuationDb = 0});
+}
+
 /// Coordinates one screen's local audio operations. Neither the client nor a
 /// Gateway connection is supplied to the studio.
-class DeviceVoiceProfileStudio implements VoiceProfileStudio {
+class DeviceVoiceProfileStudio
+    implements
+        VoiceProfileStudio,
+        VoiceProfileHistory,
+        VoiceProfileAuditionPlayback {
   DeviceVoiceProfileStudio({
     required this.store,
     this.pronunciationStore,
     required this.selection,
+    this.isDefaultProfile,
     required this.checkModel,
     required this.readLegacyReference,
     required this.prepareAudio,
     required this.canOwnAudio,
     required this.synthesize,
     required this.playPreview,
+    this.previewPlaybackFactory,
   });
 
   final LocalVoiceProfileStore store;
   final VoicePronunciationStore? pronunciationStore;
   final LocalVoiceProfileSelection selection;
+  final bool Function(String id)? isDefaultProfile;
   final Future<bool> Function() checkModel;
   final Future<Uint8List?> Function() readLegacyReference;
-  final Future<void> Function() prepareAudio;
+  final Future<void> Function(bool Function() isCurrent) prepareAudio;
   final bool Function() canOwnAudio;
   final Future<Uint8List> Function(
     LocalVoiceCloneSynth synth,
@@ -40,6 +52,7 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
   )
   synthesize;
   final Future<void> Function(TtsEngine engine) playPreview;
+  final TtsAudioPlaybackFactory? previewPlaybackFactory;
 
   final _recorder = LocalVoiceCloneSample();
   final _synth = LocalVoiceCloneSynth();
@@ -60,7 +73,8 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
   @override
   Future<bool> modelInstalled() => checkModel();
   @override
-  Future<List<LocalVoiceProfile>> listProfiles() => store.listProfiles();
+  Future<List<LocalVoiceProfile>> listProfiles() =>
+      store.listPlaybackProfiles();
   @override
   Future<Uint8List> loadReference(String id) => store.loadReference(id);
   @override
@@ -102,6 +116,44 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
   );
 
   @override
+  Future<List<LocalVoiceProfile>> listVersions(String parentId) =>
+      store.listVersions(parentId);
+
+  @override
+  Future<LocalVoiceProfile> saveReferenceVersion({
+    required String parentId,
+    required String title,
+    required String transcript,
+    required Uint8List reference,
+    required VoiceProfileTuning tuning,
+  }) => _mutation(
+    () => store.saveReferenceVersion(
+      parentId: parentId,
+      title: title,
+      transcript: transcript,
+      reference: reference,
+      tuning: tuning,
+    ),
+  );
+
+  @override
+  Future<LocalVoiceProfile> saveStyle({
+    required String parentId,
+    String? sourceId,
+    required VoiceProfileStyle style,
+    String? customTitle,
+    required VoiceProfileTuning tuning,
+  }) => _mutation(
+    () => store.saveStyle(
+      parentId: parentId,
+      sourceId: sourceId,
+      style: style,
+      customTitle: customTitle,
+      tuning: tuning,
+    ),
+  );
+
+  @override
   Future<void> updateProfile(
     LocalVoiceProfile profile, {
     bool applyToActive = false,
@@ -114,7 +166,7 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
           throw StateError('Confirm applying tuning to the active voice.');
         }
       }
-      if (active && applyToActive) await prepareAudio();
+      if (active && applyToActive) await prepareAudio(() => !_closed);
       if (_closed) throw StateError('Voice library is closed.');
       await store.updateProfile(profile);
     }, playback: active && applyToActive);
@@ -122,20 +174,30 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
 
   @override
   Future<void> deleteProfile(String id) => _mutation(() async {
-    if (activeProfileId == id) {
-      throw StateError('Switch voices before deleting the active one.');
-    }
     final rules = pronunciationStore;
     if (rules == null) throw StateError('Could not delete the voice profile.');
-    await rules.removeProfile(id, () => store.deleteProfile(id));
+    await rules.removeProfile(
+      id,
+      (clearRules) => store.deleteProfile(
+        id,
+        beforeDelete: () async {
+          if (selection.references(id) ||
+              (isDefaultProfile?.call(id) ?? false)) {
+            throw StateError('Switch voices before deleting the active one.');
+          }
+          await clearRules();
+        },
+      ),
+    );
   });
 
   @override
   Future<void> useProfile(String id) => _mutation(() async {
     if (!await checkModel()) throw StateError('Install the voice model first.');
-    await store.loadReference(id);
-    if (_closed) throw StateError('Voice library is closed.');
-    await selection.select(id);
+    await store.withValidatedPlaybackProfile(id, (_) async {
+      if (_closed) throw StateError('Voice library is closed.');
+      await selection.select(id);
+    });
   }, playback: true);
 
   @override
@@ -156,14 +218,14 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
       if (!await checkModel()) {
         throw StateError('Install the voice model first.');
       }
-      await store.loadReference(id);
+      return store.withValidatedPlaybackProfile(id, (_) async {
+        if (_closed || !isCurrent()) return false;
+        await selection.select(id);
+        return true;
+      });
     }
     if (_closed || !isCurrent()) return false;
-    if (id == null) {
-      await selection.restore();
-    } else {
-      await selection.select(id);
-    }
+    await selection.restore();
     return true;
   });
 
@@ -177,7 +239,7 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
     try {
       await stop();
       if (_closed || epoch != _captureEpoch) return;
-      await prepareAudio();
+      await prepareAudio(() => !_closed && epoch == _captureEpoch);
       if (_closed || epoch != _captureEpoch) return;
       if (!canOwnAudio()) throw StateError('Recording is unavailable.');
       await _recorder.startRecording();
@@ -228,7 +290,7 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
     if (!_previewCurrent(epoch)) {
       throw const LocalVoiceCloneSynthesisCancelled();
     }
-    await prepareAudio();
+    await prepareAudio(() => _previewCurrent(epoch));
     if (!_previewCurrent(epoch)) {
       throw const LocalVoiceCloneSynthesisCancelled();
     }
@@ -256,6 +318,14 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
 
   @override
   Future<void> play(Uint8List wav, {double attenuationDb = 0}) async {
+    await playToCompletion(wav, attenuationDb: attenuationDb);
+  }
+
+  @override
+  Future<bool> playToCompletion(
+    Uint8List wav, {
+    double attenuationDb = 0,
+  }) async {
     if (!attenuationDb.isFinite ||
         attenuationDb > 0 ||
         attenuationDb < VoiceProfileTuning.minOutputDb) {
@@ -263,10 +333,14 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
     }
     final epoch = ++_previewEpoch;
     await _stopPreviewWork();
-    if (!_previewCurrent(epoch)) return;
-    await prepareAudio();
-    if (!_previewCurrent(epoch)) return;
+    if (!_previewCurrent(epoch)) return false;
+    await prepareAudio(() => _previewCurrent(epoch));
+    if (!_previewCurrent(epoch)) return false;
+    var completed = false;
     final engine = LocalClonePlaybackEngine(
+      playbackFactory: previewPlaybackFactory,
+      ownsPlayback: () => _previewCurrent(epoch),
+      onCompleted: () => completed = true,
       synthesize: (_, _) async => attenuationDb == 0
           ? wav
           : LocalVoiceProfileAudio.tune(
@@ -281,6 +355,7 @@ class DeviceVoiceProfileStudio implements VoiceProfileStudio {
       if (identical(_preview, engine)) _preview = null;
       await engine.dispose();
     }
+    return completed && _previewCurrent(epoch);
   }
 
   @override

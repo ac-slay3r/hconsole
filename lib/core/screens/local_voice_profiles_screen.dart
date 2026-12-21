@@ -13,6 +13,7 @@ import '../services/voice/local_voice_clone_picker.dart';
 import '../services/voice/local_voice_clone_sample.dart';
 import '../services/voice/local_voice_fidelity_coach.dart';
 import '../services/voice/local_voice_profile.dart';
+import '../services/voice/local_voice_starter.dart';
 
 import '../services/voice/voice_service.dart';
 import '../theme/app_theme.dart';
@@ -22,7 +23,11 @@ import '../widgets/hermes_ui.dart'
         HermesPrimaryButton,
         HermesSecondaryButton,
         HermesSwitchTile;
+import '../widgets/voice_profile_history_panel.dart';
+import 'local_voice_starter_picker.dart';
 import 'voice_pronunciation_editor.dart';
+import 'voice_reference_editor.dart';
+import 'voice_studio_audition_screen.dart';
 
 /// A device-local library for manual Chat Read Aloud voices. Settings and Chat
 /// can share this route by passing the same service-owned [studio] and
@@ -79,6 +84,15 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
   // Restoring an inherited/previous voice needs neither the local model nor
   // reference data, even while a shared install or readiness check is running.
   bool get _restoreBusy => _busy || _modeChoiceOpen || _replyPreferenceBusy;
+  bool get _sharedChoiceUncertain =>
+      widget.replyVoice?.sharedPlaybackChoiceUncertain ?? false;
+  VoiceProfileHistory? get _history =>
+      _studio is VoiceProfileHistory ? _studio as VoiceProfileHistory : null;
+
+  List<LocalVoiceProfile> _versions(String id) => [
+    for (final entry in _profiles)
+      if (entry.version?.parentId == id) entry,
+  ];
 
   @override
   void initState() {
@@ -186,7 +200,8 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
   Future<void> _restorePreviousVoice() async {
     if (_restoreBusy ||
         !_current ||
-        _manualProfileId(widget.replyVoice, _studio) == null) {
+        (_manualProfileId(widget.replyVoice, _studio) == null &&
+            !_sharedChoiceUncertain)) {
       return;
     }
     // Restoring the previous route does not require an installed model.
@@ -197,14 +212,59 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
     if (mounted && _error == null) await _refresh();
   }
 
-  Future<void> _edit([LocalVoiceProfile? profile]) async {
+  Future<void> _retrySharedVoice(String id) => _change(() async {
+    if (!_sharedChoiceUncertain ||
+        _studio.activeProfileId != id ||
+        widget.replyVoice?.defaultPlaybackProfileId(
+              PlaybackProfileRoute.manualReadAloud,
+            ) !=
+            null) {
+      return;
+    }
+    // A history entry can also be the shared voice. Retrying it must not
+    // write a separate Manual override or leave the shared key uncertain.
+    await _studio.useProfile(id);
+  });
+
+  Future<void> _edit([LocalVoiceProfile? profile]) =>
+      _openEditor(profile: profile);
+
+  Future<void> _startWithStarter() async {
+    if (_actionsBusy || !_current || !_model) return;
+    final starter = await showLocalVoiceStarterPicker(context);
+    if (starter != null &&
+        _current &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      await _openEditor(starter: starter);
+    }
+  }
+
+  Future<void> _openEditor({
+    LocalVoiceProfile? profile,
+    VoiceStarterSelection? starter,
+    bool createVersion = false,
+  }) async {
     if (_actionsBusy || !_current || (profile == null && !_model)) return;
+    final history = createVersion ? _history : null;
+    if (createVersion && (history == null || profile == null || !_model)) {
+      return;
+    }
+    final active = _manualProfileId(widget.replyVoice, _studio);
+    final comparison = profile == null
+        ? null
+        : _versions(
+                profile.id,
+              ).where((entry) => entry.id == active).firstOrNull ??
+              profile;
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      _ProfileEditorRoute(
         builder: (_) => _ProfileEditor(
           studio: _studio,
           replyVoice: widget.replyVoice,
           profile: profile,
+          starter: starter,
+          history: history,
+          comparisonProfile: comparison,
           model: _model,
           canImportLegacy:
               _clone?.hasSavedVoice != false &&
@@ -215,6 +275,20 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
     );
     if (mounted) await _refresh();
   }
+
+  Future<void> _useHistory(LocalVoiceProfile parent, String id) =>
+      _change(() async {
+        final voice = widget.replyVoice;
+        if (voice == null) {
+          await _studio.useProfile(id);
+        } else if (!await voice.useVoiceProfileHistoryEntry(
+          parent.id,
+          id,
+          isCurrent: () => _current,
+        )) {
+          throw StateError('The voice selection could not be saved.');
+        }
+      });
 
   Future<void> _openGuidedRecording() async {
     if (_actionsBusy || !_current || !_model) return;
@@ -414,9 +488,10 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
     if (_studio.activeProfileId == id) return true;
     final voice = widget.replyVoice;
     return voice != null &&
-        PlaybackProfileRoute.values.any(
-          (route) => voice.defaultPlaybackProfileId(route) == id,
-        );
+        (voice.sharedPlaybackChoiceReferences(id) ||
+            PlaybackProfileRoute.values.any(
+              (route) => voice.defaultPlaybackProfileId(route) == id,
+            ));
   }
 
   String _modeLabel(Strings s, PlaybackProfileRoute route) => switch (route) {
@@ -600,6 +675,10 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
           PlaybackProfileRoute.manualReadAloud,
         ) !=
         null;
+    final retryShared = !hasManualOverride && _sharedChoiceUncertain;
+    final retryManual = hasManualOverride
+        ? widget.replyVoice!.manualPlaybackChoiceUncertain
+        : retryShared;
     return HermesPage(
       title: s.localCloneMyVoices,
       listKey: const ValueKey('voice-profiles-library'),
@@ -635,6 +714,13 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
           ),
           _inset(
             HermesSecondaryButton(
+              label: 'Create without recording',
+              icon: Icons.auto_awesome_outlined,
+              onTap: _actionsBusy || !_model ? null : _startWithStarter,
+            ),
+          ),
+          _inset(
+            HermesSecondaryButton(
               label: s.guidedVoiceTitle,
               icon: Icons.mic_none_rounded,
               onTap: _actionsBusy || !_model ? null : _openGuidedRecording,
@@ -651,7 +737,7 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
           if (_profiles.isEmpty)
             _inset(_support(context, s.localVoiceProfilesEmpty)),
         ],
-        if (active != null)
+        if (active != null || retryShared)
           _inset(
             HermesSecondaryButton(
               label: hasManualOverride
@@ -665,7 +751,7 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
             when clone.hasSavedVoice || clone.isRemovalPending)
           _inset(_legacyCard(s, clone)),
         if (_ready)
-          for (final profile in _profiles)
+          for (final profile in _profiles.where((p) => p.version == null))
             _inset(
               HermesCard(
                 key: ValueKey(profile.id),
@@ -681,6 +767,42 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
                     icon: Icons.edit_outlined,
                     onTap: _actionsBusy ? null : () => _edit(profile),
                   ),
+                  if (_history != null) ...[
+                    HermesSecondaryButton(
+                      label: 'Create a version or style',
+                      icon: Icons.tune_rounded,
+                      onTap: _actionsBusy || !_model
+                          ? null
+                          : () => _openEditor(
+                              profile: profile,
+                              createVersion: true,
+                            ),
+                    ),
+                    if (_versions(profile.id).isNotEmpty)
+                      VoiceProfileHistoryPanel(
+                        original: profile,
+                        versions: _versions(profile.id),
+                        manualProfileId: active,
+                        retrySelected: retryManual,
+                        onUse: _actionsBusy || !_model
+                            ? null
+                            : (id) => retryShared && id == active
+                                  ? _retrySharedVoice(id)
+                                  : _useHistory(profile, id),
+                        protectedIds: {
+                          for (final entry in _profiles)
+                            if (_profileInUse(entry.id)) entry.id,
+                        },
+                        onRequestDelete: _actionsBusy
+                            ? null
+                            : (id) {
+                                final entry = _versions(
+                                  profile.id,
+                                ).where((e) => e.id == id).firstOrNull;
+                                if (entry != null) unawaited(_delete(entry, s));
+                              },
+                      ),
+                  ],
                   if (widget.replyVoice != null)
                     HermesSecondaryButton(
                       label: s.voicePronunciationProfileAction,
@@ -689,12 +811,17 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
                           ? null
                           : () => _openPronunciation(profile),
                     ),
-                  if (active != profile.id)
+                  if (active != profile.id ||
+                      (retryManual && _versions(profile.id).isEmpty))
                     HermesSecondaryButton(
-                      label: s.localCloneUse,
+                      label: active == profile.id
+                          ? 'Retry voice selection'
+                          : s.localCloneUse,
                       icon: Icons.check_rounded,
                       onTap: _actionsBusy || !_model
                           ? null
+                          : retryShared && active == profile.id
+                          ? () => _retrySharedVoice(profile.id)
                           : () => _change(
                               () => _setManualVoice(
                                 widget.replyVoice,
@@ -713,10 +840,18 @@ class _LocalVoiceProfilesScreenState extends State<LocalVoiceProfilesScreen> {
                     label: s.localVoiceProfilesDelete,
                     icon: Icons.delete_outline_rounded,
                     color: Theme.of(context).hermes.error,
-                    onTap: _actionsBusy || _profileInUse(profile.id)
+                    onTap:
+                        _actionsBusy ||
+                            _profileInUse(profile.id) ||
+                            _versions(profile.id).isNotEmpty
                         ? null
                         : () => _delete(profile, s),
                   ),
+                  if (_versions(profile.id).isNotEmpty)
+                    _support(
+                      context,
+                      'Remove saved versions and styles before removing the original.',
+                    ),
                   if (_profileInUse(profile.id))
                     _support(
                       context,
@@ -1226,11 +1361,26 @@ class _GuidedRecordingState extends State<_GuidedRecording>
   }
 }
 
+class _ProfileEditorRoute extends MaterialPageRoute<void> {
+  _ProfileEditorRoute({required super.builder});
+
+  int coverGeneration = 0;
+
+  @override
+  void didChangeNext(Route<dynamic>? nextRoute) {
+    if (nextRoute != null) coverGeneration++;
+    super.didChangeNext(nextRoute);
+  }
+}
+
 class _ProfileEditor extends StatefulWidget {
   const _ProfileEditor({
     required this.studio,
     required this.replyVoice,
     required this.profile,
+    this.starter,
+    this.history,
+    this.comparisonProfile,
     required this.model,
     required this.canImportLegacy,
     required this.pickWav,
@@ -1238,6 +1388,9 @@ class _ProfileEditor extends StatefulWidget {
 
   final VoiceProfileStudio studio;
   final LocalVoiceProfile? profile;
+  final VoiceStarterSelection? starter;
+  final VoiceProfileHistory? history;
+  final LocalVoiceProfile? comparisonProfile;
   final VoiceService? replyVoice;
   final bool model;
   final bool canImportLegacy;
@@ -1253,6 +1406,7 @@ enum _EditorWork {
   finish,
   pick,
   copy,
+  tool,
   compare,
   play,
   stop,
@@ -1262,15 +1416,21 @@ enum _EditorWork {
 class _ProfileEditorState extends State<_ProfileEditor>
     with WidgetsBindingObserver {
   VoiceProfileStudio get _studio => widget.studio;
-  late final _name = TextEditingController(text: widget.profile?.name);
+  late final _name = TextEditingController(
+    text: _isVersion
+        ? 'New version'
+        : widget.profile?.name ?? widget.starter?.suggestedName,
+  );
   late final _transcript = TextEditingController(
-    text: widget.profile?.transcript,
+    text: widget.profile?.transcript ?? widget.starter?.transcript,
   );
   final _audition = TextEditingController();
   late LocalVoiceProfile? _saved = widget.profile;
   late VoiceProfileTuning _tuning =
-      widget.profile?.tuning ?? const VoiceProfileTuning();
-  Uint8List? _reference;
+      widget.profile?.tuning ??
+      widget.starter?.tuning ??
+      const VoiceProfileTuning();
+  late Uint8List? _reference = widget.starter?.wav.asUnmodifiableView();
   VoiceProfileComparison? _comparison;
   _EditorWork? _work;
   _EditorWork? _lastWork;
@@ -1280,13 +1440,18 @@ class _ProfileEditorState extends State<_ProfileEditor>
   bool _playRequested = false;
   bool _matchPreviewLevels = false;
   bool _recordedReference = false;
+  bool _changedReference = false;
+  bool _auditionedDraft = false;
+  VoiceProfileStyle? _style;
   bool _foreground = true;
   bool _closed = false;
   int _epoch = 0;
+  int _toolForegroundGeneration = 0;
 
   bool get _current =>
       mounted && !_closed && ModalRoute.isCurrentOf(context) == true;
   bool get _idle => _foreground && _work == null && !_recording;
+  bool get _isVersion => widget.history != null;
   bool get _active =>
       _saved != null &&
       _manualProfileId(widget.replyVoice, _studio) == _saved!.id;
@@ -1305,7 +1470,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
   bool get _metadataChanged =>
       _name.text.trim() != _saved?.name ||
       _transcript.text.trim() != _saved?.transcript;
-  bool get _hasComparison => _comparison != null;
+  bool get _hasComparison => _comparison != null || _auditionedDraft;
   bool get _media =>
       _recording ||
       _playRequested ||
@@ -1324,9 +1489,11 @@ class _ProfileEditorState extends State<_ProfileEditor>
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_current) return;
-      _audition.text = _transcript.text.trim().isNotEmpty
-          ? _transcript.text.trim()
-          : Strings.of(context).localClonePreviewSample;
+      setState(
+        () => _audition.text = _transcript.text.trim().isNotEmpty
+            ? _transcript.text.trim()
+            : Strings.of(context).localClonePreviewSample,
+      );
       if (_saved != null) unawaited(_load());
     });
   }
@@ -1374,6 +1541,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
     _recordedReference = recorded;
     _transcript.clear();
     _comparison = null;
+    _auditionedDraft = false;
+    _changedReference = true;
+    _style = null;
   }
 
   Future<void> _pick(Strings s) => _run(
@@ -1470,6 +1640,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_closed) return;
+    if (state != AppLifecycleState.resumed) _toolForegroundGeneration++;
     if (state == AppLifecycleState.resumed) {
       setState(() => _foreground = true);
     } else if (state == AppLifecycleState.hidden ||
@@ -1496,6 +1667,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
   void _invalidate() {
     setState(() {
       _comparison = null;
+      _auditionedDraft = false;
       _notice = null;
       _error = null;
     });
@@ -1506,6 +1678,166 @@ class _ProfileEditorState extends State<_ProfileEditor>
     if (!_idle || tuning == _tuning) return;
     _tuning = tuning;
     _invalidate();
+  }
+
+  Future<void> _runTool<T>(
+    Future<T> Function() open,
+    void Function(T) commit,
+    String failure,
+  ) {
+    late _ProfileEditorRoute route;
+    late int coverGeneration;
+    late int foregroundGeneration;
+    return _run(
+      _EditorWork.tool,
+      () {
+        route = ModalRoute.of(context) as _ProfileEditorRoute;
+        coverGeneration = route.coverGeneration;
+        foregroundGeneration = _toolForegroundGeneration;
+        return open();
+      },
+      (result) {
+        // Count only the tool's own cover. An intervening route can be pushed
+        // and popped before this continuation, making isCurrent true again.
+        if (_foreground &&
+            foregroundGeneration == _toolForegroundGeneration &&
+            route.coverGeneration == coverGeneration + 1) {
+          commit(result);
+        }
+      },
+      failure,
+    );
+  }
+
+  Future<void> _editRecording(Strings s) async {
+    final reference = _reference;
+    if (!_idle || !_current || reference == null) return;
+    FocusScope.of(context).unfocus();
+    await _runTool(
+      () => showVoiceReferenceEditor(
+        context,
+        wav: reference,
+        play: _studio.play,
+        stop: _studio.stop,
+      ),
+      (edited) {
+        if (edited == null) return;
+        _reference = _snapshot(edited);
+        _transcript.clear();
+        _changedReference = true;
+        _style = null;
+        _comparison = null;
+        _auditionedDraft = false;
+      },
+      s.localVoiceProfilesReferenceError,
+    );
+  }
+
+  Future<void> _openAudition(Strings s) async {
+    final reference = _reference;
+    if (!_idle || !_current || reference == null || !widget.model) return;
+    final draft = VoiceAuditionSample(
+      reference: reference,
+      transcript: _transcript.text.trim(),
+      tuning: _tuning,
+    );
+    final saved = widget.comparisonProfile;
+    var played = false;
+    FocusScope.of(context).unfocus();
+    await _runTool(
+      () => Navigator.of(context).push(
+        VoiceStudioAuditionScreen.route(
+          studio: _studio,
+          saved: () async => saved == null
+              ? draft
+              : VoiceAuditionSample(
+                  reference: await _studio.loadReference(saved.id),
+                  transcript: saved.transcript,
+                  tuning: saved.tuning,
+                ),
+          draft: saved == null ? null : draft,
+          initialText: _audition.text,
+          onDraftPlayed: () => played = true,
+        ),
+      ),
+      (_) {
+        if (played) _auditionedDraft = true;
+      },
+      s.localVoiceProfilesCompareError,
+    );
+  }
+
+  void _chooseStyle(VoiceProfileStyle style) {
+    if (!_idle || !_current || _changedReference) return;
+    final base = widget.profile!.tuning;
+    final tuning = switch (style) {
+      VoiceProfileStyle.conversational => base.copyWith(
+        pace: 1,
+        pauseScale: 0.92,
+      ),
+      VoiceProfileStyle.narrator => base.copyWith(
+        pace: 0.94,
+        pauseScale: 1.14,
+        sound: VoiceProfileSound.clear,
+      ),
+      VoiceProfileStyle.calm => base.copyWith(
+        pace: 0.90,
+        pauseScale: 1.2,
+        sound: VoiceProfileSound.warm,
+      ),
+      VoiceProfileStyle.custom => base,
+    };
+    _style = style;
+    _name.text = style.label;
+    _tuning = tuning;
+    _invalidate();
+  }
+
+  Future<void> _saveVersion(Strings s) async {
+    final reference = _reference;
+    final history = widget.history;
+    final original = widget.profile;
+    if (!_idle ||
+        !_named ||
+        !_hasComparison ||
+        reference == null ||
+        history == null ||
+        original == null) {
+      return;
+    }
+    final style = _style;
+    FocusScope.of(context).unfocus();
+    await _run(
+      _EditorWork.write,
+      () async {
+        if (style != null &&
+            !_changedReference &&
+            _transcript.text.trim() == original.transcript) {
+          await history.saveStyle(
+            parentId: original.id,
+            style: style,
+            customTitle: style == VoiceProfileStyle.custom
+                ? _name.text.trim()
+                : null,
+            tuning: _tuning,
+          );
+        } else {
+          await history.saveReferenceVersion(
+            parentId: original.id,
+            title: _name.text.trim(),
+            transcript: _transcript.text.trim(),
+            reference: reference,
+            tuning: _tuning,
+          );
+        }
+      },
+      (_) {
+        _comparison = null;
+        _auditionedDraft = false;
+        _notice = 'Saved to voice history. Playback voice unchanged.';
+      },
+      s.localVoiceProfilesActionError,
+    );
   }
 
   Future<void> _compare(Strings s) {
@@ -1638,15 +1970,18 @@ class _ProfileEditorState extends State<_ProfileEditor>
     String label, {
     bool multiline = false,
     bool changesAudio = true,
+    String? fixedValueHelp,
   }) => TextField(
     key: ValueKey('voice-profile-$id'),
     controller: controller,
-    readOnly: !_idle,
+    readOnly: !_idle || fixedValueHelp != null,
     maxLines: multiline ? 4 : 1,
     minLines: multiline ? 2 : 1,
     keyboardType: multiline ? TextInputType.multiline : TextInputType.text,
     decoration: InputDecoration(
       labelText: label,
+      helperText: fixedValueHelp,
+      helperMaxLines: 2,
       alignLabelWithHint: multiline,
     ),
     onChanged: (_) {
@@ -1660,7 +1995,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
 
   List<Widget> _referenceControls(Strings s) => [
     HermesSectionHeader(s.localVoiceProfilesReference),
-    if (_saved != null) ...[
+    if (_saved != null && !_isVersion) ...[
       _support(context, s.localVoiceProfilesSavedReference),
       if (_reference == null && _work != _EditorWork.load)
         HermesSecondaryButton(
@@ -1706,8 +2041,15 @@ class _ProfileEditorState extends State<_ProfileEditor>
         ],
       ],
     ],
-    if (_reference != null)
+    if (_reference != null) ...[
       _status(s.localVoiceProfilesReferenceReady, tone: HermesStatusTone.ok),
+      if (_saved == null || _isVersion)
+        HermesSecondaryButton(
+          label: 'Edit recording',
+          icon: Icons.graphic_eq_rounded,
+          onTap: _idle ? () => _editRecording(s) : null,
+        ),
+    ],
     if (_error case final error? when _referenceFeedback)
       _status(error, tone: HermesStatusTone.warn),
     if (_notice case final notice? when _referenceFeedback) _status(notice),
@@ -1732,6 +2074,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
 
   bool get _referenceFeedback => switch (_lastWork) {
     _EditorWork.load ||
+    _EditorWork.tool ||
     _EditorWork.pick ||
     _EditorWork.copy ||
     _EditorWork.record ||
@@ -1976,7 +2319,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
         if (didPop) _close();
       },
       child: HermesPage(
-        title: _saved == null
+        title: _isVersion
+            ? 'New voice version or style'
+            : _saved == null
             ? s.localVoiceProfilesNew
             : s.localVoiceProfilesEditTitle,
         listKey: const ValueKey('voice-profiles-editor'),
@@ -1990,10 +2335,28 @@ class _ProfileEditorState extends State<_ProfileEditor>
               _name,
               s.localVoiceProfilesName,
               changesAudio: false,
+              fixedValueHelp:
+                  _style != null && _style != VoiceProfileStyle.custom
+                  ? 'Choose Custom to use a different name.'
+                  : null,
             ),
           ),
           for (final child in _referenceControls(s)) _inset(child),
           _inset(HermesSectionHeader(s.localVoiceProfilesTuning)),
+          if (_isVersion && !_changedReference)
+            _inset(
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final style in VoiceProfileStyle.values)
+                    ChoiceChip(
+                      label: Text(style.label),
+                      selected: _style == style,
+                      onSelected: _idle ? (_) => _chooseStyle(style) : null,
+                    ),
+                ],
+              ),
+            ),
           for (final child in _sliders(s)) _inset(child),
           _inset(
             _field(
@@ -2018,6 +2381,15 @@ class _ProfileEditorState extends State<_ProfileEditor>
               ),
             ),
           if (comparing) _inset(_status(s.localVoiceProfilesComparing)),
+          _inset(
+            HermesSecondaryButton(
+              label: 'Audition bench',
+              icon: Icons.headphones_rounded,
+              onTap: _idle && widget.model && _reference != null
+                  ? () => _openAudition(s)
+                  : null,
+            ),
+          ),
           _inset(
             HermesSecondaryButton(
               label: s.localVoiceProfilesCompare,
@@ -2055,7 +2427,16 @@ class _ProfileEditorState extends State<_ProfileEditor>
             _inset(_status(error, tone: HermesStatusTone.warn)),
           if (_notice case final notice? when !_referenceFeedback)
             _inset(_status(notice)),
-          if (_inUse && _tuningChanged) ...[
+          if (_isVersion)
+            _inset(
+              HermesPrimaryButton(
+                label: 'Save as new version',
+                onTap: _idle && _named && _hasComparison
+                    ? () => _saveVersion(s)
+                    : null,
+              ),
+            )
+          else if (_inUse && _tuningChanged) ...[
             _inset(_support(context, s.localVoiceProfilesApplyHelp)),
             _inset(
               HermesPrimaryButton(

@@ -8984,6 +8984,32 @@ class ActiveChat {
   String get completedAssistantReplyForPlayback =>
       _assistantNarration.completedReply;
 
+  /// Pairs the explicit public terminal with the exact published row that
+  /// received it. Hydrated or rewritten rows cannot inherit this evidence.
+  ({Map<String, dynamic> row, String text})? completedAssistantReplyRow(
+    int epoch,
+  ) {
+    final gate = _terminalCommitGate;
+    final reply = gate.completedReply;
+    if (!isCurrentReplyTurn(epoch) ||
+        gate.epoch != epoch ||
+        !gate.donePublished ||
+        reply == null) {
+      return null;
+    }
+    final rows = messages;
+    final row = _publicMessageByInternalIdentity[reply.row];
+    if (row == null ||
+        !rows.any((candidate) => identical(candidate, row)) ||
+        row['role'] != 'assistant' ||
+        row['_pipeline'] == true ||
+        row['_cancelled'] == true ||
+        row['_stopped'] == true) {
+      return null;
+    }
+    return (row: row, text: reply.text);
+  }
+
   /// Último comentario assistant público del turno vivo (`message.interim`).
   ///
   /// Desktop lo mantiene visible como una burbuja antes/alrededor de las
@@ -13977,7 +14003,7 @@ class ActiveChat {
       if (transcriptOperation != null)
         '_localOperationId': transcriptOperation.operationId,
     };
-    _messages.insert(0, optimisticPipeline);
+    _insertLiveAssistantProjection(optimisticPipeline);
     _emit(ActiveChatEvent.started);
     if (rewriteReservation != null) {
       rewriteReservation.transcriptRevision = _transcriptRevision;
@@ -22509,6 +22535,19 @@ class ActiveChat {
         (message['display_kind']?.toString().trim().isEmpty ?? true),
   );
 
+  void _insertLiveAssistantProjection(Map<String, dynamic> row) {
+    _messages.insert(0, row);
+    _terminalCommitGate.liveReplyRow = row;
+  }
+
+  void _replaceLiveAssistantProjection(int index, Map<String, dynamic> row) {
+    final gate = _terminalCommitGate;
+    // Only a live projection mutation can carry the original row's lineage.
+    // A snapshot, rewrite or history row at the same index is not that row.
+    if (identical(_messages[index], gate.liveReplyRow)) gate.liveReplyRow = row;
+    _messages[index] = row;
+  }
+
   void _appendAssistantReasoningActivity(
     String incoming, {
     bool authoritative = false,
@@ -22558,11 +22597,11 @@ class ActiveChat {
         .map((step) => step['text']?.toString().trim() ?? '')
         .where((text) => text.isNotEmpty)
         .join('\n\n');
-    _messages[index] = {
+    _replaceLiveAssistantProjection(index, {
       ...message,
       'reasoning': reasoning,
       assistantActivityTraceKey: activity,
-    };
+    });
   }
 
   void _upsertAssistantToolActivity(
@@ -22664,7 +22703,10 @@ class ActiveChat {
         if (!running && durationS != null) 'completed_at': nowMs,
       });
     }
-    _messages[index] = {...message, assistantActivityTraceKey: activity};
+    _replaceLiveAssistantProjection(index, {
+      ...message,
+      assistantActivityTraceKey: activity,
+    });
   }
 
   void _settleAssistantActivity(String? finalReasoning) {
@@ -22696,11 +22738,11 @@ class ActiveChat {
         ? null
         : ((DateTime.now().millisecondsSinceEpoch - firstTimestamp) / 1000)
               .clamp(0, 604800);
-    _messages[index] = {
+    _replaceLiveAssistantProjection(index, {
       ...message,
       assistantActivityTraceKey: activity,
       '_activity_duration_seconds': ?durationSeconds,
-    };
+    });
   }
 
   void _prepareDesktopPostInterimSegment() {
@@ -22720,7 +22762,7 @@ class ActiveChat {
       ..['_desktopInterimWasPreserved'] = preserve
       ..remove('_desktopReplaceInterimOnDelta')
       ..remove('_desktopPreserveInterimOnDelta');
-    _messages[0] = next;
+    _replaceLiveAssistantProjection(0, next);
   }
 
   void _sealDesktopInterim(
@@ -22744,7 +22786,7 @@ class ActiveChat {
                 ? ''
                 : '${top['content']}\n\n')
           : (top['_desktopInterimSegmentPrefix'] as String?) ?? '';
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': '$head$rawText',
         '_pipeline': true,
@@ -22755,7 +22797,7 @@ class ActiveChat {
         '_desktopInterimHead': head,
         '_desktopReplaceInterimOnDelta': true,
         '_desktopPreserveInterimOnDelta': true,
-      };
+      });
     } else {
       _messages.insert(0, {
         'role': 'assistant',
@@ -22830,7 +22872,7 @@ class ActiveChat {
       ..remove('_desktopReplaceInterimOnDelta')
       ..remove('_desktopPreserveInterimOnDelta')
       ..remove('_desktopInterimWasPreserved');
-    _messages[interimIndex] = settled;
+    _replaceLiveAssistantProjection(interimIndex, settled);
     return settledText;
   }
 
@@ -26375,7 +26417,7 @@ class ActiveChat {
       // el tail visible y quedan justo detrás del placeholder del turno nuevo.
       _messages.insertAll(0, acceptedOptimistic);
     }
-    _messages.insert(0, {
+    _insertLiveAssistantProjection({
       'role': 'assistant',
       'content': '',
       '_pipeline': true,
@@ -26754,23 +26796,36 @@ class ActiveChat {
         ((settledFinalOutput != null &&
                 _messages[0]['content'] != settledFinalOutput) ||
             invocationReasoning?.isNotEmpty == true)) {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': ?settledFinalOutput,
         if (invocationReasoning?.isNotEmpty == true)
           'reasoning': invocationReasoning,
         '_pipeline': false,
-      };
+      });
     }
     _settlePipelinePlaceholders();
     if (_sharedTerminalProofEpoch == invocationEpoch &&
         _messages.firstOrNull?['role'] == 'assistant' &&
         _activeTurnDelivery?.current.sharedPrompt != null) {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         '_sharedReceiptSubmission': _activeTurnDelivery!.current.clientTurnId,
-      };
+      });
     }
+    final gate = _terminalCommitGate;
+    final liveReply = gate.liveReplyRow;
+    final explicitFinal = completedAssistantReplyForPlayback;
+    // The transport final above settles only the head of the transcript.
+    // Require that it actually received the live row we created for this turn;
+    // an older or rebuilt head cannot claim the reply, even if text matches.
+    if (liveReply != null &&
+        identical(_messages.firstOrNull, liveReply) &&
+        settledFinalOutput != null &&
+        explicitFinal.isNotEmpty) {
+      gate.completedReply = (row: liveReply, text: explicitFinal);
+    }
+    gate.liveReplyRow = null;
     // El terminal del transporte ya confirma que este turno no debe volver a
     // enviarse. Su outbox se cierra antes de esperar la persistencia tardía del
     // transcript; esa espera solo afecta a la proyección visual.
@@ -27054,7 +27109,10 @@ class ActiveChat {
       if (content.trim().isEmpty) {
         _messages.removeAt(index);
       } else {
-        _messages[index] = {...message, '_pipeline': false};
+        _replaceLiveAssistantProjection(index, {
+          ...message,
+          '_pipeline': false,
+        });
       }
     }
   }
@@ -29405,11 +29463,11 @@ class ActiveChat {
     final chunk = pending.substring(0, take);
     state = ChatPipelineState.streaming;
     if (_messages.isNotEmpty && _messages[0]['role'] == 'assistant') {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': ((_messages[0]['content'] as String?) ?? '') + chunk,
         '_pipeline': false,
-      };
+      });
     }
     _emit(ActiveChatEvent.token);
   }
@@ -29474,11 +29532,11 @@ class ActiveChat {
     final accumulated = _tokenBuffer.toString();
     _tokenBuffer.clear();
     if (_messages.isNotEmpty && _messages[0]['role'] == 'assistant') {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': ((_messages[0]['content'] as String?) ?? '') + accumulated,
         '_pipeline': false,
-      };
+      });
     }
   }
 
@@ -29548,6 +29606,8 @@ final class _TerminalCommitGate {
   _TerminalCommitGate(this.epoch);
 
   final int epoch;
+  Map<String, dynamic>? liveReplyRow;
+  ({Map<String, dynamic> row, String text})? completedReply;
   bool terminalClaimed = false;
   bool donePublished = false;
   bool drainScheduled = false;

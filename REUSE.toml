@@ -35,6 +35,7 @@ path = [
   "assets/branding/**",
   "assets/bridge/**",
   "assets/icon/**",
+  "assets/voice_starters/field_notes.wav",
   "docs/**",
   "lib/**",
   "sbom/**",

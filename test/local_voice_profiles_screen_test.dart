@@ -9,8 +9,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/screens/local_voice_profiles_screen.dart';
 import 'package:hermes_android/core/screens/voice_pronunciation_editor.dart';
 import 'package:hermes_android/core/services/secure_storage.dart';
+import 'package:hermes_android/core/services/voice/device_voice_profile_studio.dart';
 import 'package:hermes_android/core/services/voice/local_voice_clone_controller.dart';
 import 'package:hermes_android/core/services/voice/local_voice_profile.dart';
+import 'package:hermes_android/core/services/voice/local_voice_profile_selection.dart';
 import 'package:hermes_android/core/services/voice/local_voice_profile_store.dart';
 import 'package:hermes_android/core/services/voice/model_download.dart';
 
@@ -19,8 +21,28 @@ import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/core/widgets/hermes_ui.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import 'voice/local_voice_clone_wav_fixture.dart';
+
+class _SharedChoiceStorage extends InMemorySharedPreferencesStore {
+  _SharedChoiceStorage() : super.withData({});
+
+  static const key = 'flutter.$localVoiceProfileActiveKey';
+  bool fail = false;
+  final sharedWrites = <Object>[];
+
+  @override
+  Future<bool> setValue(String type, String name, Object value) async {
+    final saved = await super.setValue(type, name, value);
+    if (name != key) return saved;
+    sharedWrites.add(value);
+    if (!fail) return saved;
+    fail = false;
+    return false;
+  }
+}
 
 class _CloneFixture {
   _CloneFixture({this.installed = false, this.saved = false, this.selected});
@@ -63,6 +85,8 @@ class _CloneFixture {
 }
 
 class _Studio implements VoiceProfileStudio {
+  Future<void> Function(String)? onUse;
+  Future<void> Function()? onRestore;
   final profiles = <LocalVoiceProfile>[];
   final references = <String, Uint8List>{};
   bool unreadableLibrary = false;
@@ -163,9 +187,17 @@ class _Studio implements VoiceProfileStudio {
   }
 
   @override
-  Future<void> useProfile(String id) async => activeProfileId = id;
+  Future<void> useProfile(String id) async {
+    await onUse?.call(id);
+    activeProfileId = id;
+  }
+
   @override
-  Future<void> usePreviousVoice() async => activeProfileId = null;
+  Future<void> usePreviousVoice() async {
+    await onRestore?.call();
+    activeProfileId = null;
+  }
+
   @override
   Future<void> startRecording() async {
     starts++;
@@ -202,6 +234,80 @@ class _Studio implements VoiceProfileStudio {
 
   @override
   Future<void> stop() async => stops++;
+}
+
+class _VersionStudio extends _Studio implements VoiceProfileHistory {
+  @override
+  Future<List<LocalVoiceProfile>> listVersions(String parentId) async =>
+      profiles.where((p) => p.version?.parentId == parentId).toList();
+
+  @override
+  Future<LocalVoiceProfile> saveReferenceVersion({
+    required String parentId,
+    required String title,
+    required String transcript,
+    required Uint8List reference,
+    required VoiceProfileTuning tuning,
+  }) async => _snapshot(parentId, title, transcript, reference, tuning);
+
+  @override
+  Future<LocalVoiceProfile> saveStyle({
+    required String parentId,
+    String? sourceId,
+    required VoiceProfileStyle style,
+    String? customTitle,
+    required VoiceProfileTuning tuning,
+  }) async {
+    final source = profiles.singleWhere((p) => p.id == (sourceId ?? parentId));
+    return _snapshot(
+      parentId,
+      customTitle ?? style.label,
+      source.transcript,
+      references[source.id]!,
+      tuning,
+      style,
+    );
+  }
+
+  LocalVoiceProfile _snapshot(
+    String parent,
+    String name,
+    String transcript,
+    Uint8List wav,
+    VoiceProfileTuning tuning, [
+    VoiceProfileStyle? style,
+  ]) {
+    final entry = LocalVoiceProfile(
+      id: 'v-${profiles.length}',
+      name: name,
+      transcript: transcript,
+      tuning: tuning,
+      version: VoiceProfileVersionInfo(
+        parentId: parent,
+        savedAt: DateTime.utc(2026),
+        style: style,
+      ),
+    );
+    profiles.add(entry);
+    references[entry.id] = Uint8List.fromList(wav);
+    return entry;
+  }
+}
+
+class _AuditionStudio extends _Studio implements VoiceProfileAuditionPlayback {
+  bool completePlayback = false;
+  int requests = 0;
+
+  @override
+  Future<bool> playToCompletion(
+    Uint8List wav, {
+    double attenuationDb = 0,
+  }) async {
+    requests++;
+    if (!completePlayback) return false;
+    await play(wav, attenuationDb: attenuationDb);
+    return true;
+  }
 }
 
 Future<void> _open(
@@ -352,6 +458,280 @@ Future<void> _finishGuided(WidgetTester tester, String take) async {
 }
 
 void main() {
+  testWidgets('can restore an unconfirmed first shared choice in My Voices', (
+    tester,
+  ) async {
+    final prior = SharedPreferencesStorePlatform.instance;
+    SharedPreferences.resetStatic();
+    final storage = _SharedChoiceStorage();
+    SharedPreferencesStorePlatform.instance = storage;
+    addTearDown(() {
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = prior;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final shared = LocalVoiceProfileSelection(prefs);
+    final voice = VoiceService(prefs, SecureStorage());
+    addTearDown(voice.dispose);
+    final studio = _Studio()
+      ..onUse = shared.select
+      ..onRestore = shared.restore;
+    final profile = await studio.createProfile(
+      name: 'Original fixture',
+      transcript: 'Synthetic words',
+      reference: studio.original,
+      tuning: const VoiceProfileTuning(),
+    );
+    storage.fail = true;
+    await expectLater(studio.useProfile(profile.id), throwsStateError);
+    expect(studio.activeProfileId, isNull);
+    expect((await storage.getAll())[_SharedChoiceStorage.key], profile.id);
+    await _open(tester, studio, replyVoice: voice);
+
+    await _tap(tester, 'Use previous voice');
+    expect(
+      (await storage.getAll()).containsKey(_SharedChoiceStorage.key),
+      isFalse,
+    );
+    expect(
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud),
+      isNull,
+    );
+    expect(find.text('Use previous voice'), findsNothing);
+  });
+
+  for (final withHistory in [false, true]) {
+    testWidgets(
+      'retry keeps an inherited shared choice (history: $withHistory)',
+      (tester) async {
+        final prior = SharedPreferencesStorePlatform.instance;
+        SharedPreferences.resetStatic();
+        final storage = _SharedChoiceStorage();
+        SharedPreferencesStorePlatform.instance = storage;
+        addTearDown(() {
+          SharedPreferences.resetStatic();
+          SharedPreferencesStorePlatform.instance = prior;
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final shared = LocalVoiceProfileSelection(prefs);
+        final voice = VoiceService(prefs, SecureStorage());
+        addTearDown(voice.dispose);
+        final studio = _VersionStudio()..onUse = shared.select;
+        final original = await studio.createProfile(
+          name: 'Original fixture',
+          transcript: 'Synthetic words',
+          reference: studio.original,
+          tuning: const VoiceProfileTuning(),
+        );
+        final replacement = withHistory
+            ? await studio.saveReferenceVersion(
+                parentId: original.id,
+                title: 'Version fixture',
+                transcript: original.transcript,
+                reference: studio.original,
+                tuning: original.tuning,
+              )
+            : await studio.createProfile(
+                name: 'Another fixture',
+                transcript: original.transcript,
+                reference: studio.original,
+                tuning: original.tuning,
+              );
+        await studio.useProfile(original.id);
+        storage.fail = true;
+        await expectLater(studio.useProfile(replacement.id), throwsStateError);
+        expect(
+          (await storage.getAll())[_SharedChoiceStorage.key],
+          replacement.id,
+        );
+        await _open(tester, studio, replyVoice: voice);
+
+        final replacementCard = find.byKey(
+          ValueKey(
+            withHistory ? 'voice-history-${replacement.id}' : replacement.id,
+          ),
+        );
+        final remove = find.descendant(
+          of: replacementCard,
+          matching: withHistory
+              ? find.widgetWithText(TextButton, 'Remove')
+              : find.widgetWithText(HermesSecondaryButton, 'Delete profile'),
+        );
+        await _reveal(tester, replacementCard);
+        if (withHistory) {
+          expect(remove, findsNothing);
+        } else {
+          expect(remove, findsOneWidget);
+          expect(tester.widget<HermesSecondaryButton>(remove).onTap, isNull);
+        }
+
+        await _tap(tester, 'Retry voice selection');
+        expect(storage.sharedWrites, [
+          original.id,
+          replacement.id,
+          original.id,
+        ]);
+        expect((await storage.getAll())[_SharedChoiceStorage.key], original.id);
+        expect(
+          voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud),
+          isNull,
+        );
+        await _reveal(tester, replacementCard);
+        if (withHistory) {
+          expect(tester.widget<TextButton>(remove).onPressed, isNotNull);
+        } else {
+          expect(tester.widget<HermesSecondaryButton>(remove).onTap, isNotNull);
+        }
+      },
+    );
+  }
+
+  testWidgets(
+    'saving a style keeps the original in use until explicit selection',
+    (tester) async {
+      final studio = _VersionStudio();
+      final original = await studio.createProfile(
+        name: 'Original voice',
+        transcript: 'First recording',
+        reference: _guidedWav(48000, (i) => i.isEven ? 2200 : -2200),
+        tuning: const VoiceProfileTuning(),
+      );
+      studio.activeProfileId = original.id;
+      await _open(tester, studio);
+      await _tap(tester, 'Create a version or style');
+      await _tap(tester, 'Narrator');
+      final name = find.byKey(const ValueKey('voice-profile-name'));
+      await _reveal(tester, name);
+      expect(tester.widget<TextField>(name).controller!.text, 'Narrator');
+      expect(tester.widget<TextField>(name).readOnly, isTrue);
+      expect(
+        find.text('Choose Custom to use a different name.'),
+        findsOneWidget,
+      );
+      await _tap(tester, 'Custom');
+      await _reveal(tester, name);
+      expect(tester.widget<TextField>(name).readOnly, isFalse);
+      await _tap(tester, 'Narrator');
+      expect(await _primaryEnabled(tester, 'Save as new version'), isFalse);
+      await _tap(tester, 'Compare voices');
+      await _tap(tester, 'Save as new version');
+      final style = (await studio.listVersions(original.id)).single;
+      expect(style.version!.style, VoiceProfileStyle.narrator);
+      expect(style.tuning.pace, 0.94);
+      expect(studio.references[style.id], studio.references[original.id]);
+      expect(studio.activeProfileId, original.id);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Use this version');
+      expect(studio.activeProfileId, style.id);
+      await _tap(tester, 'Use original');
+      expect(studio.activeProfileId, original.id);
+    },
+  );
+
+  testWidgets('starter voice opens as an unsaved on-device draft', (
+    tester,
+  ) async {
+    final studio = _Studio()..activeProfileId = 'previous';
+    await _open(tester, studio);
+    await _tap(tester, 'Create without recording');
+    final use = find.text('Continue');
+    await tester.ensureVisible(use);
+    _resume(tester);
+    await tester.runAsync(() async {
+      await tester.tap(use);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+    });
+    await tester.pumpAndSettle();
+    final name = tester.widget<TextField>(
+      find.byKey(const ValueKey('voice-profile-name')),
+    );
+    expect(name.controller!.text, 'Field Notes · Balanced');
+    await _tap(tester, 'Compare voices');
+    expect(studio.comparisonCalls.single.transcript, contains('workbench'));
+    expect(studio.profiles, isEmpty);
+    expect(studio.activeProfileId, 'previous');
+    expect(studio.starts, 0);
+  });
+
+  testWidgets('recorded draft opens reference editor and audition bench', (
+    tester,
+  ) async {
+    final studio = _AuditionStudio()
+      ..recordedWav = _guidedWav(48000, (i) => i.isEven ? 2500 : -2500);
+    _resume(tester);
+    await _open(tester, studio);
+    await _tap(tester, 'New profile');
+    await _tap(tester, 'Record my voice');
+    await _tap(tester, 'Stop recording');
+    await _enter(tester, 'voice-profile-name', 'Synthetic draft');
+    await _tap(tester, 'Edit recording');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(await _primaryEnabled(tester, 'Save preset'), isFalse);
+    for (final completed in [false, true]) {
+      studio.completePlayback = completed;
+      await _tap(tester, 'Audition bench');
+      await _tap(tester, 'Generate sample');
+      await _tap(tester, 'Play saved'); // The only sample is this new draft.
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(await _primaryEnabled(tester, 'Save preset'), completed);
+    }
+    expect(studio.requests, 2);
+    expect(studio.played, hasLength(1));
+    expect(studio.profiles, isEmpty);
+  });
+
+  for (final cover in [false, true]) {
+    testWidgets('My Voices edited recording return (reentrant cover: $cover)', (
+      tester,
+    ) async {
+      final wav = _guidedWav(48000, (i) => i.isEven ? 2500 : -2500);
+      final studio = _Studio()..recordedWav = wav;
+      await _open(tester, studio);
+      await _tap(tester, 'New profile');
+      await _tap(tester, 'Record my voice');
+      await _tap(tester, 'Stop recording');
+      await _enter(
+        tester,
+        'voice-profile-transcript',
+        'Keep these spoken words.',
+      );
+      await _tap(tester, 'Edit recording');
+      final slider = find.byKey(const ValueKey('voice-reference-trim-start'));
+      tester.widget<Slider>(slider).onChanged!(4000);
+      await tester.pump();
+      final use = find.widgetWithText(FilledButton, 'Use edited recording');
+      await tester.scrollUntilVisible(use, 120);
+      final context = tester.element(use);
+      final navigator = Navigator.of(context);
+      final child = ModalRoute.of(context)!;
+      // Invoke the real button and change the route stack without yielding to
+      // the pending result. The parent is already current again on delivery.
+      tester.widget<FilledButton>(use).onPressed!();
+      expect(child.isCurrent, isFalse);
+      if (cover) {
+        final covering = MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Temporary cover')),
+        );
+        unawaited(navigator.push(covering));
+        expect(covering.isCurrent, isTrue);
+        navigator.pop();
+        expect(covering.isCurrent, isFalse);
+      }
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Compare voices');
+      final call = studio.comparisonCalls.single;
+      expect(call.transcript, cover ? 'Keep these spoken words.' : '');
+      expect(
+        call.reference,
+        cover ? wav : _guidedWav(44000, (i) => i.isEven ? 2500 : -2500),
+      );
+      expect(studio.profiles, isEmpty);
+    });
+  }
+
   testWidgets('guided recording flags clipping, low level and long silence', (
     tester,
   ) async {

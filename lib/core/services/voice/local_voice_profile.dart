@@ -84,6 +84,7 @@ class LocalVoiceProfile {
     required this.name,
     required this.transcript,
     required this.tuning,
+    this.version,
   });
 
   final String id;
@@ -92,6 +93,35 @@ class LocalVoiceProfile {
   /// What the user says they read in the original, not a transcription result.
   final String transcript;
   final VoiceProfileTuning tuning;
+
+  /// Null for a top-level voice; non-null for an immutable saved snapshot.
+  final VoiceProfileVersionInfo? version;
+}
+
+/// A label for a saved tuning, not a preset that overwrites the draft.
+enum VoiceProfileStyle {
+  conversational('conversational', 'Conversational'),
+  narrator('narrator', 'Narrator'),
+  calm('calm', 'Calm'),
+  custom('custom', 'Custom');
+
+  const VoiceProfileStyle(this.storageKey, this.label);
+  final String storageKey;
+  final String label;
+}
+
+class VoiceProfileVersionInfo {
+  const VoiceProfileVersionInfo({
+    required this.parentId,
+    required this.savedAt,
+    this.style,
+  });
+
+  final String parentId;
+  final DateTime savedAt;
+
+  /// Null for a reference version, non-null for a named tuning snapshot.
+  final VoiceProfileStyle? style;
 }
 
 /// Acoustic measurements, not identity or a voice-match score.
@@ -141,9 +171,31 @@ class VoiceProfileComparison {
   final bool sameWords;
 }
 
+/// Optional history seam: saves never acquire audio or change a playback choice.
+abstract interface class VoiceProfileHistory {
+  Future<List<LocalVoiceProfile>> listVersions(String parentId);
+  Future<LocalVoiceProfile> saveReferenceVersion({
+    required String parentId,
+    required String title,
+    required String transcript,
+    required Uint8List reference,
+    required VoiceProfileTuning tuning,
+  });
+  Future<LocalVoiceProfile> saveStyle({
+    required String parentId,
+    String? sourceId,
+    required VoiceProfileStyle style,
+    String? customTitle,
+    required VoiceProfileTuning tuning,
+  });
+}
+
 /// UI seam. Implementations keep reference bytes, preview text and audio local.
 abstract interface class VoiceProfileStudio {
   Future<bool> modelInstalled();
+
+  /// Flat playback picker list. Management should show only entries whose
+  /// `version` is null, and group snapshots under their original voice.
   Future<List<LocalVoiceProfile>> listProfiles();
   String? get activeProfileId;
   Future<Uint8List> loadReference(String id);

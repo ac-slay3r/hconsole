@@ -169,6 +169,14 @@
       "size": 129795
     },
     {
+      "kind": "asset",
+      "license": "GPL-3.0-only",
+      "licenseEvidence": "ASSET_PROVENANCE.md",
+      "path": "assets/voice_starters/field_notes.wav",
+      "sha256": "760b9296b8d1ddcb75bafe6a4edb16fe586bd0c9d1f2373c73bf4324bf131d89",
+      "size": 594284
+    },
+    {
       "kind": "model",
       "license": "Apache-2.0",
       "licenseEvidence": "ASSET_PROVENANCE.md",
@@ -945,5 +953,5 @@
       "size": 7657
     }
   ],
-  "inputFingerprint": "b96e3997ee533178ec079829cd681491d6a464a241ec1e48e551acfd1ace8918"
+  "inputFingerprint": "241512413ee0547bd12e812ff5152d040d40bef64b1eba19a6c2f4bc84d325cf"
 }

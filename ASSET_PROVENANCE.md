@@ -1,8 +1,50 @@
 # Asset provenance
 
 This file records the origin, redistribution terms and reproducible SHA-256
-digests for artwork maintained by Hermes Console. It does not grant rights in
+digests for assets maintained by Hermes Console. It does not grant rights in
 third-party names or trademarks.
+
+## Voice Studio starter reference
+
+`assets/voice_starters/field_notes.wav` is an original, machine-generated
+speech reference for hconsole, distributed under the project's `GPL-3.0-only`
+terms to the extent rights apply. The first-party script is:
+
+> Morning light fell across the workbench. I checked the map, packed a blue pencil, and walked toward the river.
+
+It was synthesized locally with the generic US English formant voice `en-us`
+of [eSpeak](https://espeak.sourceforge.net/) 1.48.15, not a recording or
+likeness of an identified person. No microphone, external speech service,
+MBROLA voice or Pocket TTS speaker example was used.
+Jonathan Duddington, eSpeak's project administrator, confirmed on July 1, 2009
+that generated WAVs are outside eSpeak's GPL and may be used freely, and
+confirmed on April 4, 2013 that this includes commercial use of output from
+non-MBROLA voices ([upstream discussion](https://sourceforge.net/p/espeak/discussion/538920/thread/c6944a60/)).
+Neither eSpeak code nor its voice data is shipped by hconsole.
+
+Reproduction toolchain: [Ubuntu `resolute` amd64 packages](https://packages.ubuntu.com/resolute/espeak)
+at `1.48.15+dfsg-4` (Ubuntu `universe`, source package `espeak`):
+
+| Build-only package | SHA-256 |
+|---|---|
+| `espeak_1.48.15+dfsg-4_amd64.deb` | `227e121563ebde16c3b17bb6ebcbe629bee2d9053022dc23233ef41f9cdb6682` |
+| `espeak-data_1.48.15+dfsg-4_amd64.deb` | `f0a4590a94c63ec098a2b86fc82a753f7647e76e9e851ef89884dfb75d3e7e0b` |
+| `libespeak1_1.48.15+dfsg-4_amd64.deb` | `0eb341aa21e2f5f3fa6b98ec2c11e3b8123ebfd4c7c0c59b92a609709fa4fd99` |
+
+With those packages available, reproduce and compare from the repository root:
+
+```sh
+python3 tool/generate_voice_starter.py /path/to/reproduced.wav
+cmp assets/voice_starters/field_notes.wav /path/to/reproduced.wav
+sha256sum assets/voice_starters/field_notes.wav
+```
+
+The generator applies an integer 2× linear interpolation from eSpeak's native
+22,050 Hz to a supported reference rate. The checked-in result is mono PCM16
+at 44,100 Hz, 594,284 bytes (6.74 seconds), SHA-256
+`760b9296b8d1ddcb75bafe6a4edb16fe586bd0c9d1f2373c73bf4324bf131d89`.
+All starter variations use this same reference and script; they change only
+the pace, pitch and pause settings for generated playback.
 
 ## hconsole Live Vision
 

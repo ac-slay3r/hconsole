@@ -6,6 +6,13 @@ The optional download retrieves model data only. hconsole records or reads the v
 
 ## Voice Profiles
 
+### Voice Studio
+
+- **Edit recording** opens a waveform with clipping and long-quiet-span markers. Tap to audition a point, adjust the trim handles, and preview the original and edited audio before accepting the draft. Optional level adjustment affects only the edited draft; it does not remove clipping or background noise from a recording.
+- **Audition bench** uses one line of text for the saved voice and the draft. Try a short reply, a question, a paragraph, names and numbers, or your own text. Preview-level matching does not change the saved tuning. In Chat, **Preview this reply** is available for replies whose exact final text hconsole received in the current chat view, when a local voice is eligible. It does not switch your voice or send text anywhere.
+- **Create a version or style** makes a draft using the original profile. Record or import a replacement, edit its waveform, or try a named style. **Save as new version** leaves the voice playing in each mode unchanged. In **Voice history**, **Use this version** and **Use original** switch future Manual Read Aloud only. Existing Auto Read and Live Voice choices are unchanged. Profile-specific pronunciation rules are not copied into snapshots.
+- **Create without recording** starts with **Field Notes**, an on-device synthetic reference. Balanced, Measured, and Brisk are different playback settings for that starter, not different speakers or emotion modes. The English synthesis model is still required. Audition the draft, then save it explicitly; saving does not select it.
+
 Keep multiple versions of your voice in **My Voices**. If you already have a Clone My Voice recording, **Import Clone My Voice reference** copies it to a new draft without changing the old recording or your selection. **Remove saved clone** is separate and does not delete any profiles you already saved from that recording. The model stays installed. Removing an inactive profile deletes its stored copy, not the source file.
 
 **Guided recording** checks for clipping, quiet speech, and excessive silence. Record takes A and B, then audition both clones saying the same new text. The matched preview levels are only for listening. Choose a take and save it explicitly; only the chosen original is kept, and it is not activated.
@@ -19,6 +26,8 @@ When the scripts match and the clips contain enough measurable speech, **Try clo
 **Use profile for Auto Read** and **Use profile for Live Voice replies** are separate and off by default. Auto Read still requires automatic reading to be enabled in Chat. Supported handset Voice mode speaks only after it receives the final reply. Paired Hermes server voice does not play reply audio while the Live Voice profile option is on. If an enabled mode has no available profile, it does not fall back to standard or cloud speech. Dictation, the microphone recognition route, and Hermes pairing do not change. The original standalone clone remains manual-only; save its copied reference as a profile to use the additional modes.
 
 Choose independent saved profiles under **Read Aloud voice**, **Auto Read voice**, and **Live Voice reply voice**. **Use shared voice** keeps the existing preference for that mode. **Restore shared Read Aloud voice** removes only the manual override; the shared profile stays selected. **Use previous voice** clears the shared selection itself. Choosing a profile does not turn Auto Read or Live Voice narration on.
+
+If a shared voice change cannot be confirmed, inherited Manual Read Aloud keeps the last confirmed profile. If there was none, it does not use the configured speech provider. In **My Voices**, retry the confirmed choice, choose another shared profile, or select **Use previous voice**. Voices that might still be selected cannot be removed until the shared choice is confirmed. This protection tracks unconfirmed writes while the app is running; it is not a recovery journal across restarts.
 
 **Say it like this** edits pronunciations for all saved voice profiles. **Profile pronunciation** on a profile card edits just that voice. An exact profile rule takes priority over an identical shared phrase. Listen to a draft without saving or selecting a voice; saving changes only synthesized speech. Chat text, dictation, other TTS providers, and the original comparison recording do not change. Compare raw voice fidelity separately from pronunciation auditions.
 
