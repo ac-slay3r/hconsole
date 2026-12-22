@@ -2475,7 +2475,24 @@ class _MissionControlScreenState extends State<MissionControlScreen>
             final sameScope = mounted && !_analyticsScopeRevoked;
             final snapshot = sameScope ? _snapshot : null;
             final loadedAt = sameScope ? _lastSessionsLoadedAt : null;
+            final source = _dataSource;
+            final get = source is MissionControlRepository
+                ? source.analyticsGet
+                : null;
             return MissionAnalyticsScreen(
+              history: !sameScope || get == null
+                  ? null
+                  : (path, valid) {
+                      bool current() =>
+                          mounted &&
+                          !_disposed &&
+                          !_analyticsScopeRevoked &&
+                          _lastSessionsLoadedAt == loadedAt &&
+                          !_sessionsRefreshFailed &&
+                          valid();
+                      if (!current()) throw StateError('Analytics closed');
+                      return get(path, current);
+                    },
               instanceLabel: connection.label,
               workspaceLabel: organization?.name,
               workspaceProfiles: organization?.profileNames,

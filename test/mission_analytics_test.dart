@@ -64,4 +64,73 @@ void main() {
       expect(report.outputPartial, isFalse);
     },
   );
+
+  test('all loaded charts only known starts within the snapshot', () {
+    final report = MissionAnalytics.fromSessions(
+      [
+        _row('late', start: DateTime(2026, 12, 18)),
+        _row('a', start: DateTime(2026, 12, 15)),
+        _row('missing'),
+        _row('b', start: loadedAt),
+      ],
+      range: MissionAnalyticsRange.all,
+      loadedAt: loadedAt,
+    );
+    expect(report.sessionCount, 4);
+    expect(report.startsByDay, {
+      DateTime(2026, 12, 15): 1,
+      DateTime(2026, 12, 17): 1,
+    });
+  });
+
+  test(
+    'bounded start buckets keep every dated session across years and DST',
+    () {
+      final included = [
+        _row('latest', start: loadedAt),
+        _row('spring', start: DateTime(2025, 3, 9, 12)),
+        _row('earliest', start: DateTime(2024, 2, 29)),
+        _row('fall', start: DateTime(2025, 11, 2, 12)),
+      ];
+      final report = MissionAnalytics.fromSessions(
+        [...included, _row('undated')],
+        range: MissionAnalyticsRange.all,
+        loadedAt: loadedAt,
+      );
+      expect(report.uncharted, 1);
+      expect(report.periods.length, lessThanOrEqualTo(30));
+      expect(report.periods.first.first, DateTime.utc(2024, 2, 29));
+      expect(report.periods.last.last, DateTime.utc(2026, 12, 17));
+      expect(
+        report.periods.expand((p) => p.sessions),
+        unorderedEquals(included),
+      );
+      for (var i = 1; i < report.periods.length; i++) {
+        expect(
+          report.periods[i].first,
+          report.periods[i - 1].last.add(const Duration(days: 1)),
+        );
+      }
+    },
+  );
+  test(
+    'rank missing, explicit zero and real values separately independent of input order',
+    () {
+      final rows = [
+        _row('x', owner: 'a', input: 0),
+        _row('y', owner: 'b', input: 5),
+        _row('z'),
+        _row('q', owner: 'c', input: 5),
+      ];
+      for (final items in [rows, rows.reversed.toList()]) {
+        final groups = AnalyticsGroup.rank(
+          items,
+          AnalyticsDimension.profiles,
+          AnalyticsMetric.input,
+        );
+        expect(groups.map((g) => g.name), ['b', 'c', 'a', null]);
+        expect(groups.map((g) => g.value), [5, 5, 0, null]);
+      }
+    },
+  );
 }

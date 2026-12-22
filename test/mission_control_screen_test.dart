@@ -2008,6 +2008,105 @@ void main() {
     },
   );
 
+  testWidgets('Analytics stops history reads on profile change and return', (
+    tester,
+  ) async {
+    final manager = await _manager();
+    final calls = <String>[];
+    final response = Completer<Map<String, dynamic>>();
+    late bool Function() valid;
+    final source = MissionControlRepository(
+      profilesLoader: () async => const [AgentProfile(name: 'infra')],
+      sessionsLoader: () async => [
+        _session('s1', 'infra'),
+        _session('s2', 'infra'),
+      ],
+      boardLoader: () async => const KanbanBoard(columns: []),
+      analyticsGet: (endpoint, canRead) {
+        calls.add(endpoint);
+        valid = canRead;
+        return response.future;
+      },
+    );
+    await tester.binding.setSurfaceSize(const Size(430, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      _host(manager: manager, snapshot: _snapshot(), dataSource: source),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Analytics & Insights'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tools'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tester.tap(find.text('Analyze recent history'));
+    await tester.pump();
+    expect(calls, hasLength(1));
+    expect(valid(), isTrue);
+    await manager.setActiveProfile(_connection.id, 'qa');
+    await manager.setActiveProfile(_connection.id, 'default');
+    expect(valid(), isFalse);
+    response.complete({'profile': 'infra', 'session_id': 's1', 'messages': []});
+    await tester.pumpAndSettle();
+    expect(calls, hasLength(1));
+    expect(find.textContaining('sampled sessions'), findsNothing);
+  });
+
+  testWidgets(
+    'Analytics stops history reads when a refresh replaces the snapshot',
+    (tester) async {
+      final manager = await _manager();
+      var loads = 0;
+      final refresh = Completer<List<Session>>();
+      final calls = <String>[];
+      final response = Completer<Map<String, dynamic>>();
+      late bool Function() valid;
+      final source = MissionControlRepository(
+        profilesLoader: () async => const [AgentProfile(name: 'infra')],
+        sessionsLoader: () async => ++loads > 1
+            ? refresh.future
+            : [_session('s1', 'infra'), _session('s2', 'infra')],
+        boardLoader: () async => const KanbanBoard(columns: []),
+        analyticsGet: (endpoint, canRead) {
+          calls.add(endpoint);
+          valid = canRead;
+          return response.future;
+        },
+      );
+      await tester.binding.setSurfaceSize(const Size(430, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        _host(manager: manager, snapshot: _snapshot(), dataSource: source),
+      );
+      await tester.pumpAndSettle();
+      await _pullToRefresh(tester);
+      expect(loads, 2);
+      await tester.tap(find.byTooltip('Analytics & Insights').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('Tools'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(calls, isEmpty);
+      await tester.tap(find.text('Analyze recent history'));
+      await tester.pump();
+      expect(calls, hasLength(1));
+      expect(valid(), isTrue);
+      refresh.complete([_session('replacement', 'infra')]);
+      // Invalidate before the next frame can rebuild the analytics route.
+      await tester.idle();
+      expect(valid(), isFalse);
+      response.complete({
+        'profile': 'infra',
+        'session_id': 's1',
+        'messages': [],
+      });
+      await tester.pumpAndSettle();
+      expect(calls, hasLength(1));
+      expect(find.textContaining('sampled sessions'), findsNothing);
+    },
+  );
+
   testWidgets('Analytics discards counts when the bound connection changes', (
     tester,
   ) async {
