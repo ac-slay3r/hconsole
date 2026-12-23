@@ -6,16 +6,17 @@ import 'transport_privacy.dart';
 /// Only same-origin GET/HEAD redirects are replayed; request bodies are never
 /// replayed and credentials never cross an origin boundary.
 class PrivateHttpClient extends http.BaseClient {
-  PrivateHttpClient(this._inner);
+  PrivateHttpClient(this._inner, {this.allowRedirects = true});
 
   final http.Client _inner;
+  final bool allowRedirects;
   static const int _maxRedirects = 5;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     TransportPrivacy.requireAllowed(request.url.toString());
     final original = request.url;
-    final followRedirects = request.followRedirects;
+    final followRedirects = allowRedirects && request.followRedirects;
     var current = request;
     for (var redirects = 0; ; redirects++) {
       current.followRedirects = false;
@@ -42,8 +43,14 @@ class PrivateHttpClient extends http.BaseClient {
               TransportPrivacyClass.publicCleartext) {
         throw http.ClientException('HTTP redirect blocked by transport policy');
       }
-      current = http.Request(request.method, next)
-        ..headers.addAll(request.headers);
+      current = switch (request) {
+        http.AbortableRequest(:final abortTrigger) => http.AbortableRequest(
+          request.method,
+          next,
+          abortTrigger: abortTrigger,
+        ),
+        _ => http.Request(request.method, next),
+      }..headers.addAll(request.headers);
     }
   }
 

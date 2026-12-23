@@ -54,6 +54,9 @@ class ReadAloudButton extends StatelessWidget {
     final strings = Strings.of(context);
     final colors = Theme.of(context).hermes;
     final (label, icon) = switch (action) {
+      ReadAloudButtonAction.resume
+          when snapshot.error is LocalCloneReadAloudException =>
+        (strings.voiceLocalClonePlaybackFailed, Icons.error_outline_rounded),
       ReadAloudButtonAction.read => (
         strings.chaReadAloud,
         Icons.volume_up_outlined,

@@ -13,6 +13,11 @@ enum ReadAloudPhase {
 
 enum ReadAloudOrigin { manual, automatic }
 
+/// A local-only failure. Does not carry a clip path, reference, or reply text.
+class LocalCloneReadAloudException implements Exception {
+  const LocalCloneReadAloudException();
+}
+
 class ReadAloudChunk {
   final String text;
   final NarrationPause pauseAfter;
@@ -122,7 +127,7 @@ class ReadAloudSession {
     return epoch;
   }
 
-  int resume() {
+  int resume({ReadAloudOrigin? origin}) {
     final current = snapshot;
     if (!current.isResumable || current.cursor >= current.chunks.length) {
       return current.epoch;
@@ -131,6 +136,7 @@ class ReadAloudSession {
     state.value = current.copyWith(
       phase: ReadAloudPhase.preparing,
       epoch: epoch,
+      origin: origin,
       clearError: true,
     );
     return epoch;

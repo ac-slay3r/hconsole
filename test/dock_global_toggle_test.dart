@@ -209,36 +209,47 @@ void main() {
       }),
     );
 
-    testWidgets(
-      'hides its own FAB when the dock is actually active',
-      (tester) async {
-        final manager = await ConnectionManager.create(
-          await SharedPreferences.getInstance(),
-        );
-        await controller.setUseDock(true);
+    testWidgets('hides its own FAB when the dock is actually active', (
+      tester,
+    ) async {
+      final manager = await ConnectionManager.create(
+        await SharedPreferences.getInstance(),
+      );
+      await controller.setUseDock(true);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            locale: const Locale('en'),
-            localizationsDelegates: Strings.localizationsDelegates,
-            supportedLocales: Strings.supportedLocales,
-            theme: AppTheme.fromId('dark'),
-            home: CronScreen(
-              connection: _connection,
-              connManager: manager,
-              clientOverride: emptyCronClient(),
-            ),
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('en'),
+          localizationsDelegates: Strings.localizationsDelegates,
+          supportedLocales: Strings.supportedLocales,
+          theme: AppTheme.fromId('dark'),
+          home: CronScreen(
+            connection: _connection,
+            connManager: manager,
+            clientOverride: emptyCronClient(),
           ),
-        );
-        await tester.pumpAndSettle();
+        ),
+      );
+      await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const ValueKey('general-mode-floating-dock')),
-          findsOneWidget,
-        );
-        expect(find.byType(FloatingActionButton), findsNothing);
-      },
-    );
+      expect(
+        find.byKey(const ValueKey('general-mode-floating-dock')),
+        findsOneWidget,
+      );
+      final fab = find.byType(FloatingActionButton);
+      expect(fab, findsNothing);
+      final list = find.byKey(const ValueKey('cron-list'));
+      double padding() => tester
+          .widget<ListView>(list)
+          .padding!
+          .resolve(TextDirection.ltr)
+          .bottom;
+      expect(padding(), 16);
+      await controller.setUseDock(false);
+      await tester.pumpAndSettle();
+      expect(fab.hitTestable(), findsOneWidget);
+      expect(padding(), 96);
+    });
 
     testWidgets(
       'brings back its native FAB, fully functional, when the dock is switched off',

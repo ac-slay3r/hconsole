@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import '../models/agent_profile.dart';
+import '../models/analytics_sample.dart';
 import '../models/hosted_groups.dart';
 import '../models/kanban.dart';
 import '../models/mission_control.dart';
@@ -519,6 +520,7 @@ final class MissionControlRepository
         MissionHostedGroupsReadDataSource {
   final MissionProfilesLoader profilesLoader;
   final MissionSessionsLoader sessionsLoader;
+  final AnalyticsGet? analyticsGet;
   final MissionBoardLoader boardLoader;
   final MissionKanbanEventsLoader? kanbanEventsLoader;
   final MissionProfileAvatarLoader? profileAvatarLoader;
@@ -531,6 +533,7 @@ final class MissionControlRepository
   MissionControlRepository({
     required this.profilesLoader,
     required this.sessionsLoader,
+    this.analyticsGet,
     required this.boardLoader,
     this.kanbanEventsLoader,
     this.profileAvatarLoader,
@@ -550,6 +553,10 @@ final class MissionControlRepository
     // surface (spec 070 T202); released (close frame) with the last lease.
     final lease = SharedGatewayPool.instance.acquire(connection);
     final desktop = lease.client;
+    // History reads must stay on the saved mount, even on same-origin redirects.
+    final analytics = connection.dashboardUrl?.trim().isNotEmpty == true
+        ? DashboardClient.pairedAdministration(connection)
+        : null;
     return MissionControlRepository(
       profilesLoader: () async {
         final rosterGeneration = BotMentionRoster.shared.generation(
@@ -570,6 +577,9 @@ final class MissionControlRepository
         );
         return profiles;
       },
+      analyticsGet: analytics == null
+          ? null
+          : (path, valid) => analytics.apiGet(path, canDispatch: valid),
       sessionsLoader: () => loadMissionControlSessions(
         dashboardGet: dashboard.apiGet,
         legacyGatewayLoader: () => gateway.getSessions(includeChildren: true),
@@ -579,6 +589,7 @@ final class MissionControlRepository
       profileAvatarLoader: desktop.profileAvatar,
       hostedGroupsGateway: _TuiMissionHostedGroupsGateway(desktop),
       onClose: () {
+        analytics?.close();
         lease.release();
         kanban.close();
         gateway.close();

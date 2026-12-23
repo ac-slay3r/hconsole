@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../l10n/app_localizations.dart';
 import '../models/dock_config.dart' show DockItemId;
@@ -65,8 +67,41 @@ class ToolsHubScreen extends StatefulWidget {
 }
 
 class _ToolsHubScreenState extends State<ToolsHubScreen> {
+  static const _visionChannel = MethodChannel('hermes/local_vision');
+  static const _visionLabel = 'Live Vision';
+  static const _deviceToolsLabel = 'On this device';
   final TextEditingController _searchController = TextEditingController();
   String _query = '';
+  bool _openingVision = false;
+
+  bool get _showVision {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+    final query = _query.trim().toLowerCase();
+    return _visionLabel.toLowerCase().contains(query) ||
+        _deviceToolsLabel.toLowerCase().contains(query);
+  }
+
+  Future<void> _openVision() async {
+    if (_openingVision) return;
+    _openingVision = true;
+    try {
+      await _visionChannel.invokeMethod<void>('open');
+    } on PlatformException {
+      _showVisionLaunchError();
+    } on MissingPluginException {
+      _showVisionLaunchError();
+    } finally {
+      _openingVision = false;
+    }
+  }
+
+  void _showVisionLaunchError() {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    HermesNotice.of(context).showSnackBar(
+      const SnackBar(content: Text('Could not open live vision.')),
+      kind: HermesNoticeKind.warning,
+    );
+  }
 
   @override
   void dispose() {
@@ -171,7 +206,19 @@ class _ToolsHubScreenState extends State<ToolsHubScreen> {
                 ),
               ),
               const SizedBox(height: 14),
-              if (grouped.isEmpty)
+              if (_showVision) ...[
+                const _ToolsGroupLabel(_deviceToolsLabel),
+                _ToolsCard(
+                  child: _ToolRow(
+                    id: 'live-vision',
+                    label: _visionLabel,
+                    icon: Icons.center_focus_strong_outlined,
+                    enabled: true,
+                    onTap: _openVision,
+                  ),
+                ),
+              ],
+              if (grouped.isEmpty && !_showVision)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 56),
                   child: Column(
@@ -249,16 +296,17 @@ class _ToolsGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
-    return Material(
-      color: colors.surface,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
+    return _ToolsCard(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           for (var index = 0; index < destinations.length; index++) ...[
             _ToolRow(
-              destination: destinations[index],
+              id: destinations[index].id,
+              label: destinations[index].label,
+              icon: destinations[index].icon,
+              enabled: destinations[index].enabled,
+              disabledReason: destinations[index].disabledReason,
               onTap: () => onOpen(destinations[index]),
             ),
             if (index != destinations.length - 1)
@@ -274,30 +322,51 @@ class _ToolsGroup extends StatelessWidget {
   }
 }
 
-class _ToolRow extends StatelessWidget {
-  const _ToolRow({required this.destination, required this.onTap});
+class _ToolsCard extends StatelessWidget {
+  const _ToolsCard({required this.child});
 
-  final HermesToolDestination destination;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).hermes.surface,
+    borderRadius: BorderRadius.circular(14),
+    clipBehavior: Clip.antiAlias,
+    child: child,
+  );
+}
+
+class _ToolRow extends StatelessWidget {
+  const _ToolRow({
+    required this.id,
+    required this.label,
+    required this.icon,
+    required this.enabled,
+    required this.onTap,
+    this.disabledReason,
+  });
+
+  final String id;
+  final String label;
+  final IconData icon;
+  final bool enabled;
+  final String? disabledReason;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
-    final foreground = destination.enabled
-        ? colors.textPrimary
-        : colors.textDisabled;
-    final iconColor = destination.enabled
-        ? colors.textSecondary
-        : colors.textDisabled;
+    final foreground = enabled ? colors.textPrimary : colors.textDisabled;
+    final iconColor = enabled ? colors.textSecondary : colors.textDisabled;
 
     return Semantics(
-      key: ValueKey<String>('tool-semantics-${destination.id}'),
+      key: ValueKey<String>('tool-semantics-$id'),
       button: true,
-      enabled: destination.enabled,
-      hint: destination.enabled ? null : destination.disabledReason,
-      onTap: destination.enabled ? onTap : null,
+      enabled: enabled,
+      hint: enabled ? null : disabledReason,
+      onTap: enabled ? onTap : null,
       child: InkWell(
-        key: ValueKey<String>('tool-${destination.id}'),
+        key: ValueKey<String>('tool-$id'),
         onTap: onTap,
         excludeFromSemantics: true,
         child: ConstrainedBox(
@@ -306,24 +375,20 @@ class _ToolRow extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
               children: [
-                Icon(destination.icon, size: 20, color: iconColor),
+                Icon(icon, size: 20, color: iconColor),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Text(
-                    _withInitialUppercase(destination.label),
+                    _withInitialUppercase(label),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 14, color: foreground),
                   ),
                 ),
                 Icon(
-                  destination.enabled
-                      ? Icons.chevron_right_rounded
-                      : Icons.block_rounded,
+                  enabled ? Icons.chevron_right_rounded : Icons.block_rounded,
                   size: 20,
-                  color: destination.enabled
-                      ? colors.textSecondary
-                      : colors.textDisabled,
+                  color: iconColor,
                 ),
               ],
             ),

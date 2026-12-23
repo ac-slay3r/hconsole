@@ -19,7 +19,7 @@ This writes:
 
 - `sbom/playRelease.cdx.json`: Dart packages and the Play release Gradle graph.
 - `sbom/fullRelease.cdx.json`: Dart packages and the Full release Gradle graph.
-- `sbom/source-assets.json`: checksums for model, native, font and visual assets.
+- `sbom/source-assets.json`: checksums for model, native, font, visual and WAV assets.
 - `sbom/*Release.license-review.json`: the explicit unresolved licence queue.
 
 The CycloneDX files contain package URLs and exact versions from the resolved
@@ -55,8 +55,8 @@ python3 tool/sbom/generate.py \
 ## Inventory a signed APK or AAB
 
 Pass exactly one release artifact to the matching variant command. This adds a
-second JSON file with the artifact checksum and every packaged `.so`, AAR, JAR
-and model file checksum. Artifact mode also records the exact name and SHA-256
+second JSON file with the artifact checksum and every packaged `.so`, AAR, JAR,
+model and WAV file checksum. Artifact mode also records the exact name and SHA-256
 of each resolved dependency's primary AAR/JAR when it is present in Gradle's
 module cache. If a coordinate has no reviewed catalogue entry, its cached POM
 may provide licence evidence as a fallback. These cache-derived fields are

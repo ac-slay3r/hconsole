@@ -1811,17 +1811,11 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
   /// Onboarding de primera ejecución (se muestra una sola vez).
   late bool _showOnboarding;
 
-  /// Intro animada al abrir la app. En instalaciones configuradas permanece
-  /// sobre Home hasta que conexiones y conversaciones iniciales estén listas.
+  /// The launch screen covers Home only while its initial content is loading.
   bool _showSplash = true;
   bool _startHomeInitialLoad = false;
   bool _homeInitialLoadComplete = false;
-  Timer? _homeInitialLoadTimer;
-  Timer? _homeReadyTimer;
   final ValueNotifier<double> _startupProgress = ValueNotifier<double>(0.06);
-
-  @visibleForTesting
-  static const homeInitialLoadDeferral = Duration(milliseconds: 1500);
 
   void _reportStartupProgress(double value) {
     final next = value.clamp(0.0, 1.0);
@@ -1829,25 +1823,11 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
   }
 
   void _scheduleHomeInitialLoad() {
-    if (_startHomeInitialLoad || _homeInitialLoadTimer?.isActive == true) {
-      return;
-    }
+    if (_startHomeInitialLoad) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          _showOnboarding ||
-          _startHomeInitialLoad ||
-          _homeInitialLoadTimer?.isActive == true) {
-        return;
-      }
-      _reportStartupProgress(0.20);
-      // Deja que la entrada de marca termine antes de construir el Home
-      // completo. La carga sigue cubierta por este mismo splash, pero ya no
-      // compite con su animación en los primeros frames.
-      _homeInitialLoadTimer = Timer(homeInitialLoadDeferral, () {
-        if (!mounted || _showOnboarding || _startHomeInitialLoad) return;
-        _reportStartupProgress(0.34);
-        setState(() => _startHomeInitialLoad = true);
-      });
+      if (!mounted || _showOnboarding || _startHomeInitialLoad) return;
+      _reportStartupProgress(0.34);
+      setState(() => _startHomeInitialLoad = true);
     });
   }
 
@@ -1908,18 +1888,9 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
   bool _startupDestinationApplied = false;
 
   void _markHomeInitialLoadComplete() {
-    if (!mounted ||
-        _homeInitialLoadComplete ||
-        _homeReadyTimer?.isActive == true) {
-      return;
-    }
+    if (!mounted || _homeInitialLoadComplete) return;
     _reportStartupProgress(1);
-    // Deja que la barra alcance visualmente el 100 % y que Home conserve un
-    // frame ya pintado antes de iniciar el cross-fade del splash.
-    _homeReadyTimer = Timer(const Duration(milliseconds: 240), () {
-      if (!mounted || _homeInitialLoadComplete) return;
-      setState(() => _homeInitialLoadComplete = true);
-    });
+    setState(() => _homeInitialLoadComplete = true);
   }
 
   Future<void> _finishOnboarding() async {
@@ -2308,8 +2279,7 @@ class HermesAppState extends State<HermesApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_networkAvailabilityListener?.dispose());
-    _homeInitialLoadTimer?.cancel();
-    _homeReadyTimer?.cancel();
+
     _startupProgress.dispose();
     _deferredNotificationInitTimer?.cancel();
 

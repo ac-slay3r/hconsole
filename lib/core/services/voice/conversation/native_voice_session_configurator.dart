@@ -195,7 +195,9 @@ Future<bool> configureAcceptedNativeVoiceSession({
         mimeType: mimeType,
         profile: profile,
       ),
-      speechStream: speechStream.open,
+      speechStream: () => speechStream.open(
+        playbackSpeed: voice.captureConversationReplyPlaybackSpeed(),
+      ),
       onDispose: dashboard.close,
     );
     return transferredToVoice;

@@ -12,6 +12,7 @@ import 'bot_profile_client.dart';
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File;
 import 'dart:math' show Random, min;
 
 import 'package:crypto/crypto.dart';
@@ -23,6 +24,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/command_descriptor.dart';
 import '../models/agent_profile.dart';
+import '../models/attachment_draft.dart';
 import '../models/admin_integrations.dart';
 import '../models/bot_visual_identity.dart';
 import '../models/desktop_active_session.dart';
@@ -35,8 +37,12 @@ import '../models/desktop_session_config.dart';
 import '../models/desktop_session_snapshot.dart';
 import '../models/interactive_prompt.dart';
 import '../models/hosted_groups.dart';
+import '../models/prepared_turn.dart';
 import '../models/profile_pet.dart';
+import '../models/session_activity_history.dart';
+import 'approval_policy.dart';
 import 'capability_payload_sanitizer.dart';
+import 'attachment_uploader.dart';
 import 'connection_manager.dart';
 import 'desktop_control_gateway.dart';
 import 'desktop_gateway_capabilities.dart';
@@ -44,7 +50,16 @@ import 'json_rpc_wire.dart';
 import 'recovery_proof.dart';
 import 'replay_batch_proof.dart';
 import 'replay_coordinator.dart';
+import 'saved_gateway_binding.dart';
 import '../utils/transport_privacy.dart';
+
+typedef ScopedSharedPromptReceipt = ({
+  String admissionId,
+  String status,
+  String? outcome,
+  SharedReceiptReply? reply,
+  int authorityGeneration,
+});
 
 class TuiGatewayRpcError implements Exception {
   final String method;
@@ -97,6 +112,8 @@ abstract final class SanitizedRpcFailureFactory {
   static const Set<String> sensitiveMethods = {
     'sudo.respond',
     'secret.respond',
+    'file.attach',
+    'prompt.submit',
   };
 
   static TuiGatewayRpcError remote(String method, {int? safeCode}) {
@@ -245,6 +262,41 @@ class _SharedPromptAttempt {
   String? admissionId;
   bool terminal = false;
   final earlyTerminals = <TuiGatewayEvent>[];
+}
+
+typedef _SharedApprovalKey = ({String promptId, int generation});
+
+_SharedApprovalKey? _sharedApprovalKey(Map<String, dynamic> payload) {
+  final promptId = payload['prompt_id'];
+  final generation = payload['execution_generation'];
+  if (promptId is! String ||
+      promptId.isEmpty ||
+      promptId != promptId.trim() ||
+      generation is! int ||
+      generation < 1) {
+    return null;
+  }
+  return (promptId: promptId, generation: generation);
+}
+
+class _SharedResumePin {
+  _SharedResumePin(this.selector);
+
+  final String? selector;
+  int inFlight = 0;
+  bool outcomeUnknown = false;
+  bool approvalGap = false;
+  int approvalRefreshFloor = 0;
+  Future<void>? approvalRefresh;
+}
+
+class _SharedApprovalQueue {
+  final pending =
+      <_SharedApprovalKey, ({Map<String, dynamic> payload, int? sequence})>{};
+  final settled = <_SharedApprovalKey>{};
+  int snapshotSequence = -1;
+
+  Map<String, dynamic>? get first => pending.values.firstOrNull?.payload;
 }
 
 int? _protocolInteger(Object? value, {bool positive = false}) {
@@ -1469,16 +1521,45 @@ class TuiGatewayClient
   bool _connectionReplayCapable = false;
   bool _connectionChangeEvents = false;
   bool _connectionSessionAuthority = false;
-  Future<({String profileId, bool gui})>? _sessionAuthorityProof;
+  Future<({String profileId, bool gui, bool submissionReceipt})>?
+  _sessionAuthorityProof;
   final _sharedSessions = <String, ({String? selector, String profileId})>{};
   final _sharedPromptBySession = <String, _SharedPromptAttempt>{};
+  final _sharedApprovals = <String, _SharedApprovalQueue>{};
+  final _sharedResumePins = <String, _SharedResumePin>{};
+  final _sharedApprovalRefreshes = <String, _SharedResumePin>{};
+  final _sharedUnprovenApprovalRoutes = <String>{};
   static final _sharedSubmissionZoneKey = Object();
+  static final _sharedPersistenceZoneKey = Object();
+
+  String? sharedProfileForSession(String sessionId) =>
+      _sharedSessions[sessionId]?.profileId;
+
+  String? get sharedDashboardBase =>
+      SavedGatewayBinding.canonicalBase(_connection.effectiveDashboardUrl);
 
   /// Use the outbox identity without treating it as a Desktop idempotency ACK.
   static Future<void> withSharedSubmissionIdentity(
     String submissionId,
-    Future<void> Function() send,
-  ) => runZoned(send, zoneValues: {_sharedSubmissionZoneKey: submissionId});
+    Future<void> Function() send, {
+    Future<bool> Function(PreparedSharedPrompt)? beforeSubmit,
+    bool Function()? canDispatch,
+    void Function()? onWireAttempt,
+    Future<void> Function()? onNotDispatched,
+    Future<void> Function(PreparedSharedPrompt)? onAdmission,
+  }) => runZoned(
+    send,
+    zoneValues: {
+      _sharedSubmissionZoneKey: submissionId,
+      _sharedPersistenceZoneKey: (
+        beforeSubmit: beforeSubmit,
+        canDispatch: canDispatch,
+        onWireAttempt: onWireAttempt,
+        onNotDispatched: onNotDispatched,
+        onAdmission: onAdmission,
+      ),
+    },
+  );
 
   bool matchesSharedSubmissionTerminal(
     TuiGatewayEvent event,
@@ -1497,8 +1578,10 @@ class TuiGatewayClient
 
   /// In-process reconciliation only: the owner looks up the server-issued
   /// admission ID, not the sender's submission ID.
-  Future<({String status, String? outcome, String? output})?>
-  readSharedPromptReceipt(String sessionId, String submissionId) async {
+  Future<ScopedSharedPromptReceipt?> readSharedPromptReceipt(
+    String sessionId,
+    String submissionId,
+  ) async {
     final attempt = _sharedPromptBySession[sessionId];
     final admissionId = attempt?.admissionId;
     if (attempt == null ||
@@ -1506,37 +1589,217 @@ class TuiGatewayClient
         attempt.submissionId != submissionId) {
       return null;
     }
+    final base = sharedDashboardBase;
+    if (base == null) return null;
+    final receipt = await readPersistedSharedPromptReceipt(
+      PreparedSharedPrompt(
+        dashboardBase: base,
+        sessionId: sessionId,
+        profileId: attempt.profileId,
+        submissionId: submissionId,
+        admissionId: admissionId,
+        profileSelector: attempt.selector,
+      ),
+    );
+    if (!identical(attempt, _sharedPromptBySession[sessionId])) return null;
+    if (receipt?.status == 'terminal') attempt.terminal = true;
+    return receipt;
+  }
+
+  /// Receipt lookup does not attach a session or write an admission.
+  Future<ScopedSharedPromptReceipt?> readPersistedSharedPromptReceipt(
+    PreparedSharedPrompt scope,
+  ) async {
+    if (scope.admissionId == null) return null;
+    return _readScopedSharedReceipt(scope);
+  }
+
+  /// The ACK can be lost after the owner has committed. Query by the original
+  /// sender ID without repeating the submit RPC or inferring from history.
+  Future<ScopedSharedPromptReceipt?> readUnacknowledgedSharedPromptReceipt(
+    PreparedSharedPrompt scope,
+  ) async {
+    if (scope.admissionId != null) return null;
+    return _readScopedSharedReceipt(scope);
+  }
+
+  Future<ScopedSharedPromptReceipt?> _readScopedSharedReceipt(
+    PreparedSharedPrompt scope, {
+    bool verifySubmitter = false,
+  }) async {
+    final knownAdmission = scope.admissionId;
+    final readBySubmission = verifySubmitter || knownAdmission == null;
+    if (scope.dashboardBase != sharedDashboardBase) {
+      return null;
+    }
     await _connectForRequest('prompt.receipt');
     if (!usesSharedSessionAuthority) return null;
     final generation = _socketGeneration;
+    final proof = _sessionAuthorityProof ??= _describeSharedAuthority();
+    try {
+      final described = await proof;
+      if (readBySubmission && !described.submissionReceipt) return null;
+    } catch (error) {
+      if (identical(_sessionAuthorityProof, proof)) {
+        _sessionAuthorityProof = null;
+      }
+      // Missing capability is not retryable. A failed read is different:
+      // preserve its transport/RPC type for the caller's bounded recovery.
+      if (error is FormatException) return null;
+      rethrow;
+    }
+    if (generation != _socketGeneration || !usesSharedSessionAuthority) {
+      return null;
+    }
     final result = await _requestConnected('prompt.receipt', {
-      'session_id': sessionId,
-      'admission_id': admissionId,
+      'session_id': scope.sessionId,
+      if (!readBySubmission)
+        'admission_id': knownAdmission
+      else
+        'submission_id': scope.submissionId,
       'include_result': true,
-      if (attempt.selector != null) 'profile': attempt.selector,
+      if (scope.profileSelector != null) 'profile': scope.profileSelector,
     }, timeout: const Duration(seconds: 10));
     final ref = result['ref'];
+    final admissionId = PreparedSharedPrompt.validatedIdentity(
+      result['admission_id'],
+    );
     final status = result['status'];
     final outcome = result['outcome'];
     if (generation != _socketGeneration ||
         !usesSharedSessionAuthority ||
-        !identical(attempt, _sharedPromptBySession[sessionId]) ||
-        result['admission_id'] != admissionId ||
+        admissionId == null ||
+        (knownAdmission != null && admissionId != knownAdmission) ||
         ref is! Map ||
-        ref['session_id'] != sessionId ||
-        ref['profile_id'] != attempt.profileId ||
+        ref['session_id'] != scope.sessionId ||
+        ref['profile_id'] != scope.profileId ||
+        ((readBySubmission || result.containsKey('submission_id')) &&
+            result['submission_id'] != scope.submissionId) ||
         status is! String ||
         !const {'queued', 'started', 'unknown', 'terminal'}.contains(status) ||
-        (status == 'terminal' && (outcome is! String || outcome.isEmpty))) {
+        (status == 'terminal' &&
+            (outcome is! String || outcome.isEmpty || outcome == 'unknown'))) {
       return null;
     }
-    if (status == 'terminal') attempt.terminal = true;
     final value = result['result'];
     final output = value is Map ? value['final_response'] : null;
+    final persisted = value is Map ? value['persisted_turn'] : null;
+    final rowId = persisted is Map ? persisted['final_assistant_row_id'] : null;
     return (
+      admissionId: admissionId,
       status: status,
       outcome: outcome is String ? outcome : null,
-      output: output is String ? output : null,
+      authorityGeneration: generation,
+      reply:
+          status == 'terminal' &&
+              outcome == 'completed' &&
+              output is String &&
+              output.trim().isNotEmpty
+          ? SharedReceiptReply(output, rowId is int && rowId > 0 ? rowId : null)
+          : null,
+    );
+  }
+
+  int? get sharedReplyAuthorityGeneration =>
+      usesSharedSessionAuthority ? _socketGeneration : null;
+
+  /// Prove access to this exact cached result as the original submitter.
+  /// The submission lookup does not open or attach the session.
+  Future<int?> verifySharedReplyOwner(PreparedSharedPrompt scope) async {
+    if (scope.admissionId == null) return null;
+    final receipt = await _readScopedSharedReceipt(
+      scope,
+      verifySubmitter: true,
+    );
+    return receipt?.status == 'terminal' && receipt?.outcome == 'completed'
+        ? receipt?.authorityGeneration
+        : null;
+  }
+
+  /// Check the opaque owner before claiming a pinned local FIFO row. The
+  /// durable handoff checks the pin again against the session bound at send.
+  Future<bool> verifySharedQueueOwner({
+    required String sessionId,
+    required String selector,
+    required String profileId,
+  }) async {
+    await _connectForRequest('session.info');
+    final generation = sharedReplyAuthorityGeneration;
+    if (generation == null) return false;
+    final proof = await _requestConnected('session.info', {
+      'session_id': sessionId,
+      'profile': selector,
+    }, timeout: const Duration(seconds: 10));
+    return generation == sharedReplyAuthorityGeneration &&
+        proof['profile_id'] == profileId;
+  }
+
+  /// Release this socket's local predecessor guard only for the settled scope.
+  void noteSettledSharedAdmission(PreparedSharedPrompt scope) {
+    final attempt = _sharedPromptBySession[scope.sessionId];
+    if (attempt != null &&
+        scope.dashboardBase == sharedDashboardBase &&
+        attempt.submissionId == scope.submissionId &&
+        attempt.profileId == scope.profileId &&
+        attempt.selector == scope.profileSelector &&
+        scope.admissionId != null &&
+        (attempt.admissionId == null ||
+            attempt.admissionId == scope.admissionId)) {
+      attempt.admissionId ??= scope.admissionId;
+      attempt.terminal = true;
+    }
+  }
+
+  /// Reattach the session of the matching nonterminal admission, without
+  /// issuing a submit or falling through to the standalone resume handler.
+  Future<DesktopSessionSnapshot?> resumeSharedPromptForRecovery(
+    String sessionId,
+    String submissionId, {
+    required String profile,
+    required bool Function() stillCurrent,
+  }) async {
+    final attempt = _sharedPromptBySession[sessionId];
+    if (!stillCurrent() ||
+        !usesSharedSessionAuthority ||
+        attempt == null ||
+        attempt.submissionId != submissionId ||
+        attempt.admissionId == null ||
+        attempt.terminal ||
+        (profile.isNotEmpty &&
+            profile != (attempt.selector ?? attempt.profileId))) {
+      return null;
+    }
+    final generation = _socketGeneration;
+    bool authorized() =>
+        stillCurrent() &&
+        generation == _socketGeneration &&
+        usesSharedSessionAuthority &&
+        !attempt.terminal &&
+        identical(attempt, _sharedPromptBySession[sessionId]);
+    final result = await withCompressionAuthorization(
+      authorized,
+      () => _requestSharedSessionMutation(
+        'session.resume',
+        {
+          'session_id': sessionId,
+          'omit_messages': true,
+          if (attempt.selector != null) 'profile': attempt.selector,
+        },
+        generation: generation,
+        timeout: const Duration(seconds: 10),
+      ),
+    );
+    if (!authorized() ||
+        _sharedSessions[sessionId]?.profileId != attempt.profileId ||
+        _sharedSessions[sessionId]?.selector != attempt.selector) {
+      return null;
+    }
+    return _parseSessionSnapshot(
+      result,
+      requestedStoredSessionId: sessionId,
+      created: false,
+      method: 'session.resume',
+      rememberLegacyRuntime: false,
     );
   }
 
@@ -1620,9 +1883,11 @@ class TuiGatewayClient
     if (_closed) {
       return Future.error(StateError('Hermes Desktop gateway is closed'));
     }
-    if (_connected) return Future.value();
+    // The replacement socket is marked connected before its replay finishes.
+    // Callers must still wait for the dial's replay barrier in that window.
     final inFlight = _connecting;
     if (inFlight != null) return inFlight;
+    if (_connected) return Future.value();
     final future = _connectOnce();
     _connecting = future;
     return future.whenComplete(() {
@@ -1710,6 +1975,10 @@ class TuiGatewayClient
     _connectionSessionAuthority = false;
     _sessionAuthorityProof = null;
     _sharedSessions.clear();
+    _sharedApprovals.clear();
+    _sharedResumePins.clear();
+    _sharedApprovalRefreshes.clear();
+    _sharedUnprovenApprovalRoutes.clear();
     final gatewayReady = Completer<void>();
     // Socket callbacks may fail readiness before channel.ready settles. Attach a
     // handler immediately so the original upgrade error remains the connect
@@ -1950,7 +2219,7 @@ class TuiGatewayClient
       );
       if (sessionEvent.sequence == null) {
         _observeWatchdogEvent(sessionEvent, _now());
-        if (!_events.isClosed) _events.add(_translateRequestCancel(event));
+        _dispatchApprovalAwareEvent(event);
         return;
       }
       final disposition = _replayCoordinator.acceptLive(
@@ -1987,7 +2256,83 @@ class TuiGatewayClient
       if (event.payload['admission_id'] != attempt.admissionId) return;
       attempt.terminal = true;
     }
+    _dispatchApprovalAwareEvent(event);
+  }
+
+  void _dispatchApprovalAwareEvent(TuiGatewayEvent event) {
+    if (_events.isClosed) return;
+    if (_connectionSessionAuthority &&
+        (event.type == 'approval.request' ||
+            event.type == 'approval.settled')) {
+      final key = _sharedApprovalKey(event.payload);
+      if (key == null) return;
+      if (_sharedUnprovenApprovalRoutes.contains(event.sessionId)) {
+        // The frame carries no profile; neither requests nor settlements from
+        // this gap are authoritative. Remember only that a read is needed.
+        _sharedResumePins[event.sessionId]?.approvalGap = true;
+        return;
+      }
+      final queue = _sharedApprovals.putIfAbsent(
+        event.sessionId,
+        _SharedApprovalQueue.new,
+      );
+      final sequence = event.sequence;
+      final previous = queue.pending[key]?.sequence;
+      if (sequence != null &&
+          (sequence <= queue.snapshotSequence ||
+              (previous != null && sequence < previous))) {
+        return;
+      }
+      if (event.type == 'approval.request') {
+        final pending = _normalizeSharedApproval(event.payload);
+        if (pending == null || queue.settled.contains(key)) return;
+        queue.pending.putIfAbsent(
+          key,
+          () => (payload: pending, sequence: sequence),
+        );
+        _events.add(
+          TuiGatewayEvent(
+            type: event.type,
+            sessionId: event.sessionId,
+            sequence: sequence,
+            transportGeneration: event.transportGeneration,
+            producerChannel: event.producerChannel,
+            payload: pending,
+          ),
+        );
+        return;
+      }
+      if (!queue.settled.add(key)) return;
+      queue.pending.remove(key);
+    }
     _events.add(_translateRequestCancel(event));
+  }
+
+  Map<String, dynamic>? _normalizeSharedApproval(Map<String, dynamic> payload) {
+    final prompt = payload['prompt_id'];
+    final generation = payload['execution_generation'];
+    final choices = payload['choices'];
+    if (payload['kind'] != 'approval' ||
+        prompt is! String ||
+        prompt.isEmpty ||
+        prompt != prompt.trim() ||
+        generation is! int ||
+        generation < 1 ||
+        choices is! List) {
+      return null;
+    }
+    final offered = choices
+        .whereType<String>()
+        .where(const {'once', 'session', 'always', 'deny'}.contains)
+        .toList(growable: false);
+    if (offered.isEmpty && !hasUninspectableApprovalEdit(payload)) return null;
+    return Map<String, dynamic>.unmodifiable({
+      ...payload,
+      'request_id': prompt,
+      'choices': List<String>.unmodifiable(
+        permittedApprovalChoices({...payload, 'choices': offered}),
+      ),
+    });
   }
 
   /// Legacy event type each server request kind used to arrive as. The chat
@@ -2888,6 +3233,13 @@ class TuiGatewayClient
         timeout: timeout,
       );
     }
+    if (method == 'prompt.submit' && params.containsKey('attachments')) {
+      throw const TuiGatewayRpcError(
+        'prompt.submit',
+        'Shared Gateway connection changed before dispatch',
+        origin: CompressionFailureOrigin.localPreflight,
+      );
+    }
     if (method == 'prompt.submit') {
       final language = Zone.current[_replyLanguageZoneKey];
       if (_replyLanguageCapabilityAllowed == true &&
@@ -2898,12 +3250,10 @@ class TuiGatewayClient
     return _requestConnected(method, params, timeout: timeout);
   }
 
-  Future<({String profileId, bool gui})> _describeSharedAuthority() async {
-    final described = await _requestConnected(
-      'runtime.describe',
-      const {},
-      timeout: const Duration(seconds: 10),
-    );
+  Future<({String profileId, bool gui, bool submissionReceipt})>
+  _describeSharedAuthority() async {
+    final described = await _requestConnected('runtime.describe', const {},
+      timeout: const Duration(seconds: 10));
     final capabilities = described['capabilities'];
     final profileId = described['profile_id'];
     final create = described['session_create'];
@@ -2919,6 +3269,7 @@ class TuiGatewayClient
     return (
       profileId: profileId,
       gui: sources is List && sources.contains('gui'),
+      submissionReceipt: capabilities.contains('submission-receipt-v1'),
     );
   }
 
@@ -2934,7 +3285,7 @@ class TuiGatewayClient
       origin: CompressionFailureOrigin.localPreflight,
     );
     final pendingProof = _sessionAuthorityProof ??= _describeSharedAuthority();
-    late final ({String profileId, bool gui}) proof;
+    late final ({String profileId, bool gui, bool submissionReceipt}) proof;
     try {
       proof = await pendingProof;
     } catch (_) {
@@ -2958,13 +3309,27 @@ class TuiGatewayClient
           'Shared Gateway does not support this session creation',
         );
       }
+      // The shared owner persists the session independently of the socket.
+      // Its strict create RPC rejects the legacy lifetime and config keys.
       wire['source'] = 'gui';
+      wire.remove('close_on_disconnect');
+      if (wire.remove('reasoning_effort') case final String reasoning) {
+        wire['reasoning'] = reasoning;
+      }
+      if (wire.remove('fast') case final bool fast) {
+        wire['service_tier'] = fast ? 'fast' : 'normal';
+      }
     } else if (method == 'session.resume') {
       wire.remove('source');
     } else {
       // Never turn a legacy rewind, interrupted or strict send into a plain queue send.
       if (wire.keys.any(
-        (key) => !const {'session_id', 'text', 'queued'}.contains(key),
+        (key) => !const {
+          'session_id',
+          'text',
+          'queued',
+          'attachments',
+        }.contains(key),
       )) {
         throw preflight(
           'Shared Gateway does not support this prompt submission mode',
@@ -2982,6 +3347,35 @@ class TuiGatewayClient
       final submissionId =
           Zone.current[_sharedSubmissionZoneKey] as String? ??
           const Uuid().v4();
+      final persistence =
+          Zone.current[_sharedPersistenceZoneKey]
+              as ({
+                Future<bool> Function(PreparedSharedPrompt)? beforeSubmit,
+                bool Function()? canDispatch,
+                void Function()? onWireAttempt,
+                Future<void> Function()? onNotDispatched,
+                Future<void> Function(PreparedSharedPrompt)? onAdmission,
+              })?;
+      final base = sharedDashboardBase;
+      if (base == null) throw preflight('Invalid Shared Gateway backend');
+      final scope = PreparedSharedPrompt(
+        dashboardBase: base,
+        sessionId: sid,
+        profileId: session.profileId,
+        submissionId: submissionId,
+        profileSelector: session.selector,
+      );
+      final persist = persistence?.beforeSubmit;
+      if (persist != null && !await persist(scope)) {
+        throw preflight('Could not save the Shared Gateway submission');
+      }
+      if (generation != _socketGeneration ||
+          !usesSharedSessionAuthority ||
+          !identical(previous, _sharedPromptBySession[sid]) ||
+          !(persistence?.canDispatch?.call() ?? true)) {
+        await persistence?.onNotDispatched?.call();
+        throw preflight('Shared Gateway handoff was revoked before dispatch');
+      }
       final attempt = _SharedPromptAttempt(
         submissionId,
         session.profileId,
@@ -2992,7 +3386,13 @@ class TuiGatewayClient
       if (session.selector != null) wire['profile'] = session.selector;
       late final Map<String, dynamic> result;
       try {
-        result = await _requestConnected(method, wire, timeout: timeout);
+        result = await _requestConnected(
+          method,
+          wire,
+          timeout: timeout,
+          redactRemoteError: wire.containsKey('attachments'),
+          onWireAttempt: persistence?.onWireAttempt,
+        );
       } on TuiGatewayRpcError {
         // 4001 here is not the legacy reconnect-and-resubmit verdict.
         throw const TuiGatewayRpcError(
@@ -3001,10 +3401,11 @@ class TuiGatewayClient
         );
       }
       final ref = result['ref'];
-      final admissionId = result['admission_id'];
+      final admissionId = PreparedSharedPrompt.validatedIdentity(
+        result['admission_id'],
+      );
       if (result['status'] != 'queued' ||
-          admissionId is! String ||
-          admissionId.isEmpty ||
+          admissionId == null ||
           ref is! Map ||
           ref['session_id'] != wire['session_id'] ||
           ref['profile_id'] != session.profileId) {
@@ -3013,6 +3414,7 @@ class TuiGatewayClient
           'Invalid shared Gateway admission receipt',
         );
       }
+      await persistence?.onAdmission?.call(scope.admitted(admissionId));
       attempt.admissionId = admissionId;
       if (generation == _socketGeneration) {
         for (final event in attempt.earlyTerminals) {
@@ -3025,24 +3427,326 @@ class TuiGatewayClient
       attempt.earlyTerminals.clear();
       return result;
     }
-    final result = await _requestConnected(method, wire, timeout: timeout);
-    if (generation == _socketGeneration && usesSharedSessionAuthority) {
+    final selector = wire['profile'] as String?;
+    final requestedId = wire['session_id'];
+    final resumeId = method == 'session.resume' && requestedId is String
+        ? requestedId
+        : null;
+    _SharedResumePin? pin;
+    if (resumeId != null) {
+      final bound = _sharedSessions[resumeId];
+      final tentative = _sharedResumePins[resumeId];
+      if ((bound != null && bound.selector != selector) ||
+          (tentative != null && tentative.selector != selector)) {
+        throw preflight(
+          'Shared Gateway session already has a different profile',
+        );
+      }
+      if (bound == null || _sharedUnprovenApprovalRoutes.contains(resumeId)) {
+        if (bound == null && tentative == null && selector != null) {
+          _sharedApprovals.remove(resumeId);
+          _sharedUnprovenApprovalRoutes.add(resumeId);
+        }
+        pin = _sharedResumePins[resumeId] =
+            tentative ?? _SharedResumePin(selector);
+        pin.inFlight++;
+      }
+    }
+    var definitivelyRejected = false;
+    bool connectionCurrent() =>
+        generation == _socketGeneration &&
+        usesSharedSessionAuthority &&
+        (Zone.current[_compressionAuthorization] as bool Function()?)?.call() !=
+            false;
+    try {
+      late final Map<String, dynamic> result;
+      try {
+        result = await _requestConnected(method, wire, timeout: timeout);
+      } on TuiGatewayRpcError catch (error) {
+        definitivelyRejected =
+            error.origin == CompressionFailureOrigin.remoteRpc &&
+            error.code == 4001 &&
+            error.data['reason'] == 'profile_mismatch';
+        rethrow;
+      }
+      if (!connectionCurrent()) {
+        if (method == 'session.resume') {
+          throw preflight(
+            'Shared Gateway connection changed before verification',
+          );
+        }
+        return result;
+      }
       final sid = result['session_id'];
       final info = result['info'];
-      final selector = wire['profile'] as String?;
       final profileId = info is Map ? info['profile_id'] : null;
+      final profileName = info is Map ? info['profile_name'] : null;
+      // The authenticated local owner stamps both fields from its authority.
+      // A selector chooses a route; receipts bind to the opaque owner ID.
+      final profileMatches = selector == null
+          ? profileId == null || profileId == proof.profileId
+          : profileId is String &&
+                profileId.isNotEmpty &&
+                (profileName == null
+                    ? profileId == selector
+                    : profileName == selector);
+      // Older default owners can prove the opaque identity used for the
+      // release's admission and receipt flow without echoing the selector.
+      // That identifies the receipt owner, but does not authorize approval.
+      final defaultAdmissionOnly =
+          !profileMatches &&
+          selector == 'default' &&
+          profileName == null &&
+          profileId == proof.profileId;
       if (sid is String &&
           sid.isNotEmpty &&
           result['stored_session_id'] == sid &&
-          (profileId is String && profileId.isNotEmpty || selector == null)) {
-        _sharedSessions[sid] = (
-          selector: selector,
-          profileId: profileId is String ? profileId : proof.profileId,
+          (method != 'session.resume' || sid == requestedId) &&
+          (method == 'session.resume' || !_sharedResumePins.containsKey(sid)) &&
+          (profileMatches || defaultAdmissionOnly) &&
+          (_sharedSessions[sid] == null ||
+              _sharedSessions[sid]!.profileId ==
+                  (profileId ?? proof.profileId))) {
+        _sharedSessions.putIfAbsent(
+          sid,
+          () => (
+            selector: selector,
+            profileId: profileId is String ? profileId : proof.profileId,
+          ),
+        );
+        if (defaultAdmissionOnly) {
+          _sharedUnprovenApprovalRoutes.add(sid);
+          _sharedApprovals[sid]?.pending.clear();
+        }
+        if (method == 'session.resume') {
+          if (defaultAdmissionOnly) {
+            if (pin?.approvalGap == true ||
+                _sharedApprovalRefreshes.containsKey(sid)) {
+              throw preflight('Shared Gateway approval route is not verified');
+            }
+            _sharedResumePins.remove(sid);
+            return {...result}..remove('pending_approval');
+          }
+          _sharedResumePins.remove(sid);
+          _sharedUnprovenApprovalRoutes.remove(sid);
+          if (pin != null && pin.approvalGap) {
+            // The owner may have already subscribed this socket when it took
+            // the first snapshot. Never replay unscoped frames from that gap.
+            // Share one bounded, approval-only flight across overlapping resumes.
+            final route = _sharedSessions[sid]!;
+            bool routeCurrent() =>
+                connectionCurrent() &&
+                _sharedSessions[sid] == route &&
+                !_sharedUnprovenApprovalRoutes.contains(sid);
+            if (pin.approvalRefresh == null) {
+              final sequence = result['last_sequence'];
+              if (sequence is int && sequence >= 0) {
+                pin.approvalRefreshFloor = sequence;
+              }
+              _sharedApprovalRefreshes[sid] = pin;
+              pin.approvalRefresh = _refreshSharedApprovalAfterProof(
+                sid,
+                route: route,
+                timeout: timeout,
+                refreshCurrent: () =>
+                    routeCurrent() &&
+                    identical(_sharedApprovalRefreshes[sid], pin),
+              );
+            }
+            await pin.approvalRefresh;
+            if (!routeCurrent() ||
+                identical(_sharedApprovalRefreshes[sid], pin)) {
+              throw preflight(
+                'Shared Gateway approval refresh did not complete',
+              );
+            }
+            return {
+              ...result,
+              'pending_approval': _sharedApprovals[sid]?.first,
+            };
+          }
+          final refresh = _sharedApprovalRefreshes[sid];
+          if (refresh != null) {
+            if (profileId != _sharedSessions[sid]!.profileId ||
+                !_isFreshSharedApprovalSnapshot(sid, result, refresh)) {
+              throw preflight('Shared Gateway approval snapshot is unverified');
+            }
+            // A newer verified attachment owns approval state. Fence the old
+            // response and any reads it was about to dispatch after backoff.
+            _sharedApprovalRefreshes.remove(sid);
+          }
+          return _projectSharedApprovalSnapshot(sid, result);
+        }
+      } else if (method == 'session.resume') {
+        throw preflight(
+          'Shared Gateway did not verify the exact session and profile',
         );
       }
+      return result;
+    } finally {
+      if (pin != null &&
+          resumeId != null &&
+          generation == _socketGeneration &&
+          identical(_sharedResumePins[resumeId], pin)) {
+        pin.inFlight--;
+        if (!definitivelyRejected) {
+          pin.outcomeUnknown = true;
+          if (_sharedUnprovenApprovalRoutes.add(resumeId)) {
+            _sharedApprovals.remove(resumeId);
+          }
+        }
+        if (pin.inFlight == 0 && !pin.outcomeUnknown) {
+          _sharedResumePins.remove(resumeId);
+          // A different selector may now retry, but only a verified resume
+          // can make approvals visible again for this session.
+          _sharedApprovals.remove(resumeId);
+          _sharedUnprovenApprovalRoutes.add(resumeId);
+        }
+      }
     }
-    return result;
   }
+
+  Future<void> _refreshSharedApprovalAfterProof(
+    String sid, {
+    required ({String? selector, String profileId}) route,
+    required Duration timeout,
+    required bool Function() refreshCurrent,
+  }) async {
+    const backoff = [Duration(milliseconds: 150), Duration(milliseconds: 400)];
+    const readLimit = Duration(seconds: 2);
+    for (var attempt = 0; refreshCurrent(); attempt++) {
+      final Map<String, dynamic> refreshed;
+      try {
+        refreshed = await _requestConnected('session.resume', {
+          'session_id': sid,
+          'omit_messages': true,
+          if (route.selector != null) 'profile': route.selector,
+        }, timeout: timeout < readLimit ? timeout : readLimit);
+      } on TuiGatewayRpcError catch (error) {
+        if (!refreshCurrent()) return;
+        final transient =
+            error.failureKind == TuiGatewayRpcFailureKind.timeout ||
+            (error.origin == CompressionFailureOrigin.remoteRpc &&
+                const {5001, -32603}.contains(error.code));
+        // An unknown approval is not an empty snapshot. On exhaustion, leave
+        // the attachment uncommitted so receipt recovery can recheck it.
+        if (!transient || attempt == backoff.length) rethrow;
+        await Future<void>.delayed(backoff[attempt]);
+        continue;
+      } on StateError {
+        if (refreshCurrent()) rethrow;
+        return;
+      }
+      if (!refreshCurrent()) return;
+      final info = refreshed['info'];
+      if (refreshed['session_id'] != sid ||
+          refreshed['stored_session_id'] != sid ||
+          info is! Map ||
+          info['profile_id'] != route.profileId ||
+          (route.selector != null &&
+              (info['profile_name'] ?? route.profileId) != route.selector) ||
+          !_isFreshSharedApprovalSnapshot(
+            sid,
+            refreshed,
+            _sharedApprovalRefreshes[sid]!,
+          )) {
+        throw const TuiGatewayRpcError(
+          'session.resume',
+          'Shared Gateway approval snapshot is unverified',
+          origin: CompressionFailureOrigin.localPreflight,
+        );
+      }
+      _projectSharedApprovalSnapshot(sid, refreshed);
+      _sharedApprovalRefreshes.remove(sid);
+      return;
+    }
+  }
+
+  bool _isFreshSharedApprovalSnapshot(
+    String sid,
+    Map<String, dynamic> snapshot,
+    _SharedResumePin refresh,
+  ) {
+    final sequence = snapshot['last_sequence'];
+    return sequence is int &&
+        sequence >= refresh.approvalRefreshFloor &&
+        sequence >= (_sharedApprovals[sid]?.snapshotSequence ?? 0) &&
+        snapshot['execution_generation'] is int &&
+        snapshot['running'] is bool &&
+        snapshot['prompts'] is List;
+  }
+
+  Map<String, dynamic> _projectSharedApprovalSnapshot(
+    String sessionId,
+    Map<String, dynamic> result,
+  ) {
+    final projected = {...result}..remove('pending_approval');
+    final prompts = result['prompts'];
+    final generation = result['execution_generation'];
+    final sequence = result['last_sequence'];
+    if (prompts is! List ||
+        generation is! int ||
+        sequence is! int ||
+        sequence < 0) {
+      return projected;
+    }
+    final queue = _sharedApprovals.putIfAbsent(
+      sessionId,
+      _SharedApprovalQueue.new,
+    );
+    if (sequence < queue.snapshotSequence) {
+      return projected..['pending_approval'] = queue.first;
+    }
+    queue.snapshotSequence = sequence;
+    final fromSnapshot = <_SharedApprovalKey, Map<String, dynamic>>{};
+    if (result['running'] == true) {
+      for (final prompt in prompts.whereType<Map<String, dynamic>>()) {
+        final key = _sharedApprovalKey(prompt);
+        if (key == null ||
+            key.generation != generation ||
+            queue.settled.contains(key)) {
+          continue;
+        }
+        final pending = _normalizeSharedApproval(prompt);
+        if (pending != null) fromSnapshot[key] = pending;
+      }
+    }
+    queue.pending.removeWhere(
+      (key, entry) =>
+          !fromSnapshot.containsKey(key) &&
+          entry.sequence != null &&
+          entry.sequence! <= sequence,
+    );
+    for (final entry in fromSnapshot.entries) {
+      queue.pending.putIfAbsent(
+        entry.key,
+        () => (payload: entry.value, sequence: sequence),
+      );
+    }
+    return projected..['pending_approval'] = queue.first;
+  }
+
+  Map<String, dynamic>? currentSharedApproval(
+    String sessionId, {
+    required String profile,
+  }) {
+    final route = _sharedSessions[sessionId];
+    if (!usesSharedSessionAuthority ||
+        !_sharedApprovalProfileMatches(route, profile) ||
+        _sharedUnprovenApprovalRoutes.contains(sessionId)) {
+      return null;
+    }
+    return _sharedApprovals[sessionId]?.first;
+  }
+
+  bool _sharedApprovalProfileMatches(
+    ({String? selector, String profileId})? route,
+    String profile,
+  ) => profile.isEmpty
+      ? route?.selector == null
+      : (route == null
+            ? profile == 'default'
+            : profile == (route.selector ?? route.profileId));
 
   Future<Map<String, dynamic>> _requestPromptSubmit(
     Map<String, dynamic> params,
@@ -3181,6 +3885,7 @@ class TuiGatewayClient
     Map<String, dynamic> params, {
     Duration timeout = const Duration(seconds: 120),
     bool redactRemoteError = false,
+    void Function()? onWireAttempt,
   }) {
     final channel = _channel;
     final generation = _socketGeneration;
@@ -3217,14 +3922,15 @@ class TuiGatewayClient
       if (generation != _socketGeneration || !identical(_channel, channel)) {
         throw StateError('Hermes Desktop WebSocket was replaced');
       }
-      channel.sink.add(
-        jsonEncode({
-          'jsonrpc': '2.0',
-          'id': id,
-          'method': method,
-          'params': params,
-        }),
-      );
+      final frame = jsonEncode({
+        'jsonrpc': '2.0',
+        'id': id,
+        'method': method,
+        'params': params,
+      });
+      // A sink throw cannot prove the frame never crossed the transport.
+      onWireAttempt?.call();
+      channel.sink.add(frame);
     } catch (error, stackTrace) {
       final pending = _pending.remove(id);
       pending?.timer.cancel();
@@ -3343,6 +4049,147 @@ class TuiGatewayClient
       pagination: null,
       paginationProvided: false,
     );
+  }
+
+  Future<SessionActivityHistoryPage> readSessionActivityHistory({
+    required String sessionId,
+    required String profile,
+    String? cursor,
+    bool Function()? stillCurrent,
+  }) async {
+    if (_closed || stillCurrent?.call() == false) {
+      return SessionActivityHistoryPage.unavailable;
+    }
+    final scopedAuth = await _dashboard.activityHistoryWebSocketAuth(profile);
+    if (_closed || stillCurrent?.call() == false) {
+      return SessionActivityHistoryPage.unavailable;
+    }
+    final auth = scopedAuth ?? await _dashboard.webSocketAuth();
+    if (_closed || stillCurrent?.call() == false) {
+      return SessionActivityHistoryPage.unavailable;
+    }
+    final base = _webSocketUri(auth);
+    final uri = scopedAuth == null
+        ? base
+        : base.replace(
+            queryParameters: {
+              ...base.queryParameters,
+              'profile': profile,
+              'native_dial': 'browser',
+            },
+          );
+    // A disposable socket avoids reattaching, replaying or changing the live
+    // chat. No session ID is sent until this socket's exact profile is proven.
+    final channel =
+        _channelFactory?.call(uri, auth.headers) ??
+        IOWebSocketChannel.connect(
+          uri,
+          headers: auth.headers,
+          customClient: privateWebSocketHttpClient,
+          connectTimeout: const Duration(seconds: 10),
+        );
+    final frames = StreamIterator<dynamic>(channel.stream);
+    var finished = false;
+    bool current() => !finished && !_closed && stillCurrent?.call() != false;
+    Future<JsonRpcWireFrame?> nextFrame() async {
+      while (current() && await frames.moveNext() && current()) {
+        final frame = JsonRpcWireDecoder.decodeTransportFrame(
+          frames.current,
+          replayCapable: false,
+        );
+        if (frame != null) return frame;
+      }
+      return null;
+    }
+
+    var requestId = 0;
+    Future<JsonRpcResponseFrame?> rpc(
+      String method,
+      Map<String, dynamic> params,
+    ) async {
+      if (!current()) return null;
+      final id = ++requestId;
+      channel.sink.add(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': id,
+          'method': method,
+          'params': params,
+        }),
+      );
+      while (true) {
+        final frame = await nextFrame();
+        if (frame == null) return null;
+        if (frame is JsonRpcResponseFrame && frame.id == id) return frame;
+      }
+    }
+
+    Future<SessionActivityHistoryPage> read() async {
+      await channel.ready;
+      var ready = false;
+      while (true) {
+        final frame = await nextFrame();
+        if (frame == null) break;
+        if (frame case JsonRpcEventFrame(
+          event: GlobalGatewayEvent(type: 'gateway.ready', :final payload),
+        )) {
+          ready = payload['session_authority'] == true;
+          break;
+        }
+      }
+      if (!ready || !current()) return SessionActivityHistoryPage.unavailable;
+      if (scopedAuth == null) {
+        // Native Dashboard tickets may be tied to the launch owner, not the
+        // chat profile. Match the server's opaque owner ID to its roster row.
+        final runtime = (await rpc('runtime.describe', const {}))?.result;
+        final owner = runtime is Map ? runtime['profile_id'] : null;
+        if (owner is! String || owner.isEmpty) {
+          return SessionActivityHistoryPage.unavailable;
+        }
+        final roster = (await rpc('profiles.list', const {
+          'include_sessions': false,
+        }))?.result;
+        final profiles = roster is Map ? roster['profiles'] : null;
+        if (profiles is! List) return SessionActivityHistoryPage.unavailable;
+        final matching = profiles
+            .where((row) => row is Map && row['name'] == profile)
+            .toList();
+        if (matching.length != 1 || (matching.single as Map)['path'] != owner) {
+          return SessionActivityHistoryPage.unavailable;
+        }
+      }
+      final reply = await rpc('session.activity.history', {
+        'session_id': sessionId,
+        'cursor': ?cursor,
+        'limit': 50,
+      });
+      if (!current()) return SessionActivityHistoryPage.unavailable;
+      switch (reply?.error) {
+        case {'code': -32601} ||
+            {'code': 4001, 'data': {'reason': 'not_found'}}:
+          return SessionActivityHistoryPage.unavailable;
+      }
+      final result = reply?.result;
+      if (result is! Map<String, dynamic>) {
+        throw StateError('Activity history read failed');
+      }
+      return SessionActivityHistoryPage.fromJson(result);
+    }
+
+    try {
+      return await read().timeout(const Duration(seconds: 15));
+    } catch (_) {
+      // Do not allow a failed WebSocket's ticket-bearing URL onto the surface.
+      throw StateError('Activity history read failed');
+    } finally {
+      finished = true;
+      unawaited(
+        channel.sink
+            .close(TuiGatewayCloseCodes.normal)
+            .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      await frames.cancel();
+    }
   }
 
   static const int _maxGroupListPages = 512;
@@ -6258,6 +7105,28 @@ class TuiGatewayClient
     _markWatchdogRuntimeBusy(runtimeSessionId);
   }
 
+  Future<void> submitSharedAttachmentPrompt(
+    String runtimeSessionId,
+    String text,
+    List<Map<String, String>> images,
+  ) async {
+    if (!usesSharedSessionAuthority ||
+        images.isEmpty ||
+        Zone.current[_sharedSubmissionZoneKey] == null) {
+      throw const TuiGatewayRpcError(
+        'prompt.submit',
+        'Shared Gateway image submission is unavailable',
+        origin: CompressionFailureOrigin.localPreflight,
+      );
+    }
+    await _requestPromptSubmit({
+      'session_id': runtimeSessionId,
+      'text': text,
+      'attachments': images,
+    });
+    _markWatchdogRuntimeBusy(runtimeSessionId);
+  }
+
   @override
   Future<void> submitInterruptedPrompt(
     String runtimeSessionId,
@@ -6473,6 +7342,177 @@ class TuiGatewayClient
       path: result['path']?.toString(),
       refText: result['ref_text']?.toString(),
     );
+  }
+
+  /// Check the current Shared transport, not whether upload is implemented by
+  /// an older backend. That is established by the guarded staging response.
+  Future<bool> canSubmitSharedDocuments() async {
+    final generation = _socketGeneration;
+    final channel = _channel;
+    if (!usesSharedSessionAuthority || sharedDashboardBase == null) {
+      return false;
+    }
+    try {
+      final exclusive = await _requireExclusiveSubmitCapabilityProof();
+      return usesSharedSessionAuthority &&
+          generation == _socketGeneration &&
+          identical(channel, _channel) &&
+          exclusive.generation == generation &&
+          identical(exclusive.channel, channel);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Snapshot the negotiated legacy socket without reconnecting or upgrading.
+  bool Function() captureLegacyAttachmentOwner() {
+    final generation = _socketGeneration;
+    final channel = _channel;
+    return () =>
+        isConnected &&
+        !usesSharedSessionAuthority &&
+        generation == _socketGeneration &&
+        identical(channel, _channel);
+  }
+
+  /// Keep upload, session binding and admission on the same owner. Before a
+  /// session is bound, the guard permits creation only on this socket.
+  bool Function()? captureSharedDocumentDispatchGuard(
+    String? runtimeSessionId,
+  ) {
+    final base = sharedDashboardBase;
+    final generation = _socketGeneration;
+    final channel = _channel;
+    final session = _sharedSessions[runtimeSessionId];
+    if (base == null ||
+        channel == null ||
+        !usesSharedSessionAuthority ||
+        (runtimeSessionId != null && session == null)) {
+      return null;
+    }
+    return () =>
+        usesSharedSessionAuthority &&
+        _dashboard.hasCurrentAuthority &&
+        base == sharedDashboardBase &&
+        base == SavedGatewayBinding.canonicalBase(_dashboard.baseUrl) &&
+        generation == _socketGeneration &&
+        identical(channel, _channel) &&
+        (runtimeSessionId == null ||
+            _sharedSessions[runtimeSessionId] == session);
+  }
+
+  Future<Map<String, String>> stageSharedImage(
+    String runtimeSessionId,
+    AttachmentDraft attachment, {
+    required String mime,
+    required bool Function() canDispatch,
+  }) async {
+    const refused = TuiGatewayRpcError(
+      'file.attach',
+      'Could not stage an image for this Shared Gateway chat.',
+      origin: CompressionFailureOrigin.localPreflight,
+    );
+    final session = _sharedSessions[runtimeSessionId];
+    final sameOwner = captureSharedDocumentDispatchGuard(runtimeSessionId);
+    bool current() => sameOwner?.call() == true && canDispatch();
+    if (session == null || !current()) throw refused;
+    final home = session.profileId
+        .replaceAll('\\', '/')
+        .replaceFirst(RegExp(r'/+$'), '');
+    if (!home.startsWith('/') && !RegExp(r'^[A-Za-z]:/').hasMatch(home)) {
+      throw refused;
+    }
+    try {
+      final file = File(attachment.localPath);
+      final handle = await file.open();
+      final List<int> bytes;
+      try {
+        bytes = await handle.read(AttachmentUploader.maxBytes + 1);
+      } finally {
+        await handle.close();
+      }
+      if (bytes.length > AttachmentUploader.maxBytes ||
+          AttachmentUploader.nativeImageMime(bytes) != mime ||
+          !current()) {
+        throw refused;
+      }
+      final stage = await _dashboard.stageChatImage(
+        filename: attachment.name,
+        mime: mime,
+        bytes: bytes,
+        profile: session.selector,
+        canDispatch: current,
+      );
+      final path = stage['path'];
+      final name = stage['name'];
+      if (!current() ||
+          stage['ok'] != true ||
+          path is! String ||
+          name is! String ||
+          !RegExp(r'^dashboard_[A-Za-z0-9_.-]+$').hasMatch(name) ||
+          stage['bytes'] != bytes.length ||
+          stage['mime_type'] != mime ||
+          !{
+            '$home/cache/images/$name',
+            '$home/image_cache/$name',
+          }.contains(path.replaceAll('\\', '/'))) {
+        throw refused;
+      }
+      return {'path': path, 'mime': mime};
+    } catch (_) {
+      throw refused;
+    }
+  }
+
+  /// Webapp document staging is separate from image admission. Only the
+  /// server-issued receipt goes to file.attach; only its reference goes in
+  /// the prompt. Never follow a replacement socket or upload endpoint here.
+  Future<DesktopAttachmentResult> attachSharedDocument(
+    String runtimeSessionId,
+    AttachmentDraft attachment, {
+    required bool Function() canDispatch,
+  }) async {
+    const refused = TuiGatewayRpcError(
+      'file.attach',
+      'Could not attach the document to this Shared Gateway chat.',
+      origin: CompressionFailureOrigin.localPreflight,
+    );
+    final session = _sharedSessions[runtimeSessionId];
+    final sameOwner = captureSharedDocumentDispatchGuard(runtimeSessionId);
+    bool current() => sameOwner?.call() == true && canDispatch();
+    if (!current() || !await canSubmitSharedDocuments() || !current()) {
+      throw refused;
+    }
+    final receipt = await _dashboard.stageChatDocument(
+      filePath: attachment.localPath,
+      filename: attachment.name,
+      profile: session!.selector,
+      canDispatch: current,
+    );
+    if (!current() || receipt['profile_home'] != session.profileId) {
+      throw refused;
+    }
+    final result = await _requestConnected(
+      'file.attach',
+      {
+        'session_id': runtimeSessionId,
+        if (session.selector != null) 'profile': session.selector,
+        'name': attachment.name,
+        'staged_upload': receipt,
+      },
+      timeout: const Duration(seconds: 30),
+      redactRemoteError: true,
+    );
+    final reference = result['ref_text'];
+    if (!current() ||
+        result['attached'] != true ||
+        reference is! String ||
+        !reference.startsWith('@file:') ||
+        reference.length <= 6 ||
+        reference.contains(RegExp(r'[\r\n\x00]'))) {
+      throw refused;
+    }
+    return DesktopAttachmentResult(refText: reference);
   }
 
   @override
@@ -6805,6 +7845,66 @@ class TuiGatewayClient
     return DesktopPromptResponse.fromJson(result, method: method);
   }
 
+  /// Respond only on the socket that currently witnesses the exact prompt.
+  Future<DesktopApprovalResult> resolveSharedApproval(
+    String sessionId,
+    String choice, {
+    required String promptId,
+    required int executionGeneration,
+    String profile = '',
+  }) async {
+    const method = 'approval.respond';
+    final pending = currentSharedApproval(sessionId, profile: profile);
+    if (pending == null ||
+        pending['prompt_id'] != promptId ||
+        pending['execution_generation'] != executionGeneration ||
+        !permittedApprovalChoices(pending).contains(choice)) {
+      throw const TuiGatewayRpcError(
+        method,
+        'Approval binding is no longer current',
+      );
+    }
+    final socketGeneration = _socketGeneration;
+    final selector = _sharedSessions[sessionId]?.selector;
+    final result = await _requestConnected(method, {
+      'session_id': _validatedRuntimeId(method, sessionId),
+      'prompt_id': promptId,
+      'execution_generation': executionGeneration,
+      'choice': choice,
+      'profile': ?selector,
+    });
+    final status = result['status'];
+    if (result['prompt_id'] != promptId ||
+        (status != 'resolved' && status != 'already_resolved')) {
+      throw const TuiGatewayRpcError(method, 'Invalid approval response');
+    }
+    if (socketGeneration == _socketGeneration && usesSharedSessionAuthority) {
+      _dispatchApprovalAwareEvent(
+        TuiGatewayEvent(
+          type: 'approval.settled',
+          sessionId: sessionId,
+          transportGeneration: socketGeneration,
+          producerChannel: _channel,
+          payload: {
+            'prompt_id': promptId,
+            'execution_generation': executionGeneration,
+          },
+        ),
+      );
+    }
+    return DesktopApprovalResult(resolved: status == 'resolved' ? 1 : 0);
+  }
+
+  void _requireLegacyApprovalTransport() {
+    const method = 'approval.respond';
+    if (!_connected || _connectionSessionAuthority) {
+      throw const TuiGatewayRpcError(
+        method,
+        'Approval requires a current Shared Gateway binding',
+      );
+    }
+  }
+
   @override
   Future<void> resolveApproval(
     String runtimeSessionId,
@@ -6812,6 +7912,8 @@ class TuiGatewayClient
     bool resolveAll = false,
     String? requestId,
   }) async {
+    await _connectForRequest('approval.respond');
+    _requireLegacyApprovalTransport();
     if (requestId != null && requestId.isNotEmpty) {
       final serverRequestId = _approvalServerRequestIds[requestId];
       if (serverRequestId != null &&
@@ -6835,7 +7937,7 @@ class TuiGatewayClient
       }
     }
     if (resolveAll || requestId == null) {
-      await _request('approval.respond', {
+      await _requestConnected('approval.respond', {
         'session_id': _validatedRuntimeId('approval.respond', runtimeSessionId),
         'choice': choice,
         if (resolveAll) 'all': true,
@@ -6862,6 +7964,8 @@ class TuiGatewayClient
         !const {'once', 'session', 'always', 'deny'}.contains(choice)) {
       throw const TuiGatewayRpcError(method, 'Invalid approval response');
     }
+    await _connectForRequest(method);
+    _requireLegacyApprovalTransport();
     final serverRequestId = _approvalServerRequestIds[request];
     if (serverRequestId != null &&
         _respondServerRequest(serverRequestId, {'choice': choice})) {
@@ -6870,7 +7974,7 @@ class TuiGatewayClient
       _approvalServerRequestIds.remove(request);
       return const DesktopApprovalResult(resolved: 1);
     }
-    final result = await _request(method, {
+    final result = await _requestConnected(method, {
       'session_id': _validatedRuntimeId(method, runtimeSessionId),
       'choice': choice,
       'request_id': request,

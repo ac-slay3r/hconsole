@@ -678,17 +678,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
       floatingActionButton: ListenableBuilder(
         listenable: DockPreferencesController.instance.listenable,
         builder: (context, _) {
-          final dockActive =
-              widget.connManager != null &&
-              DockPreferencesController.instance.value.useDock;
-          final showFab =
-              !dockActive &&
-              _board != null &&
-              _error == null &&
-              _board!.taskCount > 0 &&
-              !widget.connection.readOnly &&
-              _taskFilter != KanbanMobileGroup.archived;
-          if (!showFab) return const SizedBox.shrink();
+          if (!_showsCreateFab) return const SizedBox.shrink();
           return FloatingActionButton(
             backgroundColor: colors.accent,
             tooltip: s.kanbanNewTask,
@@ -697,9 +687,25 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
           );
         },
       ),
-      body: _wrapWithDock(_buildBody(colors)),
+      body: _wrapWithDock(
+        ListenableBuilder(
+          listenable: DockPreferencesController.instance.listenable,
+          builder: (context, _) => _buildBody(
+            colors,
+            MediaQuery.paddingOf(context).bottom + (_showsCreateFab ? 100 : 16),
+          ),
+        ),
+      ),
     );
   }
+
+  bool get _showsCreateFab =>
+      (widget.connManager == null ||
+          !DockPreferencesController.instance.value.useDock) &&
+      _error == null &&
+      (_board?.taskCount ?? 0) > 0 &&
+      !widget.connection.readOnly &&
+      _taskFilter != KanbanMobileGroup.archived;
 
   Widget _wrapWithDock(Widget body) {
     final connManager = widget.connManager;
@@ -936,7 +942,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildBody(HermesThemeColors colors) {
+  Widget _buildBody(HermesThemeColors colors, double bottomPadding) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -984,8 +990,8 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
         ),
         Expanded(
           child: _view == _TasksView.list
-              ? _buildListView(colors, s, groups)
-              : _buildBoardView(colors, s, groups),
+              ? _buildListView(colors, s, groups, bottomPadding)
+              : _buildBoardView(colors, s, groups, bottomPadding),
         ),
       ],
     );
@@ -995,11 +1001,12 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
     HermesThemeColors colors,
     Strings s,
     List<_TaskGroup> groups,
+    double bottomPadding,
   ) {
     return RefreshIndicator(
       onRefresh: _silentReload,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(14, 6, 14, 100),
+        padding: EdgeInsets.fromLTRB(14, 6, 14, bottomPadding),
         children: [
           if (_hasActiveFilters) ...[
             _FilterSummary(
@@ -1053,6 +1060,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
     HermesThemeColors colors,
     Strings s,
     List<_TaskGroup> groups,
+    double bottomPadding,
   ) {
     if (groups.isEmpty) {
       return Center(
@@ -1066,7 +1074,7 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
     return ListView.builder(
       key: const ValueKey('kanban-board-columns'),
       scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 100),
+      padding: EdgeInsets.fromLTRB(14, 4, 14, bottomPadding),
       itemCount: groups.length,
       itemBuilder: (context, index) {
         final group = groups[index];
@@ -1345,7 +1353,8 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
               _create(title, null, priority, _defaultAssignee());
             }
 
-            return Padding(
+            return SingleChildScrollView(
+              primary: false,
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1389,8 +1398,10 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
                         setPopover(() => priority = selection.first),
                   ),
                   const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
                       TextButton(
                         onPressed: () => Navigator.of(popoverContext).pop(),
@@ -1400,7 +1411,6 @@ class _TasksScreenState extends State<TasksScreen> with WidgetsBindingObserver {
                           ).cancelButtonLabel,
                         ),
                       ),
-                      const SizedBox(width: 8),
                       FilledButton(
                         style: FilledButton.styleFrom(
                           backgroundColor: colors.accent,
@@ -3036,7 +3046,7 @@ class _EmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,

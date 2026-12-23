@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show FlutterView;
 
 import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
@@ -111,6 +112,16 @@ class Dock extends StatefulWidget {
   /// pinta, inerte.
   final Map<DockItemId, DockItemAction> actions;
 
+  /// Content to lay out above the dock. Without a body, this is only the
+  /// floating overlay (for example, when testing a dock in isolation).
+  final Widget? body;
+
+  /// Extra spacing between [body] and a visible dock.
+  final double bodyGap;
+
+  /// Whether the host surface can currently show the dock.
+  final bool visible;
+
   /// True cuando esta pantalla es una subpantalla (ver `dockShowsBack`).
   /// Junto con el ajuste del perfil decide si se inserta el "Atrás"
   /// contextual.
@@ -134,6 +145,9 @@ class Dock extends StatefulWidget {
   const Dock({
     required this.profileId,
     required this.actions,
+    this.body,
+    this.bodyGap = 0,
+    this.visible = true,
     this.showBackContext = false,
     this.onBack,
     this.bottomInset,
@@ -156,6 +170,8 @@ class _DockState extends State<Dock>
   bool _expanded = false;
   bool _actionsMounted = false;
   int _motionGeneration = 0;
+  FlutterView? _view;
+  bool _keyboardOpen = false;
   // Ancla real del "+": se mide el tile ya pintado (no una fórmula de
   // layout aproximada) para que las órbitas de creación arranquen siempre
   // exactamente del "+" tal como quedó dispuesto, sea cual sea su posición
@@ -176,15 +192,13 @@ class _DockState extends State<Dock>
   void initState() {
     super.initState();
     _controller = AnimationController(vsync: this, duration: Duration.zero);
+    WidgetsBinding.instance.addObserver(this);
     if (_hasOrbits) _attachOrbitMachinery();
     unawaited(DockPreferencesController.instance.ensureLoaded());
   }
 
-  /// Observador de ciclo de vida + coordinador: solo hacen falta con órbitas
-  /// (bandeja abierta que debe cerrarse al irse la app a segundo plano y
-  /// foco que devolver al "+"). Un dock sin órbitas no monta nada de esto.
+  // Only orbit docks need a coordinator for tray state and focus.
   void _attachOrbitMachinery() {
-    WidgetsBinding.instance.addObserver(this);
     _ownsCoordinator = widget.coordinator == null;
     _coordinator =
         widget.coordinator ??
@@ -193,7 +207,6 @@ class _DockState extends State<Dock>
   }
 
   void _detachOrbitMachinery() {
-    WidgetsBinding.instance.removeObserver(this);
     _coordinator?.removeListener(_onCoordinatorChanged);
     if (_ownsCoordinator) _coordinator?.dispose();
     _coordinator = null;
@@ -203,6 +216,9 @@ class _DockState extends State<Dock>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final view = View.of(context);
+    _view = view;
+    _keyboardOpen = view.viewInsets.bottom > 0;
     _controller.duration = _duration(context);
     _controller.reverseDuration = _duration(context);
   }
@@ -246,6 +262,16 @@ class _DockState extends State<Dock>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _coordinator?.handleLifecycle(state);
+  }
+
+  @override
+  void didChangeMetrics() {
+    // Scaffold removes the keyboard inset from the body MediaQuery. Observe
+    // the view directly so even an unchanged body MediaQuery updates the dock.
+    final keyboardOpen = (_view?.viewInsets.bottom ?? 0) > 0;
+    if (_keyboardOpen != keyboardOpen) {
+      setState(() => _keyboardOpen = keyboardOpen);
+    }
   }
 
   Future<void> _open() async {
@@ -323,6 +349,7 @@ class _DockState extends State<Dock>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_hasOrbits || _coordinator != null) _detachOrbitMachinery();
     _controller.dispose();
     _createFocus.dispose();
@@ -335,15 +362,33 @@ class _DockState extends State<Dock>
     listenable: DockPreferencesController.instance.listenable,
     builder: (context, _) {
       final prefs = DockPreferencesController.instance.value;
-      // Interruptor global "Usar dock flotante" (Ajustes): con él apagado
-      // este widget no pinta NADA y no reserva hueco. Vive aquí, en el único
-      // dock que hay, así que ninguna pantalla puede saltárselo montando el
-      // dock por su cuenta (antes había que repetir esta guarda en los dos
-      // widgets de dock y además en `GeneralDockShell`).
-      if (!prefs.useDock) return const SizedBox.shrink();
+      if (!prefs.useDock || !widget.visible) return _withBody(context);
       return _buildWithProfile(context, prefs.profile(widget.profileId));
     },
   );
+
+  Widget _withBody(BuildContext context, {Widget? dock, double reserve = 0}) {
+    final body = widget.body;
+    if (body == null) return dock ?? const SizedBox.shrink();
+
+    // Keep the body in the same element slot when the dock appears or hides.
+    // The reservation already clears the system inset; don't let an inner
+    // SafeArea or ListView consume it again while the dock is visible.
+    final media = MediaQuery.of(context);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(bottom: reserve),
+          child: MediaQuery(
+            data: reserve > 0 ? media.removePadding(removeBottom: true) : media,
+            child: body,
+          ),
+        ),
+        ?dock,
+      ],
+    );
+  }
 
   Widget _buildWithProfile(BuildContext context, DockProfileConfig profile) {
     final colors = Theme.of(context).hermes;
@@ -373,6 +418,11 @@ class _DockState extends State<Dock>
       visibleItems: visibleItems,
       showBack: showBack,
     );
+    if (slots.isEmpty) return _withBody(context);
+
+    final dockBottom =
+        (widget.bottomInset ?? MediaQuery.paddingOf(context).bottom + 12) +
+        visual.lift;
     final createIndex = slots.indexOf(DockItemId.create);
 
     final bar = DockBar(
@@ -400,9 +450,6 @@ class _DockState extends State<Dock>
     const dockSideMargin = 20.0;
     Widget dock = LayoutBuilder(
       builder: (context, constraints) {
-        final dockBottom =
-            (widget.bottomInset ?? MediaQuery.paddingOf(context).bottom + 12) +
-            visual.lift;
         // Solo hace falta medir el "+" cuando hay órbitas en pantalla; un
         // dock sin bandeja no toca las `GlobalKey` en cada build.
         Offset plusCenter() {
@@ -410,7 +457,7 @@ class _DockState extends State<Dock>
             0.0,
             constraints.maxWidth,
           );
-          final itemWidth = slots.isEmpty ? 0.0 : barWidth / slots.length;
+          final itemWidth = barWidth / slots.length;
           // Se mide AQUÍ, antes de construir el `Stack`, no dentro del
           // `AnimatedBuilder` de las órbitas: al montarse la capa de órbitas
           // cambia la lista de hijos del `Stack`, así que el tile del "+"
@@ -423,7 +470,7 @@ class _DockState extends State<Dock>
               createIndex == -1
                   ? constraints.maxWidth / 2
                   : dockSideMargin + itemWidth * (createIndex + 0.5),
-              constraints.maxHeight - dockBottom - 24,
+              constraints.maxHeight - dockBottom - DockBar.height / 2,
             ),
           );
         }
@@ -453,36 +500,25 @@ class _DockState extends State<Dock>
         child: dock,
       );
     }
-    // The dock's own bottom offset only accounts for the system safe area
-    // (see `dockBottom` above), not the keyboard — Flutter's default
-    // keyboard-avoidance instead shrinks the whole body (this widget's
-    // parent Stack included), so a focused composer leaves the dock
-    // floating just above the IME, detached from both the input above it
-    // and the screen edge below it (confirmed live: Inicio's composer).
-    // Hiding it while the keyboard is open is the native pattern (most
-    // bottom navigation bars do the same) and avoids that orphaned bar
-    // rather than trying to keep it pinned somewhere that never looks right.
-    //
-    // `MediaQuery.viewInsetsOf` reads whatever the nearest `MediaQuery`
-    // publishes, and `Scaffold` (with the default `resizeToAvoidBottomInset:
-    // true`) republishes a copy with the bottom inset already zeroed for its
-    // own `body` — exactly the subtree the dock lives in, since it's a
-    // sibling-in-a-Stack of the screen's content rather than outside the
-    // Scaffold. Reading straight from the platform view sidesteps that
-    // Scaffold-local override and sees the real keyboard height regardless
-    // of where in the tree the dock is mounted (confirmed live: the
-    // `MediaQuery`-based check never fired on Inicio).
-    final keyboardOpen = View.of(context).viewInsets.bottom > 0;
-    return IgnorePointer(
-      ignoring: keyboardOpen,
-      child: AnimatedSlide(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        offset: keyboardOpen ? const Offset(0, 1.2) : Offset.zero,
-        child: AnimatedOpacity(
-          duration: const Duration(milliseconds: 140),
-          opacity: keyboardOpen ? 0 : 1,
-          child: dock,
+    // Scaffold already clears the IME. Hide the dock rather than floating
+    // it above the keyboard, and give its space back to the body immediately.
+    return _withBody(
+      context,
+      reserve: _keyboardOpen ? 0 : dockBottom + DockBar.height + widget.bodyGap,
+      dock: ExcludeFocus(
+        excluding: _keyboardOpen,
+        child: IgnorePointer(
+          ignoring: _keyboardOpen,
+          child: AnimatedSlide(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            offset: _keyboardOpen ? const Offset(0, 1.2) : Offset.zero,
+            child: AnimatedOpacity(
+              duration: const Duration(milliseconds: 140),
+              opacity: _keyboardOpen ? 0 : 1,
+              child: dock,
+            ),
+          ),
         ),
       ),
     );

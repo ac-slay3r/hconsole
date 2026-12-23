@@ -24,6 +24,8 @@ Widget _host(ChatSurfaceCoordinator coordinator) => MaterialApp(
       // Montado igual que en Mission Control: perfil Bots, el coordinador de
       // la superficie y su mismo inset inferior.
       body: Dock(
+        body: const SizedBox.expand(key: ValueKey('dock-host-body')),
+        bodyGap: ChatSurfaceCoordinator.contentGap,
         profileId: DockProfileId.bots,
         coordinator: coordinator,
         bottomInset: coordinator.bottomInset,
@@ -72,7 +74,12 @@ void main() {
       find.byKey(const ValueKey('bot-mode-floating-dock')),
     );
     expect(564 - dock.bottom, 34, reason: '24dp safe bottom + 10dp gap');
-    expect(coordinator.scrollReservation, 94);
+    final body = tester.getRect(find.byKey(const ValueKey('dock-host-body')));
+    expect(
+      dock.top - body.bottom,
+      12,
+      reason: 'content clears the actual dock',
+    );
   });
 
   test('owning screen declares no sub-48 interactive constraints', () {

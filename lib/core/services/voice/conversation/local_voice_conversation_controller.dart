@@ -4,8 +4,11 @@ import 'package:flutter/foundation.dart';
 
 import '../../active_chat_service.dart';
 import '../../connection_manager.dart';
+import '../../generated_media_service.dart';
+import '../../../utils/assistant_content.dart';
 import '../session/voice_ui_surface.dart';
 import '../hermes_speech_stream.dart';
+import '../read_aloud_session.dart';
 import '../spoken_text.dart';
 import '../stt_engine.dart';
 import '../voice_latency_trace.dart';
@@ -47,6 +50,9 @@ class LocalVoiceConversationController extends ChangeNotifier
        _playbackTailDelay =
            playbackTailDelay ?? ((delay) => Future<void>.delayed(delay)) {
     voice.bargeInEnabled.addListener(_onBargeInPreferenceChanged);
+    voice.liveVoiceLocalProfileRequired.addListener(
+      _onLocalProfilePreferenceChanged,
+    );
   }
 
   final VoiceService voice;
@@ -74,6 +80,51 @@ class LocalVoiceConversationController extends ChangeNotifier
   Future<void>? _speechStopTask;
   StreamingNarrationQueue? _narration;
   VoiceConversationSpeechLease? _conversationSpeechLease;
+  LiveVoiceReplyPlaybackRoute? _replyPlaybackRoute;
+  bool _localProfilePlaybackFailed = false;
+  bool _standardReplySuppressed = false;
+
+  bool get _localReplyPlaybackRequired =>
+      _replyPlaybackRoute?.requiresLocal == true ||
+      _standardReplySuppressed ||
+      voice.liveVoiceLocalProfileRequired.value;
+
+  bool get _localReplyPlaybackSupported =>
+      _replyPlaybackRoute?.supportsLocalPlayback == true &&
+      voice.localProfileLiveVoiceSupported;
+
+  static const _unsupportedLocalProfileNote =
+      'Local-profile playback is unavailable with Hermes server voice. Reply audio is off.';
+
+  void _captureReplyPlaybackRoute() {
+    final lease = _conversationSpeechLease;
+    _replyPlaybackRoute = lease == null
+        ? null
+        : voice.captureLiveVoiceReplyPlaybackRoute(lease);
+    _localProfilePlaybackFailed = false;
+    _standardReplySuppressed = false;
+  }
+
+  void _onLocalProfilePreferenceChanged() {
+    final narration = _narration;
+    if (!active ||
+        _disposed ||
+        narration == null ||
+        !voice.liveVoiceLocalProfileRequired.value ||
+        _replyPlaybackRoute?.requiresLocal == true) {
+      return;
+    }
+    // Do not repurpose partially played, pending, or retained provider audio.
+    // The next reply acquires the acknowledged local choice in `started`.
+    final mustStop = _narrationAudioInFlight || _narrationTask != null;
+    _standardReplySuppressed = true;
+    narration.silence();
+    if (mustStop) _invalidateNarrationPlayback(invalidateOperation: false);
+  }
+
+  Future<void> _prepareNarration() => _localReplyPlaybackRequired
+      ? voice.prepareForLocalProfileNarration()
+      : voice.prepareForNarration();
   HermesSpeechStreamSession? _nativeSpeechStream;
   Timer? _nativeSpeechFeedTimer;
   int _nativeSpeechStreamSentRawLength = 0;
@@ -254,6 +305,7 @@ class LocalVoiceConversationController extends ChangeNotifier
     _bargeRuntimeToken = null;
     _playbackRuntimeToken = null;
     _conversationSpeechLease = voice.beginConversationSpeechLease();
+    _captureReplyPlaybackRoute();
     note = null;
     activeTool = null;
     responding = chat.assistantNarrationContent.trim().isNotEmpty;
@@ -305,7 +357,7 @@ class LocalVoiceConversationController extends ChangeNotifier
     // cuele entre la entrada y la tarjeta de permiso. Cuando el backend resuelva
     // la aprobación, el final del turno volverá a programar la escucha normal.
     if (chat.pendingApproval != null) {
-      if (chat.isStreaming) {
+      if (chat.isStreaming && !_localReplyPlaybackRequired) {
         _narration!.observe(chat.assistantNarrationContent);
       }
       _pauseForPendingApproval();
@@ -313,7 +365,9 @@ class LocalVoiceConversationController extends ChangeNotifier
     }
 
     if (chat.isStreaming) {
-      _narration!.observe(chat.assistantNarrationContent);
+      if (!_localReplyPlaybackRequired) {
+        _narration!.observe(chat.assistantNarrationContent);
+      }
       unawaited(_armFullDuplexForTurn(beginResponseTurn: true));
       _driveNarrationIfNeeded();
       _notify();
@@ -373,7 +427,9 @@ class LocalVoiceConversationController extends ChangeNotifier
     // abrir una captura nueva empieza otro turno y no debe confundirse con lo
     // que el recognizer está oyendo ahora.
     _userTranscript = '';
-    note = null;
+    note = _localReplyPlaybackRequired && !_localReplyPlaybackSupported
+        ? _unsupportedLocalProfileNote
+        : null;
     activeTool = null;
     final captureToken = claimedCaptureToken ?? _runtime.claimNormalCapture();
     if (captureToken == null) return;
@@ -513,7 +569,7 @@ class LocalVoiceConversationController extends ChangeNotifier
     _userTranscript = text;
     _partialTranscript = text;
     _notify();
-    _modelHandoff = voice.prepareForNarration();
+    _modelHandoff = _prepareNarration();
     if (interruptTask != null) _bargeTurnSubmitting = true;
     final submission = _submitTranscript(
       submitEpoch,
@@ -1064,6 +1120,10 @@ class LocalVoiceConversationController extends ChangeNotifier
           _invalidateNarrationPlayback(invalidateOperation: false);
         }
         narration.reset();
+        _captureReplyPlaybackRoute();
+        if (_conversationSpeechLease case final lease?) {
+          voice.resetConversationReplyPlaybackSpeed(lease);
+        }
         _cancelNativeSpeechFeed();
         _nativeSpeechStreamSentRawLength = 0;
         _nativeSpeechStreamSentCursor = 0;
@@ -1084,6 +1144,7 @@ class LocalVoiceConversationController extends ChangeNotifier
       case ActiveChatEvent.token:
         responding = true;
         _resumeAfterApprovalIfResolved();
+        if (_localReplyPlaybackRequired) break;
         final tokenRawBefore = narration.rawObserved.length;
         final tokenAppendLatency = _latencyTurn?.beginSuffixAppendLatency();
         final update = narration.observe(chat.assistantNarrationContent);
@@ -1105,17 +1166,17 @@ class LocalVoiceConversationController extends ChangeNotifier
         activeTool = liveToolLabel;
         final progressRawBefore = narration.rawObserved.length;
         final progressAppendLatency = _latencyTurn?.beginSuffixAppendLatency();
-        final progressUpdate = narration.observe(
-          chat.assistantNarrationContent,
-        );
+        final progressUpdate = _localReplyPlaybackRequired
+            ? null
+            : narration.observe(chat.assistantNarrationContent);
         _markFirstRawSpeechSuffix(
           narration,
           progressRawBefore,
           progressAppendLatency,
         );
-        if (progressUpdate.queueChanged) {
+        if (progressUpdate?.queueChanged == true) {
           responding = true;
-          _reconcileNarrationRevision(progressUpdate);
+          _reconcileNarrationRevision(progressUpdate!);
           _driveNarrationIfNeeded();
           _maybePrewarmNextBatch();
         }
@@ -1143,6 +1204,24 @@ class LocalVoiceConversationController extends ChangeNotifier
           _runtime.markToolActive(doneTurn, active: false);
           _runtime.markBackendTerminal(doneTurn);
         }
+        if (_localReplyPlaybackRequired) {
+          if (!narration.silenced &&
+              !narration.terminal &&
+              _replyPlaybackRoute?.requiresLocal == true &&
+              _localReplyPlaybackSupported &&
+              chat.state == ChatPipelineState.completed) {
+            // `done` comes from ActiveChat's single-shot terminal gate. Read
+            // its accepted answer, not the monotonic streaming projection,
+            // which can still contain superseded deltas or interim commentary.
+            final answer = GeneratedMediaService.stripDirectives(
+              splitReasoning(chat.completedAssistantReplyForPlayback).answer,
+            );
+            narration.observe(answer, terminal: true);
+            _driveNarrationIfNeeded();
+          }
+          if (!narration.hasPending) _scheduleListening();
+          break;
+        }
         final doneRawBefore = narration.rawObserved.length;
         final doneAppendLatency = _latencyTurn?.beginSuffixAppendLatency();
         final update = narration.observe(
@@ -1165,6 +1244,11 @@ class LocalVoiceConversationController extends ChangeNotifier
         }
         if (chat.assistantContent.trim().isEmpty) {
           note = 'The response was interrupted.';
+        }
+        if (_localReplyPlaybackRequired) {
+          narration.silence();
+          _scheduleListening();
+          break;
         }
         final errorRawBefore = narration.rawObserved.length;
         final errorAppendLatency = _latencyTurn?.beginSuffixAppendLatency();
@@ -1190,7 +1274,11 @@ class LocalVoiceConversationController extends ChangeNotifier
         }
         final cancelledRawBefore = narration.rawObserved.length;
         final cancelledAppendLatency = _latencyTurn?.beginSuffixAppendLatency();
-        narration.observe(chat.assistantNarrationContent, terminal: true);
+        if (_localReplyPlaybackRequired) {
+          narration.silence();
+        } else {
+          narration.observe(chat.assistantNarrationContent, terminal: true);
+        }
         _markFirstRawSpeechSuffix(
           narration,
           cancelledRawBefore,
@@ -1253,6 +1341,14 @@ class LocalVoiceConversationController extends ChangeNotifier
     if (!active || userPaused || paused) return;
     final narration = _narration;
     if (narration == null || narration.silenced) return;
+    final localReply = _localReplyPlaybackRequired;
+    if (localReply &&
+        (_replyPlaybackRoute?.requiresLocal != true ||
+            !_localReplyPlaybackSupported ||
+            !narration.terminal ||
+            backendActive)) {
+      return;
+    }
     if (_narrationTask != null) {
       // Conserva únicamente una petición causal llegada mientras el driver
       // estaba ocupado. Un owner de playback en `draining` no es trabajo
@@ -1262,7 +1358,8 @@ class LocalVoiceConversationController extends ChangeNotifier
       return;
     }
     _narrationDriveRequested = false;
-    if (voice.nativeSpeechStreamingAvailable &&
+    if (!localReply &&
+        voice.nativeSpeechStreamingAvailable &&
         !_nativeSpeechStreamFallbackForTurn) {
       // Hermes Desktop abre un único speak-stream para toda la respuesta y
       // entrega sufijos crudos conforme llegan. El servidor es quien corta y
@@ -1351,7 +1448,13 @@ class LocalVoiceConversationController extends ChangeNotifier
       if (identical(_nativeSpeechFeedTimer, timer)) {
         _nativeSpeechFeedTimer = null;
       }
-      if (!active || _disposed || userPaused || paused) return;
+      if (!active ||
+          _disposed ||
+          userPaused ||
+          paused ||
+          _localReplyPlaybackRequired) {
+        return;
+      }
       _driveNativeSpeechStreamIfNeeded();
     });
     _nativeSpeechFeedTimer = timer;
@@ -1388,7 +1491,11 @@ class LocalVoiceConversationController extends ChangeNotifier
 
   Future<void> _driveNativeSpeechStream(int operation) async {
     final narration = _narration;
-    if (narration == null || !_isCurrent(operation)) return;
+    if (narration == null ||
+        !_isCurrent(operation) ||
+        _localReplyPlaybackRequired) {
+      return;
+    }
     var session = _nativeSpeechStream;
     var playbackToken = _playbackRuntimeToken;
     if (session == null) {
@@ -1396,12 +1503,18 @@ class LocalVoiceConversationController extends ChangeNotifier
       if (playbackToken == null) return;
       final handoff = _modelHandoff ??= voice.prepareForNarration();
       await handoff;
-      if (!_isCurrent(operation) || userPaused || paused) {
+      if (!_isCurrent(operation) ||
+          userPaused ||
+          paused ||
+          _localReplyPlaybackRequired) {
         _failPlaybackPreparation(playbackToken, rearm: false);
         return;
       }
       session = await voice.startNativeSpeechStream();
-      if (!_isCurrent(operation) || userPaused || paused) {
+      if (!_isCurrent(operation) ||
+          userPaused ||
+          paused ||
+          _localReplyPlaybackRequired) {
         await session?.cancel();
         _failPlaybackPreparation(playbackToken, rearm: false);
         return;
@@ -1584,23 +1697,32 @@ class LocalVoiceConversationController extends ChangeNotifier
   Future<void> _driveNarration(int operation) async {
     final narration = _narration;
     if (narration == null) return;
-    final handoff = _modelHandoff ??= voice.prepareForNarration();
+    final route = _replyPlaybackRoute;
+    final useProfile = route?.requiresLocal == true;
+    bool playbackIsCurrent() =>
+        _isCurrent(operation) &&
+        (useProfile
+            ? identical(_replyPlaybackRoute, route)
+            : !_localReplyPlaybackRequired);
+    final handoff = _modelHandoff ??= _prepareNarration();
     await handoff;
-    if (!_isCurrent(operation) || userPaused || paused) return;
-    while (_isCurrent(operation) && !userPaused && !paused) {
+    if (!playbackIsCurrent() || userPaused || paused) return;
+    while (playbackIsCurrent() && !userPaused && !paused) {
       if (narration.current == null) return;
       final playbackToken = _preparePlaybackForCurrentTurn();
       if (playbackToken == null) return;
       final revision = narration.revision;
       final batchStart = narration.cursor;
-      final (batchEnd, batchText) = _usesNativeTerminalFallback
+      final (batchEnd, batchText) = useProfile
+          ? (batchStart + 1, narration.current!.text)
+          : _usesNativeTerminalFallback
           ? (
               narration.chunks.length,
               _batchText(narration, batchStart, narration.chunks.length),
             )
           : _composePlaybackBatch(narration, batchStart);
       await _fullDuplex?.setPlaybackActive(true);
-      if (!_isCurrent(operation) || userPaused || paused) return;
+      if (!playbackIsCurrent() || userPaused || paused) return;
       // Compromete el lote con la cola ANTES de sonar: solo una divergencia
       // por debajo de esta valla debe invalidar la reproducción (spec 048/US1).
       narration.markPlaybackThrough(batchEnd);
@@ -1616,17 +1738,48 @@ class LocalVoiceConversationController extends ChangeNotifier
           _failPlaybackPreparation(playbackToken, rearm: false);
           return;
         }
-        final accepted = await voice.enqueueConversationSpeech(
-          speechLease,
-          batchText,
-        );
-        if (accepted) {
-          _runtime.confirmPlayback(
+        bool confirmPlayback() {
+          if (!_runtime.confirmPlayback(
             playbackToken,
             owner: VoicePlaybackOwner.fallback,
-          );
+          )) {
+            return false;
+          }
           _markFirstTtsFeed();
           _notify();
+          return true;
+        }
+
+        final accepted = useProfile
+            ? await voice.speakLocalProfileConversationReply(
+                speechLease,
+                route!,
+                batchText,
+                onPlaybackStarted: () =>
+                    playbackIsCurrent() &&
+                    !userPaused &&
+                    !paused &&
+                    confirmPlayback(),
+              )
+            : await voice.enqueueConversationSpeech(speechLease, batchText);
+        if (useProfile && !playbackIsCurrent()) return;
+        if (accepted) {
+          if (!useProfile) confirmPlayback();
+        } else if (useProfile &&
+            voice.isLiveVoiceReplyPlaybackRevoked(route!)) {
+          // An acknowledged opt-out drops this reply, including retry. The
+          // local route stays pinned so it can never acquire provider output.
+          narration.silence();
+          if (_runtime.state.playbackOwner == VoicePlaybackOwner.preparing) {
+            _failPlaybackPreparation(playbackToken, rearm: true);
+          } else {
+            await _finishPlaybackAfterPhysicalDrain(
+              operation,
+              playbackToken,
+              acousticTail: true,
+            );
+          }
+          return;
         } else {
           // Una cola que rechaza el lote no lo ha aceptado ni reproducido. La
           // valla era provisional: vuelve al cursor para que Pause/Play (o una
@@ -1636,13 +1789,17 @@ class LocalVoiceConversationController extends ChangeNotifier
           _failPlaybackPreparation(playbackToken, rearm: false);
           return;
         }
-        // Mientras suena este lote, la siguiente unidad estable se sintetiza en
-        // paralelo hacia el caché del motor (spec 048/US3). Si la revisión se
-        // invalida antes de sonar, ese trabajo simplemente se descarta.
-        if (_isCurrent(operation)) _maybePrewarmNextBatch();
-        await voice.waitSpeechDone();
-      } on VoiceRouteUnavailableException {
-        if (!_isCurrent(operation)) return;
+        if (!useProfile) {
+          // Only configured-engine playback prewarms the next stable unit.
+          if (_isCurrent(operation)) _maybePrewarmNextBatch();
+          await voice.waitSpeechDone();
+        }
+      } catch (error) {
+        if (error is! VoiceRouteUnavailableException &&
+            error is! LocalCloneReadAloudException) {
+          rethrow;
+        }
+        if (!playbackIsCurrent()) return;
         if (!_runtime.failPlaybackPreparation(playbackToken, rearm: false) &&
             _runtime.abortPlayback(playbackToken)) {
           _runtime.finishPlaybackDrain(playbackToken);
@@ -1653,13 +1810,16 @@ class LocalVoiceConversationController extends ChangeNotifier
         narration.pause();
         _runtime.pauseByUser();
         userPaused = true;
-        note = 'Hermes server voice is unavailable. Voice was paused.';
+        _localProfilePlaybackFailed = error is LocalCloneReadAloudException;
+        note = _localProfilePlaybackFailed
+            ? 'Your local voice could not play this reply. Play to retry. No other voice was used.'
+            : 'Hermes server voice is unavailable. Voice was paused.';
         _notify();
         return;
       } finally {
         await _fullDuplex?.setPlaybackActive(false);
       }
-      if (!_isCurrent(operation) || userPaused || paused) {
+      if (!playbackIsCurrent() || userPaused || paused) {
         return;
       }
       final revisionStillCurrent = narration.revision == revision;
@@ -1672,7 +1832,7 @@ class LocalVoiceConversationController extends ChangeNotifier
               narration.terminal &&
               batchEnd >= narration.chunks.length,
         );
-        if (!_isCurrent(operation) || userPaused || paused) return;
+        if (!playbackIsCurrent() || userPaused || paused) return;
       }
       // La reconciliación puede haber sustituido la cola mientras sonaba este
       // lote. El audio aceptado ya terminó y su owner quedó drenado; no avances
@@ -1773,7 +1933,7 @@ class LocalVoiceConversationController extends ChangeNotifier
   void _maybePrewarmNextBatch() {
     final narration = _narration;
     if (narration == null || !active || userPaused || paused) return;
-    if (_usesNativeTerminalFallback) return;
+    if (_localReplyPlaybackRequired || _usesNativeTerminalFallback) return;
     if (_narrationTask == null) return;
     final fence = narration.playbackFence;
     if (fence <= narration.cursor || fence >= narration.chunks.length) return;
@@ -1781,7 +1941,7 @@ class LocalVoiceConversationController extends ChangeNotifier
   }
 
   void _reserveNarrationPrewarm(StreamingNarrationQueue narration, int start) {
-    if (!active || userPaused || paused) return;
+    if (!active || userPaused || paused || _localReplyPlaybackRequired) return;
     if (start < 0 || start >= narration.chunks.length) return;
     if (_reservedPrewarmMatches(narration, start)) {
       return;
@@ -1969,6 +2129,7 @@ class LocalVoiceConversationController extends ChangeNotifier
       }
     }
     if (!announce ||
+        _localReplyPlaybackRequired ||
         !active ||
         _disposed ||
         generation != _pendingInputAudioGeneration ||
@@ -2238,6 +2399,7 @@ class LocalVoiceConversationController extends ChangeNotifier
       _turnBinding = resumedBinding;
       userPaused = false;
       _narration?.resume();
+      _localProfilePlaybackFailed = false;
       note = null;
       _notify();
     }
@@ -2364,6 +2526,12 @@ class LocalVoiceConversationController extends ChangeNotifier
   @override
   void retry() {
     if (!active) return;
+    if (_localProfilePlaybackFailed &&
+        userPaused &&
+        _narration?.silenced == false) {
+      playConversation();
+      return;
+    }
     final captureToken = _normalCaptureToken;
     if (captureToken != null) {
       _runtime.failNormalCapture(captureToken);
@@ -2953,6 +3121,9 @@ class LocalVoiceConversationController extends ChangeNotifier
   void dispose() {
     if (_disposed) return;
     voice.bargeInEnabled.removeListener(_onBargeInPreferenceChanged);
+    voice.liveVoiceLocalProfileRequired.removeListener(
+      _onLocalProfilePreferenceChanged,
+    );
     ++_epoch;
     _runtime.exit();
     _turnBinding = null;

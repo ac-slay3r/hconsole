@@ -9,6 +9,7 @@ import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
 
@@ -17,7 +18,9 @@ import '../../utils/private_http_client.dart';
 
 import 'package:path_provider/path_provider.dart';
 
+import 'local_voice_profile_audio.dart';
 import 'neural_tts_worker.dart';
+import 'reply_playback_speed.dart';
 
 abstract class TtsEngine {
   /// Lee [text] en voz alta. Lanza con mensaje claro si no se pudo.
@@ -28,6 +31,22 @@ abstract class TtsEngine {
 
   Future<void> dispose();
 }
+
+/// Optional capability for engines that control reply playback locally.
+abstract interface class RateAwareTtsEngine implements TtsEngine {
+  @override
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  });
+}
+
+/// Keep the existing allowance for synthesis and stalls at faster rates.
+/// Give slower audio the extra time it actually needs.
+Duration replyPlaybackWatchdog(Duration nominal, ReplyPlaybackSpeed speed) =>
+    speed.multiplier < 1.0
+    ? Duration(microseconds: (nominal.inMicroseconds / speed.multiplier).ceil())
+    : nominal;
 
 /// Capacidad opcional (spec 048/US2-US3): motores cuyo arranque o primera
 /// síntesis es caro pueden precalentarse durante esperas muertas (la espera
@@ -94,12 +113,27 @@ Future<_TtsPlaybackOutcome> _playAndWait({
   required _TtsOperation operation,
   required Future<void> Function() play,
   required Duration timeout,
+  required ReplyPlaybackSpeed playbackSpeed,
+  bool timeoutIncludesStartup = false,
+  bool Function()? ownsPlayback,
 }) async {
-  if (!operations.isCurrent(operation)) return _TtsPlaybackOutcome.cancelled;
+  bool isCurrent() =>
+      operations.isCurrent(operation) && (ownsPlayback?.call() ?? true);
+  if (!isCurrent()) return _TtsPlaybackOutcome.cancelled;
   final outcome = Completer<_TtsPlaybackOutcome>();
   Object? completionError;
   StackTrace? completionStack;
   Timer? safetyTimer;
+  final startupTimeout = timeoutIncludesStartup
+      ? Completer<_TtsPlaybackOutcome>()
+      : null;
+  void startWatchdog() {
+    safetyTimer = Timer(timeout, () {
+      startupTimeout?.complete(_TtsPlaybackOutcome.timedOut);
+      if (!outcome.isCompleted) outcome.complete(_TtsPlaybackOutcome.timedOut);
+    });
+  }
+
   late final StreamSubscription<void> subscription;
   subscription = playback.onComplete.listen(
     (_) {
@@ -114,35 +148,46 @@ Future<_TtsPlaybackOutcome> _playAndWait({
     },
   );
   try {
+    if (timeoutIncludesStartup) startWatchdog();
     Object? playError;
     StackTrace? playStack;
-    final playSettled = Future<void>.sync(play).then<bool>(
-      (_) => true,
-      onError: (Object error, StackTrace stackTrace) {
-        playError = error;
-        playStack = stackTrace;
-        return true;
-      },
-    );
-    final cancelledWhileStarting = await Future.any<bool>([
-      playSettled.then((_) => false),
-      operation.cancelled.then((_) => true),
+    final playSettled =
+        Future<_TtsPlaybackOutcome?>.sync(() async {
+          final player = playback;
+          if (player is RateAwareTtsAudioPlayback) {
+            await (player as RateAwareTtsAudioPlayback).setPlaybackRate(
+              playbackSpeed.multiplier,
+            );
+          }
+          if (!isCurrent()) return _TtsPlaybackOutcome.cancelled;
+          if (startupTimeout?.isCompleted == true) {
+            return _TtsPlaybackOutcome.timedOut;
+          }
+          await play();
+          return null;
+        }).onError((Object error, StackTrace stackTrace) {
+          playError = error;
+          playStack = stackTrace;
+          return null;
+        });
+    final startupOutcome = await Future.any<_TtsPlaybackOutcome?>([
+      playSettled,
+      operation.cancelled.then((_) => _TtsPlaybackOutcome.cancelled),
+      if (startupTimeout != null) startupTimeout.future,
     ]);
-    if (cancelledWhileStarting) {
+    if (startupOutcome != null) {
       // El plugin puede terminar `play` más tarde; observar ese Future evita un
       // error asíncrono suelto, pero nunca vuelve a unirlo a esta operación.
       playSettled.ignore();
-      return _TtsPlaybackOutcome.cancelled;
+      return startupOutcome;
     }
     if (playError != null) {
       Error.throwWithStackTrace(playError!, playStack ?? StackTrace.current);
     }
-    if (!operations.isCurrent(operation)) {
+    if (!isCurrent()) {
       return _TtsPlaybackOutcome.cancelled;
     }
-    safetyTimer = Timer(timeout, () {
-      if (!outcome.isCompleted) outcome.complete(_TtsPlaybackOutcome.timedOut);
-    });
+    if (!timeoutIncludesStartup) startWatchdog();
     operation.cancelled.then((_) {
       if (!outcome.isCompleted) outcome.complete(_TtsPlaybackOutcome.cancelled);
     });
@@ -196,6 +241,11 @@ abstract interface class TtsAudioPlayback {
   Future<void> dispose();
 }
 
+/// Playback-side rate control, separate from synthesis or an HTTP request.
+abstract interface class RateAwareTtsAudioPlayback {
+  Future<void> setPlaybackRate(double value);
+}
+
 /// Crea un reproductor independiente. Cada invocación debe devolver una
 /// instancia nueva; los motores lo usan para aislar operaciones canceladas o
 /// vencidas. Si se inyecta [TtsAudioPlayback], esta factory también es
@@ -216,7 +266,8 @@ TtsAudioPlaybackFactory _resolveTtsPlaybackFactory(
   return playbackFactory ?? _AudioPlayerTtsPlayback.new;
 }
 
-class _AudioPlayerTtsPlayback implements TtsAudioPlayback {
+class _AudioPlayerTtsPlayback
+    implements TtsAudioPlayback, RateAwareTtsAudioPlayback {
   final AudioPlayer _player;
 
   _AudioPlayerTtsPlayback([AudioPlayer? player])
@@ -233,10 +284,127 @@ class _AudioPlayerTtsPlayback implements TtsAudioPlayback {
   Future<void> playFile(String path) => _player.play(DeviceFileSource(path));
 
   @override
+  Future<void> setPlaybackRate(double value) async {
+    // Android's media player applies its stored speed at start, preserving
+    // the default pitch. Skip redundant calls, including the initial 1×.
+    if (_player.playbackRate != value) await _player.setPlaybackRate(value);
+  }
+
+  @override
   Future<void> stop() => _player.stop();
 
   @override
   Future<void> dispose() => _player.dispose();
+}
+
+/// In-memory WAV playback for a user-selected local clone. A player belongs
+/// to exactly one utterance, so a cancelled start cannot affect its successor.
+class LocalClonePlaybackEngine implements RateAwareTtsEngine {
+  // Bound preparation independently: loading, synthesis (itself capped at
+  // 120 seconds), and any tuning must finish before the playback clock starts.
+  static const _preparationTimeout = Duration(seconds: 150);
+  // Shared allowance for rate setup, player startup, and completion delivery.
+  static const _playbackMargin = Duration(seconds: 10);
+
+  LocalClonePlaybackEngine({
+    required this.synthesize,
+    TtsAudioPlaybackFactory? playbackFactory,
+    this._ownsPlayback,
+    this.onCompleted,
+  }) : _playbackFactory = playbackFactory ?? _AudioPlayerTtsPlayback.new;
+
+  final Future<Uint8List> Function(String text, Future<void> cancelled)
+  synthesize;
+  final TtsAudioPlaybackFactory _playbackFactory;
+  final bool Function()? _ownsPlayback;
+  final void Function()? onCompleted;
+  final _operations = _TtsOperationGate();
+  TtsAudioPlayback? _player;
+  Future<void> _cleanup = Future<void>.value();
+
+  @override
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
+    final operation = _operations.begin();
+    bool isCurrent() =>
+        _operations.isCurrent(operation) && (_ownsPlayback?.call() ?? true);
+    final retiring = _releaseCurrentPlayer();
+    TtsAudioPlayback? player;
+    try {
+      if (!isCurrent()) return;
+      final audio =
+          await Future.any<Uint8List?>([
+            Future<Uint8List>.sync(() => synthesize(text, operation.cancelled)),
+            operation.cancelled.then((_) => null),
+          ]).timeout(
+            _preparationTimeout,
+            onTimeout: () {
+              operation.cancel();
+              throw TimeoutException('Local voice preparation timed out');
+            },
+          );
+      if (audio == null || !isCurrent()) return;
+      if (audio.isEmpty) throw StateError('No audio from local voice');
+      final duration = LocalVoiceProfileAudio.wavDuration(audio);
+      await retiring;
+      if (!isCurrent()) return;
+      final playing = _playbackFactory();
+      player = _player = playing;
+      final rate = playing is RateAwareTtsAudioPlayback
+          ? playbackSpeed.multiplier
+          : 1.0;
+      final outcome = await _playAndWait(
+        playback: playing,
+        operations: _operations,
+        operation: operation,
+        play: () => playing.playBytes(audio, mimeType: 'audio/wav'),
+        timeout:
+            Duration(microseconds: (duration.inMicroseconds / rate).ceil()) +
+            _playbackMargin,
+        playbackSpeed: playbackSpeed,
+        timeoutIncludesStartup: true,
+        ownsPlayback: _ownsPlayback,
+      );
+      if (outcome == _TtsPlaybackOutcome.timedOut) {
+        throw TimeoutException('Local voice playback timed out');
+      }
+      if (outcome == _TtsPlaybackOutcome.completed && isCurrent()) {
+        onCompleted?.call();
+      }
+    } catch (_) {
+      if (!isCurrent()) return;
+      rethrow;
+    } finally {
+      _operations.finish(operation);
+      if (player != null && identical(player, _player)) {
+        await _releaseCurrentPlayer();
+      }
+    }
+  }
+
+  Future<void> _releaseCurrentPlayer() {
+    final current = _player;
+    if (current == null) return _cleanup;
+    _player = null;
+    return _cleanup = Future.wait<void>([
+      _cleanup,
+      _retireTtsPlayback(current),
+    ]).then<void>((_) {});
+  }
+
+  @override
+  Future<void> stop() {
+    _operations.cancel();
+    return _releaseCurrentPlayer();
+  }
+
+  @override
+  Future<void> dispose() {
+    _operations.dispose();
+    return _releaseCurrentPlayer();
+  }
 }
 
 /// Frontera del plugin TTS del sistema, inyectable para reproducir carreras de
@@ -255,7 +423,20 @@ abstract interface class DeviceTtsPlatform {
   Future<dynamic> stop();
 }
 
-class _FlutterDeviceTtsPlatform implements DeviceTtsPlatform {
+abstract interface class RateAwareDeviceTtsPlatform
+    implements DeviceTtsPlatform {
+  Future<void> speakAtRate(
+    String text,
+    ReplyPlaybackSpeed speed,
+    bool Function() isCurrent,
+    Future<void> cancelled,
+  );
+}
+
+class _FlutterDeviceTtsPlatform implements RateAwareDeviceTtsPlatform {
+  static const _platformInfo = MethodChannel('hermes/platform_info');
+  static Future<void> _dispatchTail = Future.value();
+
   final FlutterTts _tts;
 
   _FlutterDeviceTtsPlatform([FlutterTts? tts]) : _tts = tts ?? FlutterTts();
@@ -272,6 +453,58 @@ class _FlutterDeviceTtsPlatform implements DeviceTtsPlatform {
 
   @override
   Future<dynamic> setLanguage(String language) => _tts.setLanguage(language);
+
+  @override
+  Future<void> speakAtRate(
+    String text,
+    ReplyPlaybackSpeed speed,
+    bool Function() isCurrent,
+    Future<void> cancelled,
+  ) async {
+    // A pending settings read must not block another utterance after stop.
+    final rate = await _speechRate(speed);
+    if (!isCurrent()) return;
+    final previous = _dispatchTail;
+    final dispatched = Completer<void>();
+    _dispatchTail = dispatched.future;
+    late final Future<dynamic> speaking;
+    try {
+      // The native engine is shared. Do not let another utterance change its
+      // rate between setting it and dispatching speak. Do not wait for audio
+      // completion in this queue: a new utterance must still be able to stop it.
+      await previous;
+      if (!isCurrent()) return;
+      // Native calls are dispatched in channel order. A cancelled utterance
+      // must not hold the queue open waiting for their acknowledgements.
+      await Future.any<void>([_tts.stop(), cancelled]);
+      if (!isCurrent()) return;
+      await Future.any<void>([_tts.setSpeechRate(rate), cancelled]);
+      if (!isCurrent()) return;
+      speaking = _tts.speak(text);
+    } finally {
+      dispatched.complete();
+    }
+    await speaking;
+  }
+
+  static Future<double> _speechRate(ReplyPlaybackSpeed speed) async {
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        speed == ReplyPlaybackSpeed.normal) {
+      int? percent;
+      try {
+        percent = await _platformInfo.invokeMethod<int>('getTtsDefaultRate');
+      } on MissingPluginException {
+        // Use the Android factory default if the read-only bridge is absent.
+      } on PlatformException {
+        // A failed settings read must not leave the previous reply rate set.
+      }
+      if (percent == null || percent <= 0) return 0.5;
+      // flutter_tts doubles this Float; Android multiplies by 100 and
+      // truncates. Add half a percentage point to avoid rounding down.
+      return (percent + 0.5) / 200;
+    }
+    return speed.multiplier * 0.5;
+  }
 
   @override
   Future<dynamic> speak(String text) => _tts.speak(text);
@@ -319,7 +552,7 @@ const Map<String, List<String>> kDeviceTtsLangPrefs = {
 const Map<String, String> kDeviceTtsFallback = {'es': 'es-ES', 'en': 'en-US'};
 
 /// Voz del sistema (on-device). Privada y gratuita.
-class DeviceTtsEngine implements TtsEngine {
+class DeviceTtsEngine implements RateAwareTtsEngine {
   /// Idioma de voz efectivo ('es'|'en') con el que se elige la voz (spec 031).
   /// Inmutable por instancia: VoiceService recicla el motor si el idioma de la
   /// app cambia (contrato I3).
@@ -386,15 +619,28 @@ class DeviceTtsEngine implements TtsEngine {
   }
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     if (text.trim().isEmpty) return;
     final operation = _operations.begin();
     try {
       await _ensure();
       if (!_operations.isCurrent(operation)) return;
-      await _tts.stop();
-      if (!_operations.isCurrent(operation)) return;
-      await _tts.speak(text);
+      final platform = _tts;
+      if (platform is RateAwareDeviceTtsPlatform) {
+        await platform.speakAtRate(
+          text,
+          playbackSpeed,
+          () => _operations.isCurrent(operation),
+          operation.cancelled,
+        );
+      } else {
+        await _tts.stop();
+        if (!_operations.isCurrent(operation)) return;
+        await _tts.speak(text);
+      }
     } catch (_) {
       if (!_operations.isCurrent(operation)) return;
       rethrow;
@@ -558,7 +804,7 @@ class _HermesPreparedAudio {
 /// se decodifica el data URL y se reproduce. Sus errores se propagan tal cual
 /// para que la cadena de fallback existente (`speakOrFallback`) hable la
 /// locución con los motores locales.
-class HermesServerTtsEngine implements TtsEngine, PrewarmableTts {
+class HermesServerTtsEngine implements RateAwareTtsEngine, PrewarmableTts {
   HermesServerTtsEngine({
     required this.synthesize,
     TtsAudioPlayback? playback,
@@ -585,7 +831,10 @@ class HermesServerTtsEngine implements TtsEngine, PrewarmableTts {
   );
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     final normalized = text.trim();
     if (normalized.isEmpty) return;
     final replacesActivePlayback = _operations.hasActive;
@@ -653,9 +902,11 @@ class HermesServerTtsEngine implements TtsEngine, PrewarmableTts {
         play: () => playback.playBytes(ready.bytes, mimeType: ready.mimeType),
         // La duración real del audio comprimido no se conoce: tope generoso
         // proporcional al texto para detectar un reproductor colgado.
-        timeout: Duration(
-          milliseconds: (text.length * 200).clamp(15000, 180000),
+        timeout: replyPlaybackWatchdog(
+          Duration(milliseconds: (text.length * 200).clamp(15000, 180000)),
+          playbackSpeed,
         ),
+        playbackSpeed: playbackSpeed,
       );
       if (outcome == _TtsPlaybackOutcome.timedOut &&
           _operations.isCurrent(operation)) {
@@ -759,7 +1010,7 @@ class _ClaimedNeuralSynthesis {
   final NeuralTtsAudio audio;
 }
 
-class OnDeviceNeuralTtsEngine implements TtsEngine, PrewarmableTts {
+class OnDeviceNeuralTtsEngine implements RateAwareTtsEngine, PrewarmableTts {
   final String modelPath;
   final String tokensPath;
   final String dataDirPath;
@@ -1024,7 +1275,10 @@ class OnDeviceNeuralTtsEngine implements TtsEngine, PrewarmableTts {
   }
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     if (text.trim().isEmpty) return;
     final replacesActivePlayback = _operations.hasActive;
     final operation = _operations.begin();
@@ -1077,7 +1331,11 @@ class OnDeviceNeuralTtsEngine implements TtsEngine, PrewarmableTts {
             operations: _operations,
             operation: operation,
             play: () => playback.playFile(path!),
-            timeout: Duration(milliseconds: ms + 400),
+            timeout: replyPlaybackWatchdog(
+              Duration(milliseconds: ms + 400),
+              playbackSpeed,
+            ),
+            playbackSpeed: playbackSpeed,
           );
         } finally {
           _clearCachedSynthesis(synthesis.owner);
@@ -1193,7 +1451,7 @@ class OnDeviceNeuralTtsEngine implements TtsEngine, PrewarmableTts {
 
 /// Voz neuronal de ElevenLabs. Requiere API key (Keystore). Envía el texto a la
 /// nube de ElevenLabs — opt-in, divulgado en Ajustes.
-class ElevenLabsTtsEngine implements TtsEngine {
+class ElevenLabsTtsEngine implements RateAwareTtsEngine {
   final String apiKey;
   final String voiceId;
   final String modelId;
@@ -1239,7 +1497,10 @@ class ElevenLabsTtsEngine implements TtsEngine {
   }
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     if (text.trim().isEmpty) return;
     if (apiKey.isEmpty) {
       throw Exception(
@@ -1278,7 +1539,11 @@ class ElevenLabsTtsEngine implements TtsEngine {
         operations: _operations,
         operation: operation,
         play: () => playback.playBytes(res.bodyBytes, mimeType: 'audio/mpeg'),
-        timeout: const Duration(seconds: 30),
+        timeout: replyPlaybackWatchdog(
+          const Duration(seconds: 30),
+          playbackSpeed,
+        ),
+        playbackSpeed: playbackSpeed,
       );
       if (playbackOutcome == _TtsPlaybackOutcome.timedOut &&
           _operations.isCurrent(operation)) {
@@ -1428,7 +1693,7 @@ class KokoroTtsSetup {
   }
 }
 
-class OpenAiStreamingTtsEngine implements TtsEngine {
+class OpenAiStreamingTtsEngine implements RateAwareTtsEngine {
   /// Base de la API, p.ej. `http://192.168.1.10:8880/v1` (Kokoro) o
   /// `https://api.openai.com/v1` (nube). Se le añade `/audio/speech`.
   final String baseUrl;
@@ -1610,7 +1875,10 @@ class OpenAiStreamingTtsEngine implements TtsEngine {
   }
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     if (text.trim().isEmpty) return;
     if (baseUrl.trim().isEmpty) {
       throw Exception(
@@ -1667,7 +1935,8 @@ class OpenAiStreamingTtsEngine implements TtsEngine {
           operations: _operations,
           operation: operation,
           play: () => playback.playBytes(audio!, mimeType: 'audio/wav'),
-          timeout: safety,
+          timeout: replyPlaybackWatchdog(safety, playbackSpeed),
+          playbackSpeed: playbackSpeed,
         );
         if (playbackOutcome == _TtsPlaybackOutcome.cancelled) break;
         if (playbackOutcome == _TtsPlaybackOutcome.timedOut) {
@@ -1732,7 +2001,7 @@ class OpenAiStreamingTtsEngine implements TtsEngine {
 /// Motor genérico para APIs TTS HTTP/REST que reciben JSON. La plantilla se
 /// decodifica ANTES de sustituir marcadores, por lo que comillas y saltos del
 /// texto nunca pueden romper el JSON ni inyectar campos adicionales.
-class CustomHttpTtsEngine implements TtsEngine {
+class CustomHttpTtsEngine implements RateAwareTtsEngine {
   final String url;
   final String voice;
   final String model;
@@ -2024,7 +2293,10 @@ class CustomHttpTtsEngine implements TtsEngine {
   }
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(
+    String text, {
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     final replacesActivePlayback = _operations.hasActive;
     final operation = _operations.begin();
     try {
@@ -2044,7 +2316,11 @@ class CustomHttpTtsEngine implements TtsEngine {
           operations: _operations,
           operation: operation,
           play: () => playback.playBytes(audio.bytes, mimeType: audio.mimeType),
-          timeout: const Duration(seconds: 60),
+          timeout: replyPlaybackWatchdog(
+            const Duration(seconds: 60),
+            playbackSpeed,
+          ),
+          playbackSpeed: playbackSpeed,
         );
         if (playbackOutcome == _TtsPlaybackOutcome.cancelled) break;
         if (playbackOutcome == _TtsPlaybackOutcome.timedOut) {

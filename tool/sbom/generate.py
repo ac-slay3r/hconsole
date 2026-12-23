@@ -28,7 +28,8 @@ SCHEMA = "http://cyclonedx.org/schema/bom-1.6.schema.json"
 MODEL_SUFFIXES = {".tflite", ".onnx", ".ort", ".bin", ".ggml", ".gguf"}
 BINARY_SUFFIXES = {".aar", ".jar", ".so"}
 VISUAL_ASSET_SUFFIXES = {".webp", ".png", ".svg", ".ttf", ".json"}
-INVENTORY_ASSET_SUFFIXES = MODEL_SUFFIXES | BINARY_SUFFIXES | VISUAL_ASSET_SUFFIXES
+AUDIO_ASSET_SUFFIXES = {".wav"}
+INVENTORY_ASSET_SUFFIXES = MODEL_SUFFIXES | BINARY_SUFFIXES | VISUAL_ASSET_SUFFIXES | AUDIO_ASSET_SUFFIXES
 LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "COPYING.txt")
 CATALOG_PATH = ROOT / "tool/sbom/maven-license-catalog.json"
 PACKAGED_CATALOG_PATH = ROOT / "tool/sbom/packaged-license-catalog.json"
@@ -465,6 +466,13 @@ def gradle_components(
 
 def asset_licence(path: Path) -> tuple[str, str]:
     relative = path.relative_to(ROOT)
+    if relative.as_posix() == "assets/voice_starters/field_notes.wav":
+        return "GPL-3.0-only", "ASSET_PROVENANCE.md"
+    if relative.as_posix() in {
+        "android/app/src/main/assets/vision/efficientdet_lite0_detection.tflite",
+        "android/app/src/main/assets/vision/object_embedder.tflite",
+    }:
+        return "Apache-2.0", "ASSET_PROVENANCE.md"
     if relative.parts[:2] == ("assets", "fonts") and (ROOT / "assets/fonts/OFL.txt").is_file():
         return "OFL-1.1", "assets/fonts/OFL.txt"
     if relative.parts[:2] == ("assets", "companions") and len(relative.parts) >= 4:
@@ -598,7 +606,7 @@ def artifact_entries(path: Path) -> list[dict]:
             raise SystemExit("artifact exceeds the uncompressed size limit")
         for info in sorted(infos, key=lambda item: item.filename):
             suffix = Path(info.filename).suffix.lower()
-            if suffix not in MODEL_SUFFIXES | BINARY_SUFFIXES:
+            if suffix not in MODEL_SUFFIXES | BINARY_SUFFIXES | AUDIO_ASSET_SUFFIXES:
                 continue
             matches = [record for pattern, record in catalog if pattern.fullmatch(info.filename)]
             if len(matches) > 1:
@@ -608,7 +616,8 @@ def artifact_entries(path: Path) -> list[dict]:
                 "path": info.filename,
                 "size": info.file_size,
                 "sha256": zip_member_sha256(archive, info),
-                "kind": "model" if suffix in MODEL_SUFFIXES else "native-binary",
+                "kind": "model" if suffix in MODEL_SUFFIXES else
+                    "asset" if suffix in AUDIO_ASSET_SUFFIXES else "native-binary",
                 "license": reviewed["license"] if reviewed else "NOASSERTION",
                 "licenseEvidence": reviewed["evidence"] if reviewed else "none",
             }

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'session_activity_history_view.dart';
 
 import '../theme/app_theme.dart';
 import 'hermes_ui.dart';
@@ -55,6 +56,7 @@ class ChatControlSheet extends StatelessWidget {
   final VoidCallback? onDetails;
   final VoidCallback? onCron;
   final VoidCallback? onRecovery;
+  final VoidCallback? onActivityHistory;
   final VoidCallback? onExtensions;
   final VoidCallback? onDelete;
   final bool showReleaseDesktop;
@@ -75,6 +77,7 @@ class ChatControlSheet extends StatelessWidget {
     this.onDetails,
     this.onCron,
     this.onRecovery,
+    this.onActivityHistory,
     this.onExtensions,
     this.showReleaseDesktop = false,
     this.releaseDesktopEnabled = false,
@@ -188,6 +191,12 @@ class ChatControlSheet extends StatelessWidget {
                 title: labels.artifacts,
                 onTap: onArtifacts,
               ),
+              if (onActivityHistory case final open?)
+                _ActionRow(
+                  icon: Icons.history_rounded,
+                  title: SessionActivityHistoryView.title,
+                  onTap: open,
+                ),
               if (showDetails && onDetails != null)
                 _ActionRow(
                   icon: Icons.info_outline,

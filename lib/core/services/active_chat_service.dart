@@ -44,6 +44,7 @@ import '../models/home_widget_snapshot.dart';
 import '../models/interactive_prompt.dart';
 import '../models/prepared_turn.dart';
 import '../models/session_activity.dart';
+import '../models/session_activity_history.dart';
 import '../models/session_artifact.dart';
 import '../models/subagent_activity.dart';
 import '../models/transcript_privacy_state.dart';
@@ -217,7 +218,8 @@ bool _isRecoverablePromptSessionRejection(Object error) =>
 bool _isKnownPromptAdmissionRejection(Object error) =>
     error is TuiGatewayRpcError &&
     error.method == 'prompt.submit' &&
-    (error.code == 4001 ||
+    (error.origin == CompressionFailureOrigin.localPreflight ||
+        error.code == 4001 ||
         (error.code == 4090 &&
             (error.reason == _sessionNotOwnedReason ||
                 error.reason == _maxConcurrentSessionsReason ||
@@ -2514,6 +2516,37 @@ bool _artifactValueEquals(Object? left, Object? right) {
   return left == right;
 }
 
+/// The route used to validate and prepare one composer attachment batch.
+/// The live socket proof is not serializable; cold queue readers instead
+/// re-prove Shared authority against the durable Dashboard/profile scope.
+final class AttachmentBatchRoute {
+  AttachmentBatchRoute._({
+    required ActiveChat chat,
+    required List<AttachmentDraft> attachments,
+    required bool Function() ownerCurrent,
+    this.dashboardBase,
+    this.profileId,
+  }) : _chat = chat,
+       _attachments = List.unmodifiable(attachments),
+       _sessionId = chat.serverSessionId,
+       _ownerCurrent = ownerCurrent;
+
+  final ActiveChat _chat;
+  final List<AttachmentDraft> _attachments;
+  final String _sessionId;
+  final bool Function() _ownerCurrent;
+  final String? dashboardBase;
+  final String? profileId;
+  bool get isShared => dashboardBase != null;
+  bool get isCurrent => !_chat._disposed && _ownerCurrent();
+
+  bool _permitsAdmission(ActiveChat chat, List<AttachmentDraft> attachments) =>
+      identical(chat, _chat) &&
+      _sessionId == chat.serverSessionId &&
+      listEquals(_attachments, attachments) &&
+      isCurrent;
+}
+
 /// Propietario de la evidencia local mientras un turno vive fuera de la ruta.
 /// La escritura `submitting` siempre termina antes de tocar el transporte; un
 /// fallo ahí bloquea el request. Un corte posterior queda ambiguo y nunca se
@@ -2524,7 +2557,9 @@ class ActiveTurnDelivery {
     required TurnOutboxPersistence store,
     int Function()? nowMs,
     ValueChanged<List<AttachmentDraft>>? onAttachmentsChanged,
-  }) : _current = prepared,
+    AttachmentBatchRoute? attachmentRoute,
+  }) : _attachmentRoute = attachmentRoute,
+       _current = prepared,
        _store = store,
        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch) {
     if (onAttachmentsChanged != null) {
@@ -2535,6 +2570,7 @@ class ActiveTurnDelivery {
     // recibe el terminal real, pero se niega a borrarse porque el nuevo objeto
     // olvidó que ya existía ACK antes del process death.
     _transportStarted = switch (prepared.state) {
+      PreparedTurnState.pendingQueueAdmission ||
       PreparedTurnState.prepared ||
       PreparedTurnState.failedBeforeAcceptance => false,
       PreparedTurnState.submitting ||
@@ -2547,6 +2583,7 @@ class ActiveTurnDelivery {
       PreparedTurnState.accepted ||
       PreparedTurnState.running ||
       PreparedTurnState.terminal => true,
+      PreparedTurnState.pendingQueueAdmission ||
       PreparedTurnState.prepared ||
       PreparedTurnState.submitting ||
       PreparedTurnState.ambiguous ||
@@ -2556,17 +2593,25 @@ class ActiveTurnDelivery {
 
   final TurnOutboxPersistence _store;
   final int Function() _nowMs;
+  AttachmentBatchRoute? _attachmentRoute;
   final Set<ValueChanged<List<AttachmentDraft>>> _attachmentListeners = {};
   PreparedTurn _current;
   bool _transportStarted = false;
+  bool _ownsNewTransport = false;
   bool _acknowledged = false;
   bool _discarded = false;
   bool _persistenceFailed = false;
+  bool _sharedAcceptanceNeedsSave = false;
+  bool _sharedTerminalAlreadyCommitted = false;
   Future<void> _mutationTail = Future<void>.value();
 
   PreparedTurn get current => _current;
   bool get transportStarted => _transportStarted;
   bool get acknowledged => _acknowledged;
+  bool get hasDurableSharedAcceptance =>
+      _acknowledged &&
+      !_sharedAcceptanceNeedsSave &&
+      _current.sharedPrompt?.admissionId != null;
   bool get discarded => _discarded;
 
   /// Exact-session deletion also revokes held transport acknowledgements.
@@ -2590,6 +2635,18 @@ class ActiveTurnDelivery {
     return true;
   }
 
+  void freezeQueueDashboard(String base, {String? profileId}) {
+    if (_discarded ||
+        _transportStarted ||
+        _current.queueDashboardBase != null) {
+      return;
+    }
+    _current = _current.copyWith(
+      queueDashboardBase: base,
+      queueProfileId: profileId,
+    );
+  }
+
   void freezeReplyLanguage(String language) {
     if (_discarded || _transportStarted || _current.replyLanguage != null) {
       return;
@@ -2597,10 +2654,50 @@ class ActiveTurnDelivery {
     _current = _current.copyWith(replyLanguage: language);
   }
 
-  Future<bool> persistPrepared() => _serializeMutation(() async {
-    if (_discarded || _transportStarted || _acknowledged) return false;
+  Future<bool> persistPrepared({bool appendQueue = false}) =>
+      _serializeMutation(() async {
+        if (_discarded || _transportStarted || _acknowledged) return false;
+        try {
+          final store = _store;
+          if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+            if (!appendQueue) return false;
+            final pending = _attachmentRoute?.isShared == true
+                ? _current.copyWith(
+                    state: PreparedTurnState.pendingQueueAdmission,
+                  )
+                : _current;
+            _current = await store.appendSharedQueue(pending);
+          } else {
+            await store.save(_current);
+          }
+          return true;
+        } catch (_) {
+          _persistenceFailed = true;
+          return false;
+        }
+      });
+
+  bool get _holdsQueueAdmission =>
+      _current.state == PreparedTurnState.pendingQueueAdmission &&
+      (_store is! TurnOutboxStore ||
+          TurnOutboxStore.holdsQueueAdmission(_current));
+
+  Future<bool> promoteQueueAdmission(
+    bool Function() canPromote, {
+    SharedAttachmentEnqueueCancellation? cancellation,
+  }) => _serializeMutation(() async {
+    final store = _store;
+    if (store is! TurnOutboxStore ||
+        _current.state != PreparedTurnState.pendingQueueAdmission ||
+        !canPromote()) {
+      return false;
+    }
     try {
-      await _store.save(_current);
+      _current = await store.promotePendingSharedQueue(
+        _current,
+        canPromote: canPromote,
+        cancellation: cancellation,
+      );
       return true;
     } catch (_) {
       _persistenceFailed = true;
@@ -2608,9 +2705,14 @@ class ActiveTurnDelivery {
     }
   });
 
+  bool _queuedTextDispatchPending = false;
+  bool _retrySharedTextBeforeWire = false;
+  int? _sharedTextRetrySocketGeneration;
+
   Future<bool> updatePreparedText(String text) => _serializeMutation(() async {
     final normalized = text.trim();
     if (_discarded ||
+        _queuedTextDispatchPending ||
         _transportStarted ||
         _acknowledged ||
         normalized.isEmpty) {
@@ -2634,7 +2736,14 @@ class ActiveTurnDelivery {
           : updateProjection(_current.desktopText!),
     );
     try {
-      await _store.save(next);
+      final store = _store;
+      if ((_current.queueDashboardBase != null ||
+              _current.legacyQueueUnbound) &&
+          store is TurnOutboxStore) {
+        await store.mutateExisting(_current, next);
+      } else {
+        await store.save(next);
+      }
       _current = next;
       return true;
     } catch (_) {
@@ -2647,17 +2756,59 @@ class ActiveTurnDelivery {
   /// se retira de la outbox sin volver a tocar el transporte.
   Future<bool> forgetDeliveredFromTranscript() => _retireAfterProof();
 
-  Future<bool> _retireAfterProof() => _serializeMutation(() async {
-    if (_discarded) return true;
+  SharedReceiptReply? _liveTerminalReceiptReply;
+  int? _liveTerminalReceiptGeneration;
+
+  Future<bool> _retireAfterProof({
+    PreparedSharedPrompt? recoveredScope,
+    SharedReceiptReply? receiptReply,
+  }) => _serializeMutation(() async {
+    if (recoveredScope != null) {
+      final saved = _current.sharedPrompt;
+      final recoveredId = recoveredScope.admissionId;
+      if (saved == null ||
+          recoveredId == null ||
+          (saved.admissionId != null && saved.admissionId != recoveredId) ||
+          !mapEquals(
+            saved.admitted(recoveredId).toJson(),
+            recoveredScope.toJson(),
+          )) {
+        return false;
+      }
+    }
+    if (_current.state == PreparedTurnState.terminal) return true;
+    if (_discarded) {
+      return _current.transport != PreparedTurnTransport.sharedDesktop;
+    }
     if (!_transportStarted) return false;
     final terminal = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.terminal,
+      sharedPrompt: recoveredScope,
     );
     try {
+      if (_sharedAcceptanceNeedsSave) {
+        final store = _store;
+        if (store is TurnOutboxStore) {
+          await store.saveSharedAcceptance(_current);
+        } else {
+          await store.save(_current);
+        }
+        _sharedAcceptanceNeedsSave = false;
+      }
       // Tombstone primero: un cierre entre ambas escrituras no resucita el
       // turno como pendiente.
-      await _store.save(terminal);
+      final store = _store;
+      if (terminal.transport == PreparedTurnTransport.sharedDesktop &&
+          store is TurnOutboxStore) {
+        _sharedTerminalAlreadyCommitted = !await store.commitSharedTerminal(
+          terminal,
+          recoverMissingAdmission: recoveredScope != null,
+          receiptReply: receiptReply ?? _liveTerminalReceiptReply,
+        );
+      } else {
+        await _store.save(terminal);
+      }
     } catch (_) {
       _persistenceFailed = true;
       return false;
@@ -2666,10 +2817,12 @@ class ActiveTurnDelivery {
     _acknowledged = true;
     // Ningún callback de transporte tardío puede volver a escribir el lote.
     _discarded = true;
-    try {
-      await _store.delete(terminal);
-    } catch (_) {
-      _persistenceFailed = true;
+    if (!_sharedTerminalAlreadyCommitted) {
+      try {
+        await _store.delete(terminal);
+      } catch (_) {
+        _persistenceFailed = true;
+      }
     }
     return true;
   });
@@ -2678,7 +2831,14 @@ class ActiveTurnDelivery {
     if (_discarded) return true;
     if (_transportStarted || _acknowledged) return false;
     try {
-      await _store.delete(_current);
+      final store = _store;
+      if (_current.state == PreparedTurnState.pendingQueueAdmission &&
+          store is TurnOutboxStore) {
+        await store.deleteReturningAttachmentsToComposer(_current);
+        _discarded = true;
+      } else {
+        await store.delete(_current);
+      }
       return true;
     } catch (_) {
       _persistenceFailed = true;
@@ -2688,23 +2848,51 @@ class ActiveTurnDelivery {
 
   /// Cancela una entrega aún no enviada sin depender del borrado físico.
   /// El tombstone durable es la frontera de seguridad; delete solo compacta.
-  Future<bool> markPreparedTerminalAndDelete() => _serializeMutation(() async {
+  Future<bool> markPreparedTerminalAndDelete({
+    bool preserveComposerAttachments = false,
+  }) => _serializeMutation(() async {
     if (_discarded) return true;
     if (_transportStarted || _acknowledged) return false;
     if (_current.state == PreparedTurnState.terminal) return true;
+    final pendingStore = _store;
+    if (_current.state == PreparedTurnState.pendingQueueAdmission &&
+        pendingStore is TurnOutboxStore) {
+      try {
+        // Match the exact durable reservation. Never erase an already
+        // promoted row or a new reader's claim with a stale pending snapshot.
+        await pendingStore.deleteReturningAttachmentsToComposer(_current);
+        _discarded = true;
+        return true;
+      } catch (_) {
+        _persistenceFailed = true;
+        return false;
+      }
+    }
     final terminal = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.terminal,
     );
     try {
-      await _store.save(terminal);
+      final store = _store;
+      if ((_current.queueDashboardBase != null ||
+              _current.legacyQueueUnbound) &&
+          store is TurnOutboxStore) {
+        await store.mutateExisting(_current, terminal);
+      } else {
+        await store.save(terminal);
+      }
     } catch (_) {
       _persistenceFailed = true;
       return false;
     }
     _current = terminal;
     try {
-      await _store.delete(terminal);
+      final store = _store;
+      if (preserveComposerAttachments && store is TurnOutboxStore) {
+        await store.deleteReturningAttachmentsToComposer(terminal);
+      } else {
+        await store.delete(terminal);
+      }
     } catch (_) {
       _persistenceFailed = true;
     }
@@ -2796,52 +2984,152 @@ class ActiveTurnDelivery {
   /// nunca se reescribe una vez iniciado el transporte.
   void stageRetryBoundary(PreparedTurnRetryBoundary boundary) {
     if (_discarded || _transportStarted || _acknowledged) return;
+    // A committed Shared draft alias is routing identity, not retry evidence
+    // that the next view may recalculate from its local transcript.
+    if (_current.queueDashboardBase != null &&
+        _current.retryBoundary?.createdSessionId != null) {
+      return;
+    }
     _current = _current.copyWith(retryBoundary: boundary);
   }
 
-  /// Anota la clave durable que `session.create` devolvió para este turno.
-  /// Antes de [beginTransport] viaja con su primera escritura; si el
-  /// transporte ya empezó se persiste aparte. Un fallo de guardado solo deja
-  /// la frontera sin clave, que el retry trata como `unknown` (fail-closed).
-  Future<void> recordCreatedSession(String storedSessionId) =>
+  /// Records this turn's key from `session.create`. Before [beginTransport],
+  /// it travels with the first transport write. Returns true only if the key
+  /// is durable; a failed write leaves recovery without proof of the binding.
+  Future<bool> recordCreatedSession(String storedSessionId) =>
       _serializeMutation(() async {
         final boundary = _current.retryBoundary;
-        if (_discarded || _acknowledged || boundary == null) return;
+        if (_discarded || _acknowledged || boundary == null) return false;
         final next = boundary.withCreatedSessionId(storedSessionId);
-        if (identical(next, boundary)) return;
-        final updated = _current.copyWith(retryBoundary: next);
+        if (next.createdSessionId != storedSessionId) return false;
+        if (identical(next, boundary)) return true;
+        final updated = _current.copyWith(
+          retryBoundary: next,
+          // The alias and the return to reclaimable staging are one commit.
+          state: _current.isUnresolvedSharedDocumentCreate
+              ? PreparedTurnState.prepared
+              : null,
+        );
         if (!_transportStarted) {
           _current = updated;
-          return;
+          return false;
         }
         try {
-          await _store.save(updated);
+          final store = _store;
+          if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+            if (!_ownsNewTransport) return false;
+            await store.mutateExisting(_current, updated);
+          } else {
+            await store.save(updated);
+          }
           _current = updated;
-        } catch (_) {
-          // Sin clave persistida el 404 nunca prueba «no entregado».
-        }
-      });
-
-  Future<bool> beginTransport(PreparedTurnTransport transport) =>
-      _serializeMutation(() async {
-        if (_discarded) return false;
-        if (_transportStarted) return true;
-        final next = _current.copyWith(
-          updatedAtMs: _nowMs(),
-          transport: transport,
-          state: PreparedTurnState.submitting,
-        );
-        try {
-          await _store.save(next);
-          if (_discarded) return false;
-          _current = next;
-          _transportStarted = true;
           return true;
         } catch (_) {
-          _persistenceFailed = true;
           return false;
         }
       });
+
+  Future<bool> _reserveDocumentSessionCreate() => _serializeMutation(() async {
+    final store = _store;
+    if (_discarded ||
+        !_ownsNewTransport ||
+        !_current.isSharedDocumentStaging ||
+        _current.retryBoundary?.createdSessionId != null ||
+        store is! TurnOutboxStore) {
+      return false;
+    }
+    final next = _current.copyWith(
+      updatedAtMs: _nowMs(),
+      state: PreparedTurnState.submitting,
+    );
+    try {
+      await store.reserveDocumentCreate(_current, next);
+      _current = next;
+      return true;
+    } catch (_) {
+      _persistenceFailed = true;
+      return false;
+    }
+  });
+
+  Future<void> _releaseUndispatchedStagingClaim() =>
+      _serializeMutation(() async {
+        if (_discarded ||
+            _acknowledged ||
+            !_ownsNewTransport ||
+            !(_current.isSharedDocumentStaging ||
+                _current.isUnresolvedSharedDocumentCreate)) {
+          return;
+        }
+        final next = _current.copyWith(
+          updatedAtMs: _nowMs(),
+          state: PreparedTurnState.failedBeforeAcceptance,
+          clearSharedDocumentClaim: true,
+        );
+        try {
+          final store = _store;
+          if (store is TurnOutboxStore) {
+            await store.mutateExisting(_current, next);
+          } else {
+            await store.save(next);
+          }
+          _current = next;
+          _transportStarted = false;
+          _ownsNewTransport = false;
+        } catch (_) {
+          _persistenceFailed = true;
+        }
+      });
+
+  Future<bool> beginTransport(
+    PreparedTurnTransport transport, {
+    bool stageSharedHandoff = false,
+  }) => _serializeMutation(() async {
+    if (_discarded || _current.legacyQueueUnbound || _holdsQueueAdmission) {
+      return false;
+    }
+    if (_transportStarted) {
+      return _current.queueDashboardBase == null || _ownsNewTransport;
+    }
+    final store = _store;
+    if (stageSharedHandoff &&
+        (_current.queueDashboardBase == null ||
+            store is! TurnOutboxStore ||
+            transport != PreparedTurnTransport.desktop)) {
+      return false;
+    }
+    final random = stageSharedHandoff ? math.Random.secure() : null;
+    final next = _current.copyWith(
+      updatedAtMs: _nowMs(),
+      transport: transport,
+      state: stageSharedHandoff
+          ? PreparedTurnState.prepared
+          : PreparedTurnState.submitting,
+      // This persisted lease was originally used for document staging. Text
+      // can use the same reclaimable state without changing the outbox schema.
+      sharedDocumentClaim: random == null
+          ? null
+          : base64UrlEncode(List<int>.generate(16, (_) => random.nextInt(256))),
+      clearSharedDocumentClaim: !stageSharedHandoff,
+      clearQueuePromotionToken: true,
+    );
+    try {
+      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+        if (transport != PreparedTurnTransport.desktop) return false;
+        await store.claimSharedHead(_current, next);
+      } else {
+        await store.save(next);
+      }
+      if (_discarded) return false;
+      _current = next;
+      _transportStarted = true;
+      _ownsNewTransport = true;
+      return true;
+    } catch (_) {
+      _persistenceFailed = true;
+      return false;
+    }
+  });
 
   Future<AttachmentDraft?> beginAttachmentUpload(
     String localId, {
@@ -3009,19 +3297,94 @@ class ActiveTurnDelivery {
 
   Future<void> waitForAttachmentMutations() => _mutationTail;
 
+  Future<bool> prepareSharedSubmission(PreparedSharedPrompt scope) =>
+      _serializeMutation(() async {
+        if (_discarded ||
+            !_transportStarted ||
+            !_ownsNewTransport ||
+            _acknowledged ||
+            scope.submissionId != _current.clientTurnId) {
+          return false;
+        }
+        final next = _current.copyWith(
+          updatedAtMs: _nowMs(),
+          transport: PreparedTurnTransport.sharedDesktop,
+          state: PreparedTurnState.submitting,
+          sharedPrompt: scope,
+          clearSharedDocumentClaim: true,
+        );
+        try {
+          final store = _store;
+          if (store is TurnOutboxStore) {
+            await store.prepareSharedHandoff(_current, next);
+          } else {
+            await store.save(next);
+          }
+          if (_discarded) return false;
+          _current = next;
+          return true;
+        } catch (_) {
+          _persistenceFailed = true;
+          return false;
+        }
+      });
+
+  Future<bool> rejectUndispatchedSharedSubmission() => _serializeMutation(
+    () async {
+      if (_discarded || _acknowledged || !_current.isUnsettledSharedDelivery) {
+        return false;
+      }
+      try {
+        final store = _store;
+        if (store is TurnOutboxStore && _current.queueDashboardBase != null) {
+          _current = await store.rejectUndispatchedSharedHandoff(
+            _current,
+            updatedAtMs: _nowMs(),
+          );
+        } else {
+          final rejected = _current.copyWith(
+            updatedAtMs: _nowMs(),
+            state: PreparedTurnState.failedBeforeAcceptance,
+          );
+          if (store is TurnOutboxStore) {
+            await store.mutateExisting(_current, rejected);
+          } else {
+            await store.save(rejected);
+          }
+          _current = rejected;
+        }
+        _transportStarted = false;
+        return true;
+      } catch (_) {
+        _persistenceFailed = true;
+        return false;
+      }
+    },
+  );
+
   Future<void> markAccepted({
     PreparedRestRunReceipt? restRunReceipt,
+    PreparedSharedPrompt? sharedPrompt,
   }) => _serializeMutation(() async {
     if (_discarded || _acknowledged) return;
+    // A remount may inspect the receipt while secure storage is still pending.
+    _sharedAcceptanceNeedsSave = sharedPrompt != null;
     _acknowledged = true;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.accepted,
       restRunReceipt: restRunReceipt,
+      sharedPrompt: sharedPrompt,
     );
     _current = next;
     try {
-      await _store.save(next);
+      final store = _store;
+      if (sharedPrompt != null && store is TurnOutboxStore) {
+        await store.saveSharedAcceptance(next);
+      } else {
+        await store.save(next);
+      }
+      _sharedAcceptanceNeedsSave = false;
     } catch (_) {
       // El ACK es verdad aunque Keystore falle. La UI no debe ofrecer este lote
       // como no enviado ni volver a tocar el transporte.
@@ -3031,14 +3394,24 @@ class ActiveTurnDelivery {
 
   Future<void> markRunning() => _serializeMutation(() async {
     if (_discarded) return;
-    if (!_acknowledged || _current.state == PreparedTurnState.running) return;
-    final next = _current.copyWith(
+    if (!_acknowledged ||
+        _sharedAcceptanceNeedsSave ||
+        _current.state == PreparedTurnState.running) {
+      return;
+    }
+    final previous = _current;
+    final next = previous.copyWith(
       updatedAtMs: _nowMs(),
       state: PreparedTurnState.running,
     );
-    _current = next;
     try {
-      await _store.save(next);
+      final store = _store;
+      if (previous.isUnsettledSharedDelivery && store is TurnOutboxStore) {
+        await store.mutateExisting(previous, next);
+      } else {
+        await store.save(next);
+      }
+      _current = next;
     } catch (_) {
       _persistenceFailed = true;
     }
@@ -3064,15 +3437,24 @@ class ActiveTurnDelivery {
     if (_discarded || _acknowledged) return;
     final next = _current.copyWith(
       updatedAtMs: _nowMs(),
-      state: _current.state == PreparedTurnState.failedBeforeAcceptance
+      state:
+          _current.state == PreparedTurnState.failedBeforeAcceptance ||
+              _current.isSharedDocumentStaging
           ? PreparedTurnState.failedBeforeAcceptance
           : _transportStarted
           ? PreparedTurnState.ambiguous
           : PreparedTurnState.failedBeforeAcceptance,
     );
-    _current = next;
+    final store = _store;
     try {
-      await _store.save(next);
+      if (_current.queueDashboardBase != null && store is TurnOutboxStore) {
+        // A lost claim never writes failed/ambiguous state over the winner.
+        if (!_ownsNewTransport) return;
+        await store.mutateExisting(_current, next);
+      } else {
+        await store.save(next);
+      }
+      _current = next;
     } catch (_) {
       _persistenceFailed = true;
     }
@@ -3086,7 +3468,12 @@ class ActiveTurnDelivery {
     String? invalidateRemoteSessionId,
     AttachmentRemoteTransport? invalidateTransport,
   }) => _serializeMutation(() async {
-    if (_discarded || _acknowledged) return;
+    if (_discarded ||
+        _acknowledged ||
+        _current.isUnsettledSharedDelivery ||
+        (_current.queueDashboardBase != null && !_ownsNewTransport)) {
+      return;
+    }
     var attachmentsChanged = false;
     final remoteSessionId = invalidateRemoteSessionId?.trim() ?? '';
     final attachments = remoteSessionId.isEmpty || invalidateTransport == null
@@ -3166,6 +3553,13 @@ enum QueuedEntryKind { desktopAccepted, text, prepared }
 
 enum QueuedSteerOutcome { accepted, rejected, unconfirmed, queueRemovalFailed }
 
+bool _queueHasMissingAttachment(Iterable<AttachmentDraft> attachments) =>
+    attachments.any(
+      (attachment) =>
+          attachment.uploadState == AttachmentUploadState.error &&
+          attachment.errorKind == AttachmentErrorKind.missingFile,
+    );
+
 /// Proyección única y estable de la cola. La UI y el drenaje consumen el mismo
 /// `queueOrder`; `id` no depende de la posición visible.
 class QueuedEntryView {
@@ -3176,6 +3570,8 @@ class QueuedEntryView {
     required this.text,
     this.attachments = const [],
     this.blocked = false,
+    this.legacyUnbound = false,
+    this.pendingAdmission = false,
   });
 
   final String id;
@@ -3184,8 +3580,14 @@ class QueuedEntryView {
   final String text;
   final List<AttachmentDraft> attachments;
   final bool blocked;
+  final bool legacyUnbound;
+  final bool pendingAdmission;
+
+  bool get hasMissingAttachment => _queueHasMissingAttachment(attachments);
 
   bool get isSteerable =>
+      !legacyUnbound &&
+      !pendingAdmission &&
       text.trim().isNotEmpty &&
       attachments.isEmpty &&
       !text.trimLeft().startsWith('/');
@@ -3438,10 +3840,14 @@ class DesktopCompressionPresentation {
 /// logs, reasoning y resultados técnicos nunca llaman a este colector.
 class _AssistantNarrationProjection {
   String _content = '';
+  String completedReply = '';
 
   String get content => _content;
 
-  void reset() => _content = '';
+  void reset() {
+    _content = '';
+    completedReply = '';
+  }
 
   void appendDelta(String value) {
     if (value.isEmpty) return;
@@ -3457,7 +3863,8 @@ class _AssistantNarrationProjection {
     _content = _appendWithOverlap(_content, trimmed);
   }
 
-  void settleFinal(String? value) {
+  void settleFinal(String? value, {String? explicitReplyForPlayback}) {
+    completedReply = explicitReplyForPlayback?.trim() ?? '';
     final trimmed = value?.trim() ?? '';
     if (trimmed.isEmpty) return;
     _content = _appendWithOverlap(_content, trimmed);
@@ -4361,6 +4768,8 @@ class ActiveChat {
   int _desktopInterimSerial = 0;
   int _localTranscriptProjectionSerial = 0;
   String? _pendingDesktopInterimKey;
+  (int, String)? _restInterimRun;
+  final Set<String> _restInterimSegments = {};
   final _AssistantNarrationProjection _assistantNarration =
       _AssistantNarrationProjection();
   int _desktopSessionEpoch = 0;
@@ -4894,6 +5303,7 @@ class ActiveChat {
   /// Inicio del turno visible (equivalente a turnStartedAt en Desktop).
   DateTime? get desktopTurnStartedAt => _desktopTurnStartedAt;
   bool get hasDesktopTransport => _desktopGateway != null;
+  bool get mayUseSharedDashboard => _desktopGateway is TuiGatewayClient;
   bool get hasDesktopRuntime => _desktopRuntimeSessionId != null;
   bool get resumeReconciliationInFlight =>
       _resumeReconcileReservations > 0 || _resumeReconcileFlight != null;
@@ -6536,6 +6946,8 @@ class ActiveChat {
       _subagentPublicEligibleKeys.clear();
       _subagentControlAuthority.clear();
       _pendingSubagentInterrupts.clear();
+      final runId = currentRunId;
+      if (runId != null) _publishRestSubagents(_restSubagentScope(runId));
     }
     return token;
   }
@@ -7233,6 +7645,13 @@ class ActiveChat {
   Future<void> _queuedRestoreTail = Future<void>.value();
   int? _reusableQueueStopGeneration;
   String? _blockedPreparedTurnId;
+  ({
+    QueuedPreparedTurn head,
+    bool Function() scopeIsCurrent,
+    int attempt,
+    Timer? timer,
+  })?
+  _queuedOwnerProbeRetry;
   Timer? _queuedRetryTimer;
   Timer? _queuedTextRetryTimer;
   final Map<String, int> _queuedRetryAttempts = {};
@@ -7281,6 +7700,10 @@ class ActiveChat {
 
   /// Olvida el estado de reintento de una entrada que ya avanzó o desapareció.
   void _clearQueuedRetryState(String id) {
+    if (_queuedOwnerProbeRetry?.head.turn.clientTurnId == id) {
+      _queuedOwnerProbeRetry?.timer?.cancel();
+      _queuedOwnerProbeRetry = null;
+    }
     _queuedRetryAttempts.remove(id);
     _queuedRetriesExhausted.remove(id);
   }
@@ -7328,6 +7751,8 @@ class ActiveChat {
             item.turn.activeAttachments,
           ),
           blocked: _blockedPreparedTurnId == item.turn.clientTurnId,
+          legacyUnbound: item.turn.legacyQueueUnbound,
+          pendingAdmission: item.delivery._holdsQueueAdmission,
         ),
       ),
     ]..sort((left, right) => left.queueOrder.compareTo(right.queueOrder));
@@ -7534,6 +7959,7 @@ class ActiveChat {
   bool _runTerminal = false;
   int? _pendingAuthoritativeTerminalEpoch;
   String? _pendingAuthoritativeTerminalOutput;
+  String? _pendingAuthoritativeTerminalPlaybackReply;
   bool _releaseRequested = false;
   List<Map<String, dynamic>>? _rewindRollbackMessages;
   ChatPipelineState? _rewindRollbackState;
@@ -7563,6 +7989,17 @@ class ActiveChat {
       disconnectedSince: disconnectedSince,
     );
     _transportStatusListenable.value = _transportStatus;
+    if (state == ChatTransportState.connected) {
+      if (_sharedReplyRestoreStore case final store?) {
+        _restoreSharedReceiptReplies(store);
+      }
+    }
+    if (state == ChatTransportState.connected &&
+        !isStreaming &&
+        hasUnconfirmedSharedDelivery) {
+      _resetSharedReceiptPollBudget();
+      unawaited(_recoverSavedSharedAdmissions());
+    }
   }
 
   /// El transcript puede seguir siendo legible por REST aunque el Dashboard no
@@ -7895,6 +8332,17 @@ class ActiveChat {
   /// cancela la suscripción SIN cancelar el stream del agente.
   Stream<ActiveChatEvent> get changes => _changes.stream;
 
+  final _replyLifecycle = ValueNotifier<({int epoch, ActiveChatEvent event})?>(
+    null,
+  );
+
+  /// Unlike [changes], publishes reply boundaries synchronously with their
+  /// turn identity, before a listener can observe a successor's live state.
+  ValueListenable<({int epoch, ActiveChatEvent event})?> get replyLifecycle =>
+      _replyLifecycle;
+
+  bool isCurrentReplyTurn(int epoch) => !_disposed && _turnEpoch == epoch;
+
   @visibleForTesting
   void debugEmitMessagesHydrated() => _emit(ActiveChatEvent.messagesHydrated);
 
@@ -8032,6 +8480,51 @@ class ActiveChat {
   /// transitorio y haría que el chat pareciese desaparecer.
   String get serverSessionId =>
       _desktopStoredSessionId ?? _serverSessionOverride ?? sessionId;
+
+  ({String sessionId, String profile})? activityHistoryScope(Session route) {
+    final profile = _sessionProfileOwner;
+    if (_disposed ||
+        _desktopStoredSessionKnownMissing ||
+        profile == null ||
+        route.id != sessionId) {
+      return null;
+    }
+    final stored = _desktopStoredSessionId;
+    final createdHere = stored != null && stored == _createdDraftSessionId;
+    // A preference-derived owner can route live chat, but does not identify a
+    // history target. Require the route's owner or this chat's create binding.
+    if (route.profile != profile && !(route.profile == null && createdHere)) {
+      return null;
+    }
+    if (stored != null) return (sessionId: stored, profile: profile);
+    if (route.isUnpersistedMobileDraft || serverSessionId != route.id) {
+      return null;
+    }
+    return (sessionId: route.id, profile: profile);
+  }
+
+  /// Capture the exact scope for one open view; never take a cursor from one
+  /// transport to another or use a history read to attach a runtime.
+  Future<SessionActivityHistoryPage> Function(String? cursor)
+  activityHistoryReader(Session route, bool Function() isOpen) {
+    final scope = activityHistoryScope(route);
+    final desktop = _desktopGateway;
+    bool current() => isOpen() && activityHistoryScope(route) == scope;
+    return (cursor) async {
+      if (scope == null || desktop is! TuiGatewayClient || !current()) {
+        return SessionActivityHistoryPage.unavailable;
+      }
+      // Independent Dashboard auth is required even if this chat streams live
+      // via REST. The history RPC checks the exact profile and session.
+      final page = await desktop.readSessionActivityHistory(
+        sessionId: scope.sessionId,
+        profile: scope.profile,
+        cursor: cursor,
+        stillCurrent: current,
+      );
+      return current() ? page : SessionActivityHistoryPage.unavailable;
+    };
+  }
 
   /// Reads the same persisted session snapshot used by Session Details.
   ///
@@ -8191,6 +8684,24 @@ class ActiveChat {
       state == ChatPipelineState.executing ||
       state == ChatPipelineState.streaming;
 
+  final _activityEndedAtTurnEpoch = ValueNotifier<int?>(null);
+
+  Listenable get turnActivityProofListenable => _activityEndedAtTurnEpoch;
+
+  bool get hasConfirmedTurnActivityEnd =>
+      _activityEndedAtTurnEpoch.value == _turnEpoch;
+
+  /// Exact execution proof can stop Activity before transcript and delivery
+  /// recovery have finished. This must not change the dispatch fence.
+  bool get isTurnActivityLive => isStreaming && !hasConfirmedTurnActivityEnd;
+
+  void _recordTurnActivityEnded(int turnEpoch) {
+    if (!_canRecoverTurn(turnEpoch)) {
+      return;
+    }
+    _activityEndedAtTurnEpoch.value = turnEpoch;
+  }
+
   /// Estado "enviando" derivado (para deshabilitar el composer, mostrar spinner).
   bool get sending =>
       state != ChatPipelineState.idle &&
@@ -8199,7 +8710,7 @@ class ActiveChat {
       state != ChatPipelineState.cancelled;
 
   bool get awaitingDurableTurnRecovery =>
-      _restSubmissionBlocked ||
+      deliveryBlocksDispatch ||
       (state == ChatPipelineState.failed &&
           _messages.isNotEmpty &&
           _messages.first['role'] == 'assistant_error' &&
@@ -8207,10 +8718,224 @@ class ActiveChat {
 
   bool _deliveryUnresolved = false;
   bool _restRunPending = false;
+  int? _restRunActivityGapEpoch;
+
+  /// The current live REST turn is missing part of its event sequence.
+  bool get restRunActivityGap => _restRunActivityGapEpoch == _turnEpoch;
   final Set<String> _unresolvedRestReceipts = {};
   final Map<String, Future<PreparedTurn>> _restReceiptRecoveries = {};
   bool get _restSubmissionBlocked =>
       _deliveryUnresolved || _unresolvedRestReceipts.isNotEmpty;
+
+  /// Composer admission remains local while transport admission is fenced.
+  bool get deliveryBlocksDispatch =>
+      _restSubmissionBlocked || _unresolvedSharedAdmissions.isNotEmpty;
+
+  final _unresolvedSharedAdmissions = <String, ActiveTurnDelivery>{};
+  StreamSubscription<String>? _declinedSharedHandoffs;
+  final _sharedReceiptRecoveries = <String, Future<PreparedTurn>>{};
+  final _sharedReceiptPolls = <String, Timer>{};
+  final _sharedReceiptPollAttempts = <String, int>{};
+
+  static const _sharedDeliveryWarning =
+      'Delivery unconfirmed. Follow-ups stay on this device.';
+  static const _sharedCreationWarning =
+      'Shared Gateway session creation is unconfirmed. Follow-ups stay on this device.';
+
+  static bool isSharedDeliveryWarning(Map<String, dynamic> message) =>
+      message['role'] == 'assistant_error' &&
+      (message['content'] == _sharedDeliveryWarning ||
+          message['content'] == _sharedCreationWarning);
+
+  bool _hasSharedStatusLookup(ActiveTurnDelivery delivery) =>
+      delivery.current.sharedPrompt != null;
+
+  /// Binds a rendered warning to its original outbox entry without exposing
+  /// internal transcript identifiers through the public message projection.
+  Future<void> Function()? sharedWarningStatusAction(Map<String, dynamic> row) {
+    if (!isSharedDeliveryWarning(row)) return null;
+    for (final entry in _publicMessageByInternalIdentity.entries) {
+      if (!identical(entry.value, row)) continue;
+      final clientTurnId = entry.key['_clientTurnId'];
+      if (clientTurnId is! String || clientTurnId.isEmpty) return null;
+      final candidates = _unresolvedSharedAdmissions.values.where(
+        (delivery) => delivery.current.clientTurnId == clientTurnId,
+      );
+      if (candidates.length != 1) return null;
+      final delivery = candidates.single;
+      if (!_hasSharedStatusLookup(delivery)) return null;
+      return () async {
+        if (!identical(
+          _unresolvedSharedAdmissions[delivery.current.storageId],
+          delivery,
+        )) {
+          return;
+        }
+        await _recoverSavedSharedAdmission(delivery);
+      };
+    }
+    return null;
+  }
+
+  bool get canCheckUnconfirmedSharedDelivery =>
+      _unresolvedSharedAdmissions.values.any(_hasSharedStatusLookup);
+
+  bool _checkingUnconfirmedSharedDelivery = false;
+  final _inconclusiveSharedStatusChecks = <ActiveTurnDelivery>{};
+
+  bool get checkingUnconfirmedSharedDelivery =>
+      _checkingUnconfirmedSharedDelivery;
+  bool get sharedStatusCheckInconclusive => _inconclusiveSharedStatusChecks.any(
+    (delivery) => identical(
+      _unresolvedSharedAdmissions[delivery.current.storageId],
+      delivery,
+    ),
+  );
+
+  Future<void> checkUnconfirmedSharedDelivery() async {
+    if (_disposed || _checkingUnconfirmedSharedDelivery) return;
+    final pending = _unresolvedSharedAdmissions.values
+        .where(_hasSharedStatusLookup)
+        .toList(growable: false);
+    if (pending.isEmpty) return;
+    _checkingUnconfirmedSharedDelivery = true;
+    _inconclusiveSharedStatusChecks.clear();
+    _emit(ActiveChatEvent.queueChanged);
+    try {
+      await Future.wait(pending.map(_recoverSavedSharedAdmission));
+    } finally {
+      _checkingUnconfirmedSharedDelivery = false;
+      if (!_disposed) {
+        _inconclusiveSharedStatusChecks.addAll(
+          pending.where(
+            (delivery) => identical(
+              _unresolvedSharedAdmissions[delivery.current.storageId],
+              delivery,
+            ),
+          ),
+        );
+        _emit(ActiveChatEvent.queueChanged);
+      }
+    }
+  }
+
+  bool get hasUnconfirmedSharedDelivery =>
+      _unresolvedSharedAdmissions.isNotEmpty;
+
+  bool get showSharedDeliveryUnconfirmed =>
+      _unresolvedSharedAdmissions.values.any(
+        (delivery) =>
+            !identical(_activeTurnDelivery, delivery) ||
+            !isStreaming ||
+            !delivery.hasDurableSharedAcceptance,
+      );
+
+  bool get usesSharedQueueForComposer {
+    final gateway = _desktopGateway;
+    return gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority;
+  }
+
+  /// Apply legacy picker rules only when the owner is known to be legacy.
+  /// When negotiation fails, keep the selection editable and let send preflight
+  /// verify the route and the entire batch before it can enter the outbox.
+  Future<bool> shouldApplyLegacyDocumentPickerRules() async {
+    final gateway = _desktopGateway;
+    if (gateway is! TuiGatewayClient) return true;
+    try {
+      await gateway.connect().timeout(_desktopRecoveryAttemptTimeout);
+      return !_disposed &&
+          gateway.isConnected &&
+          !gateway.usesSharedSessionAuthority;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool get hasSharedQueueBacklog => _preparedTurnOwners.values.any(
+    (owner) => owner.delivery.current.queueDashboardBase != null,
+  );
+
+  bool _bypassesSharedQueue(ActiveTurnDelivery? delivery) =>
+      hasSharedQueueBacklog &&
+      (delivery == null ||
+          !identical(_preparedTurnQueue.firstOrNull?.delivery, delivery));
+
+  bool get sharedAttachmentsUnsupported {
+    final gateway = _desktopGateway;
+    return hasUnconfirmedSharedDelivery ||
+        hasSharedQueueBacklog ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
+  }
+
+  Future<AttachmentBatchRoute?> prepareAttachmentBatch(
+    List<AttachmentDraft> attachments,
+  ) async {
+    if (attachments.isEmpty || _disposed) return null;
+    final gateway = _desktopGateway;
+    final session = serverSessionId;
+    if (gateway is! TuiGatewayClient) {
+      return sharedAttachmentsUnsupported
+          ? null
+          : AttachmentBatchRoute._(
+              chat: this,
+              attachments: attachments,
+              ownerCurrent: () => !sharedAttachmentsUnsupported,
+            );
+    }
+    try {
+      await gateway.connect().timeout(_desktopRecoveryAttemptTimeout);
+      final shared = gateway.usesSharedSessionAuthority;
+      final base = shared ? gateway.sharedDashboardBase : null;
+      final ownerGuard = shared
+          ? gateway.captureSharedDocumentDispatchGuard(null)
+          : gateway.captureLegacyAttachmentOwner();
+      if (ownerGuard == null ||
+          (shared &&
+              (base == null ||
+                  !await gateway.canSubmitSharedDocuments().timeout(
+                    _desktopRecoveryAttemptTimeout,
+                  ))) ||
+          _disposed ||
+          session != serverSessionId ||
+          !ownerGuard() ||
+          (!shared && sharedAttachmentsUnsupported)) {
+        return null;
+      }
+      return AttachmentBatchRoute._(
+        chat: this,
+        attachments: attachments,
+        dashboardBase: base,
+        profileId: shared
+            ? gateway.sharedProfileForSession(
+                _desktopRuntimeSessionId ?? session,
+              )
+            : null,
+        ownerCurrent: () =>
+            ownerGuard() && (shared || !sharedAttachmentsUnsupported),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  int? _preparingSharedHandoffEpoch;
+  int? _sharedPromptWireAttemptEpoch;
+
+  bool _isSharedPromptPreWire(int epoch) =>
+      _preparingSharedHandoffEpoch == epoch &&
+      _sharedPromptWireAttemptEpoch != epoch;
+
+  bool get _canBindExistingSharedText =>
+      _desktopStoredSessionId != null ||
+      (!sessionId.startsWith('mob-') && !_desktopStoredSessionKnownMissing);
+
+  bool get cannotSendUnsavedVoice {
+    final gateway = _desktopGateway;
+    return deliveryBlocksDispatch ||
+        hasSharedQueueBacklog ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority);
+  }
+
   int? _rejectedSubmissionEpoch;
 
   /// Texto del último mensaje del asistente (index 0 si es assistant).
@@ -8252,6 +8977,38 @@ class ActiveChat {
   /// A diferencia de [assistantContent], conserva intermedios ya sellados y no
   /// deriva nada de trace/tools/logs. No modifica el transcript ni su render.
   String get assistantNarrationContent => _assistantNarration.content;
+
+  /// Explicit public final answer for completed-reply playback. Unlike the
+  /// visible or streaming projections, this never contains provisional text
+  /// or commentary. An empty/filtered terminal provides no playable answer.
+  String get completedAssistantReplyForPlayback =>
+      _assistantNarration.completedReply;
+
+  /// Pairs the explicit public terminal with the exact published row that
+  /// received it. Hydrated or rewritten rows cannot inherit this evidence.
+  ({Map<String, dynamic> row, String text})? completedAssistantReplyRow(
+    int epoch,
+  ) {
+    final gate = _terminalCommitGate;
+    final reply = gate.completedReply;
+    if (!isCurrentReplyTurn(epoch) ||
+        gate.epoch != epoch ||
+        !gate.donePublished ||
+        reply == null) {
+      return null;
+    }
+    final rows = messages;
+    final row = _publicMessageByInternalIdentity[reply.row];
+    if (row == null ||
+        !rows.any((candidate) => identical(candidate, row)) ||
+        row['role'] != 'assistant' ||
+        row['_pipeline'] == true ||
+        row['_cancelled'] == true ||
+        row['_stopped'] == true) {
+      return null;
+    }
+    return (row: row, text: reply.text);
+  }
 
   /// Último comentario assistant público del turno vivo (`message.interim`).
   ///
@@ -8346,6 +9103,13 @@ class ActiveChat {
         break;
       default:
         break;
+    }
+    if (!_disposed &&
+        (e == ActiveChatEvent.started ||
+            e == ActiveChatEvent.done ||
+            e == ActiveChatEvent.error ||
+            e == ActiveChatEvent.cancelled)) {
+      _replyLifecycle.value = (epoch: _turnEpoch, event: e);
     }
     _onEvent?.call(e);
     if (!_changes.isClosed) _changes.add(e);
@@ -12795,11 +13559,18 @@ class ActiveChat {
     bool? allowTransportFallbackOverride,
     Future<void> Function(String storedSessionId)? beforeDesktopPromptSubmit,
   }) {
-    if (_restSubmissionBlocked || _restRunPending) {
+    if (deliveryBlocksDispatch ||
+        _restRunPending ||
+        delivery?._holdsQueueAdmission == true ||
+        _bypassesSharedQueue(delivery)) {
+      return Future<bool>.value(false);
+    }
+    if (delivery != null && delivery.current.isUnsettledSharedDelivery) {
+      registerSharedRecovery(delivery.current, delivery._store);
       return Future<bool>.value(false);
     }
     if (delivery != null && delivery.current.isUnsettledRestDelivery) {
-      if (_ownsRestOutboxTurn(delivery.current)) {
+      if (_ownsOutboxTurn(delivery.current)) {
         _fenceColdRestTurn(delivery.current);
       }
       return Future<bool>.value(false);
@@ -13087,7 +13858,11 @@ class ActiveChat {
           'sending anyway (a later Stop stays fail-closed)',
         );
       }
-      if (_restSubmissionBlocked || _restRunPending) return false;
+      if (deliveryBlocksDispatch ||
+          _restRunPending ||
+          _bypassesSharedQueue(delivery)) {
+        return false;
+      }
       if (desktopCompressionInFlight) {
         throw const TuiGatewayRpcError(
           'prompt.submit',
@@ -13131,6 +13906,17 @@ class ActiveChat {
       _storedSessionProfile = sessionProfile;
       _expireInteractivePromptsForRuntime(_desktopRuntimeSessionId);
       _activeTurnDelivery = delivery;
+      final prepared = delivery?.current;
+      if (prepared != null &&
+          prepared.queued &&
+          prepared.queueDashboardBase != null &&
+          (prepared.activeAttachments.isNotEmpty ||
+              (_canBindExistingSharedText &&
+                  delivery?._store is TurnOutboxStore))) {
+        // A reclaimed row can already be marked Desktop before connect().
+        // Publish it as pre-wire before any listener can react to started.
+        _preparingSharedHandoffEpoch = turnEpoch;
+      }
       lastPrompt = stripBotMentionNote(fullText);
       _lastModel = model;
       _turnProfile = sessionProfile;
@@ -13199,26 +13985,31 @@ class ActiveChat {
     _settlePipelinePlaceholders();
     // Un rewind ya dejó la misma fila user en su slot. Los envíos normales sí
     // crean una fila optimista nueva.
-    if (reusedOptimisticUserRow == null) {
-      _messages.insert(0, {
-        'role': 'user',
-        'content': fullText,
-        '_optimistic': true,
-        if (transcriptOperation != null)
-          '_localOperationId': transcriptOperation.operationId,
-      });
-    }
+    final optimisticUserRow = reusedOptimisticUserRow == null
+        ? <String, dynamic>{
+            'role': 'user',
+            'content': fullText,
+            '_optimistic': true,
+            if (transcriptOperation != null)
+              '_localOperationId': transcriptOperation.operationId,
+          }
+        : null;
+    if (optimisticUserRow != null) _messages.insert(0, optimisticUserRow);
     // Burbuja placeholder del asistente con el estado del pipeline.
-    _messages.insert(0, {
+    final optimisticPipeline = <String, dynamic>{
       'role': 'assistant',
       'content': '',
       '_pipeline': true,
       if (transcriptOperation != null)
         '_localOperationId': transcriptOperation.operationId,
-    });
+    };
+    _insertLiveAssistantProjection(optimisticPipeline);
     _emit(ActiveChatEvent.started);
     if (rewriteReservation != null) {
       rewriteReservation.transcriptRevision = _transcriptRevision;
+    }
+    if (_isSharedPromptPreWire(turnEpoch) && !_canRecoverTurn(turnEpoch)) {
+      return _finishTurnDelivery(delivery, false, turnEpoch);
     }
 
     if (!mobileBridgeEnabled &&
@@ -13295,7 +14086,62 @@ class ActiveChat {
       truncateBeforeRowId: truncateBeforeRowId,
       beforeDesktopPromptSubmit: beforeDesktopPromptSubmit,
     );
+    if (!accepted &&
+        delivery?._retrySharedTextBeforeWire == true &&
+        _canRecoverTurn(turnEpoch)) {
+      // The prepared row still owns this prompt. Do not leave an extra user
+      // turn (and context) behind on each transport retry.
+      _messages.removeWhere(
+        (row) =>
+            identical(row, optimisticUserRow) ||
+            identical(row, optimisticPipeline),
+      );
+      _activityWatchdogTimer?.cancel();
+      _activityWatchdogTimer = null;
+      _turnSubmittedAtMs = null;
+      _runTerminal = true;
+      _usingDesktopGateway = false;
+      traceActive = false;
+      state = ChatPipelineState.idle;
+      _emit(ActiveChatEvent.queueChanged);
+      return false;
+    }
     return _finishTurnDelivery(delivery, accepted, turnEpoch);
+  }
+
+  int? _sharedTerminalProofEpoch;
+
+  void _retainSharedDelivery(ActiveTurnDelivery delivery) {
+    final id = delivery.current.storageId;
+    if (_unresolvedSharedAdmissions.containsKey(id)) return;
+    _unresolvedSharedAdmissions[id] = delivery;
+    _emit(ActiveChatEvent.queueChanged);
+  }
+
+  Future<void> _settleLiveSharedTerminal(ActiveTurnDelivery delivery) async {
+    _retainSharedDelivery(delivery);
+    final key = delivery.current.storageId;
+    if (delivery._sharedAcceptanceNeedsSave ||
+        !await delivery._retireAfterProof()) {
+      // A visible reply can outlive a failed local ACK or terminal write.
+      // Retry through the exact saved admission instead of leaving recovery
+      // to the next foreground event or a manual tap.
+      if (identical(_unresolvedSharedAdmissions[key], delivery) &&
+          _hasSharedStatusLookup(delivery)) {
+        _scheduleSharedReceiptPoll(key, delivery);
+      }
+      return;
+    }
+    final scope = delivery.current.sharedPrompt;
+    final gateway = _desktopGateway;
+    if (scope != null &&
+        gateway is TuiGatewayClient &&
+        gateway.sharedReplyAuthorityGeneration ==
+            delivery._liveTerminalReceiptGeneration &&
+        delivery._liveTerminalReceiptReply != null) {
+      _rememberSharedReceiptReply(scope, delivery._liveTerminalReceiptReply!);
+    }
+    _releaseSharedDeliveryFence(key, delivery);
   }
 
   Future<bool> _finishTurnDelivery(
@@ -13304,6 +14150,28 @@ class ActiveChat {
     int turnEpoch,
   ) async {
     if (delivery == null || _turnEpoch != turnEpoch) return accepted;
+    if (delivery.current.transport == PreparedTurnTransport.sharedDesktop &&
+        (delivery.current.isUnsettledSharedDelivery || delivery.acknowledged)) {
+      if (accepted) {
+        if (_sharedTerminalProofEpoch == turnEpoch) {
+          if (delivery.current.state != PreparedTurnState.terminal) {
+            await _settleLiveSharedTerminal(delivery);
+          }
+        } else if (delivery._sharedAcceptanceNeedsSave || _runTerminal) {
+          _retainSharedDelivery(delivery);
+        } else {
+          await delivery.markRunning();
+        }
+      } else {
+        await delivery.markUnaccepted();
+        _retainSharedDelivery(delivery);
+        if (delivery.current.isUnsettledSharedDelivery &&
+            _hasSharedStatusLookup(delivery)) {
+          _scheduleSharedReceiptPoll(delivery.current.storageId, delivery);
+        }
+      }
+      return accepted;
+    }
     if (accepted) {
       await delivery.markAccepted();
       if (!_deliveryUnresolved &&
@@ -13328,20 +14196,32 @@ class ActiveChat {
     if (_deliveryUnresolved) return;
     final delivery = _activeTurnDelivery;
     if (delivery == null || !delivery.acknowledged) return;
+    if (delivery.current.isUnsettledSharedDelivery) {
+      if (_sharedTerminalProofEpoch == _turnEpoch) {
+        unawaited(_settleLiveSharedTerminal(delivery));
+      } else {
+        _retainSharedDelivery(delivery);
+      }
+      return;
+    }
     _activeTurnDelivery = null;
     unawaited(delivery.markTerminalAndDelete());
   }
 
   Future<bool> _beginTurnTransport(
     int turnEpoch,
-    PreparedTurnTransport transport,
-  ) async {
+    PreparedTurnTransport transport, {
+    bool stageSharedHandoff = false,
+  }) async {
     if (_conversationDeleted || _turnEpoch != turnEpoch || _runTerminal) {
       return false;
     }
     final delivery = _activeTurnDelivery;
     if (delivery == null) return true;
-    final ready = await delivery.beginTransport(transport);
+    final ready = await delivery.beginTransport(
+      transport,
+      stageSharedHandoff: stageSharedHandoff,
+    );
     if (_conversationDeleted || _turnEpoch != turnEpoch || _runTerminal) {
       return false;
     }
@@ -15950,7 +16830,9 @@ class ActiveChat {
   Future<AmbiguousRetryEvidence> resolveAmbiguousRetryFromTranscript(
     PreparedTurn turn,
   ) async {
-    if (_disposed ||
+    if (turn.isUnsettledSharedDelivery ||
+        deliveryBlocksDispatch ||
+        _disposed ||
         isStreaming ||
         turn.state != PreparedTurnState.ambiguous ||
         _activeTurnDelivery?.acknowledged == true) {
@@ -16004,7 +16886,12 @@ class ActiveChat {
   /// transcript vacío), fila posterior a la creación y mismo perfil. Ante
   /// cualquier duda devuelve false; nunca reenvía nada.
   Future<bool> composerTurnDeliveredPerTranscript(PreparedTurn turn) async {
-    if (turn.isUnsettledRestDelivery) return false;
+    if (turn.legacyQueueUnbound ||
+        turn.isUnsettledRestDelivery ||
+        turn.isUnsettledSharedDelivery ||
+        hasUnconfirmedSharedDelivery) {
+      return false;
+    }
     _composerDeliverySettleThrottledUntilMs = null;
     bool eligible() =>
         !_disposed &&
@@ -16115,10 +17002,24 @@ class ActiveChat {
     TurnOutboxPersistence store, {
     bool Function()? stillCurrent,
   }) async {
+    if (!(stillCurrent?.call() ?? true)) return turn;
+    final sharedDelivery = registerSharedRecovery(turn, store);
+    if (turn.legacyQueueUnbound && !turn.isUnsettledRestDelivery) return turn;
+    if (turn.queueDashboardBase != null &&
+        turn.isUnsettledLegacyDesktopDelivery) {
+      return turn;
+    }
+    if (sharedDelivery != null) {
+      final resolved = await _recoverSavedSharedAdmission(sharedDelivery);
+      if (turn.isUnsettledSharedDelivery ||
+          _unresolvedSharedAdmissions.containsKey(turn.storageId)) {
+        return resolved;
+      }
+    }
     if (turn.isUnsettledRestDelivery) {
       if (_disposed ||
           !(stillCurrent?.call() ?? true) ||
-          !_ownsRestOutboxTurn(turn)) {
+          !_ownsOutboxTurn(turn)) {
         return turn;
       }
       final key = turn.storageId;
@@ -16320,10 +17221,11 @@ class ActiveChat {
     required List<Map<String, dynamic>> history,
     required String legacyModel,
     required DesktopSessionCreateConfig config,
+    String? createdSessionId,
   }) async {
     if (gateway is HermesDesktopSessionLifecycleGateway) {
       final lifecycle = gateway as HermesDesktopSessionLifecycleGateway;
-      final durableId = _desktopStoredSessionId;
+      final durableId = _desktopStoredSessionId ?? createdSessionId;
       final createsNewMobileSession =
           durableId == null &&
           (sessionId.startsWith('mob-') || _desktopStoredSessionKnownMissing);
@@ -16341,7 +17243,6 @@ class ActiveChat {
           exactDurableId,
           profile: profile,
         );
-        _desktopStoredSessionKnownMissing = false;
         return snapshot is DesktopSessionBinding
             ? snapshot
             : DesktopSessionBinding.fromSnapshot(snapshot);
@@ -16363,7 +17264,6 @@ class ActiveChat {
           model: config.model?.modelId ?? legacyModel,
         );
       }
-      _desktopStoredSessionKnownMissing = false;
       return snapshot is DesktopSessionBinding
           ? snapshot
           : DesktopSessionBinding.fromSnapshot(snapshot);
@@ -16409,6 +17309,46 @@ class ActiveChat {
     int? attemptedSessionEpoch;
     int? attemptedBindEpoch;
     var boundOrAvailabilityResumedForSubmit = false;
+    final activeDelivery = _activeTurnDelivery;
+    final attachmentsForRuntime =
+        activeDelivery?.current.activeAttachments ??
+        nativeAttachments
+            .where((item) => item.uploadState != AttachmentUploadState.removed)
+            .toList(growable: false);
+    TuiGatewayClient? sharedDocumentGateway;
+    bool Function()? documentRouteGuard;
+    var canReleaseDocumentClaim = true;
+    final existingSharedText =
+        gateway is TuiGatewayClient &&
+        activeDelivery?.current.queueDashboardBase != null &&
+        attachmentsForRuntime.isEmpty &&
+        _canBindExistingSharedText;
+    final stagedSharedText =
+        existingSharedText && activeDelivery?._store is TurnOutboxStore;
+    final textRouteGeneration = _queueGeneration;
+    final textSession = serverSessionId;
+    var textWireAttempted = false;
+    bool retrySharedTextBeforeWire() {
+      if (!stagedSharedText ||
+          textWireAttempted ||
+          !_canRecoverTurn(turnEpoch) ||
+          _conversationDeleted ||
+          _queueAdmissionFrozen ||
+          _queueDrainSuspended ||
+          queueParked ||
+          textRouteGeneration != _queueGeneration ||
+          textSession != serverSessionId ||
+          !identical(_desktopGateway, gateway) ||
+          !identical(_activeTurnDelivery, activeDelivery)) {
+        return false;
+      }
+      activeDelivery!
+        .._retrySharedTextBeforeWire = true
+        .._sharedTextRetrySocketGeneration =
+            gateway.sharedReplyAuthorityGeneration;
+      return true;
+    }
+
     ({
       String connectionId,
       String profile,
@@ -16428,19 +17368,259 @@ class ActiveChat {
       _listenToDesktopGateway(gateway);
       await gateway.connect();
       if (_turnEpoch != turnEpoch || _runTerminal) return false;
+      final queuedBase = activeDelivery?.current.queueDashboardBase;
+      final expectedAttachmentRoute = activeDelivery?._attachmentRoute;
+      if (expectedAttachmentRoute?.isCurrent == false) {
+        _failRun(
+          'The attachment owner changed. Review the draft and try again.',
+        );
+        return false;
+      }
+      if (queuedBase != null &&
+          (gateway is! TuiGatewayClient ||
+              !gateway.usesSharedSessionAuthority ||
+              gateway.sharedDashboardBase != queuedBase)) {
+        _failRun(
+          'This message is queued for a different Dashboard connection.',
+        );
+        return false;
+      }
+      // Older unscoped queue rows may have been saved after Shared validation
+      // but before this binding existed. Never stage their bytes under legacy
+      // rules without revalidating the complete batch.
+      if (queued &&
+          queuedBase == null &&
+          expectedAttachmentRoute == null &&
+          gateway is TuiGatewayClient &&
+          !gateway.usesSharedSessionAuthority &&
+          attachmentsForRuntime.isNotEmpty) {
+        final legacyOwner = gateway.captureLegacyAttachmentOwner();
+        if (!await AttachmentUploader.validateBatch(attachmentsForRuntime) ||
+            !legacyOwner() ||
+            !_canRecoverTurn(turnEpoch)) {
+          if (_canRecoverTurn(turnEpoch)) {
+            _failRun(
+              'This queued attachment batch is not valid for this connection.',
+            );
+          }
+          return false;
+        }
+      }
+      if (gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          (_activeTurnDelivery == null ||
+              truncateBeforeUserOrdinal != null ||
+              truncateBeforeRowId != null ||
+              voicePlaybackInterrupted)) {
+        _failRun(
+          'This action cannot be saved for Shared Gateway delivery. Use the chat composer.',
+        );
+        return false;
+      }
+      if (gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          attachmentsForRuntime.isNotEmpty) {
+        if (!queued || queuedBase == null) {
+          _failRun(
+            'This attachment batch cannot be sent through Shared Gateway.',
+          );
+          return false;
+        }
+        sharedDocumentGateway = gateway;
+        _preparingSharedHandoffEpoch = turnEpoch;
+        final socketGuard = gateway.captureSharedDocumentDispatchGuard(null);
+        final queueGeneration = _queueGeneration;
+        bool canUseRoute() =>
+            socketGuard?.call() == true &&
+            expectedAttachmentRoute?.isCurrent != false &&
+            _canRecoverTurn(turnEpoch) &&
+            !_conversationDeleted &&
+            !_queueAdmissionFrozen &&
+            activeDelivery?.discarded == false &&
+            identical(_activeTurnDelivery, activeDelivery) &&
+            identical(_desktopGateway, gateway) &&
+            _queueGeneration == queueGeneration &&
+            gateway.sharedDashboardBase == queuedBase;
+        documentRouteGuard = canUseRoute;
+        if (!await gateway.canSubmitSharedDocuments().timeout(
+              _desktopRecoveryAttemptTimeout,
+            ) ||
+            !canUseRoute()) {
+          throw const TuiGatewayRpcError(
+            'file.attach',
+            'Shared Gateway attachment staging is unavailable',
+          );
+        }
+        for (final item in attachmentsForRuntime) {
+          if (item.localPath.isEmpty || !await File(item.localPath).exists()) {
+            _failRun('Could not read a local attachment.');
+            return false;
+          }
+        }
+        if (!_canRecoverTurn(turnEpoch)) return false;
+        if (_desktopRuntimeSessionId == null &&
+            _desktopStoredSessionId == null &&
+            activeDelivery?.current.retryBoundary?.createdSessionId == null &&
+            (sessionId.startsWith('mob-') ||
+                _desktopStoredSessionKnownMissing)) {
+          activeDelivery?.stageRetryBoundary(
+            const PreparedTurnRetryBoundary.knownMissing(),
+          );
+        }
+      }
+      final initialRuntime = _desktopRuntimeSessionId;
+      final initialSharedSocket = gateway is TuiGatewayClient
+          ? gateway.sharedReplyAuthorityGeneration
+          : null;
+      final deferExistingSharedTextClaim =
+          existingSharedText &&
+          gateway.usesSharedSessionAuthority &&
+          (initialRuntime == null ||
+              gateway.sharedProfileForSession(initialRuntime) == null);
+      // Resume only binds an existing session. Keep that text head prepared
+      // until a current binding returns, so a second reader never sees a
+      // possible prompt submission while the bind is still in flight.
+      // Staging can be reclaimed before any prompt write. A reader that loses
+      // its attempt cannot reserve a create or hand the prompt to the socket.
+      if (queuedBase != null &&
+          !deferExistingSharedTextClaim &&
+          !await _beginTurnTransport(
+            turnEpoch,
+            PreparedTurnTransport.desktop,
+            stageSharedHandoff:
+                sharedDocumentGateway != null || stagedSharedText,
+          )) {
+        return false;
+      }
+      if (stagedSharedText &&
+          !deferExistingSharedTextClaim &&
+          gateway.sharedReplyAuthorityGeneration != initialSharedSocket) {
+        retrySharedTextBeforeWire();
+        return false;
+      }
+      if (documentRouteGuard?.call() == false) {
+        if (_canRecoverTurn(turnEpoch)) {
+          _failRun(
+            'Shared Gateway changed before the attachments could be sent.',
+          );
+        }
+        return false;
+      }
       var runtimeId = _desktopRuntimeSessionId;
-      if (runtimeId == null) {
+      // Roster-bound viewer reattach adopts a runtime for display, but does
+      // not install the Shared submission route on the replacement socket.
+      // Use the normal exact-session binding before sending a queued turn.
+      final needsSharedQueueBinding =
+          queuedBase != null &&
+          gateway is TuiGatewayClient &&
+          gateway.usesSharedSessionAuthority &&
+          runtimeId != null &&
+          gateway.sharedProfileForSession(runtimeId) == null;
+      if (runtimeId == null || needsSharedQueueBinding) {
+        final firstCreatedId = sharedDocumentGateway == null
+            ? null
+            : activeDelivery?.current.retryBoundary?.createdSessionId;
         final draftSource = serverSessionId;
         final draftSessionEpoch = _desktopSessionEpoch;
         final draftBindEpoch = _desktopBindEpoch;
         final draftWasUnbound = _desktopStoredSessionId == null;
-        final binding = await _bindDesktopSessionForFirstSubmit(
-          gateway,
-          profile: profile,
-          history: history,
-          legacyModel: model,
-          config: sessionConfig,
-        );
+        final routeGuard = documentRouteGuard;
+        final sharedTextGateway =
+            sharedDocumentGateway == null &&
+                gateway is TuiGatewayClient &&
+                gateway.usesSharedSessionAuthority
+            ? gateway
+            : null;
+        final sharedTextSocket =
+            sharedTextGateway?.sharedReplyAuthorityGeneration;
+        final bindingQueueGeneration = _queueGeneration;
+        final bindingProfile = sessionProfile;
+        bool sharedTextRouteIsCurrent() =>
+            sharedTextGateway == null ||
+            (_canRecoverTurn(turnEpoch) &&
+                !_conversationDeleted &&
+                !_queueAdmissionFrozen &&
+                activeDelivery?.discarded == false &&
+                identical(_activeTurnDelivery, activeDelivery) &&
+                identical(_desktopGateway, sharedTextGateway) &&
+                _queueGeneration == bindingQueueGeneration &&
+                _desktopSessionEpoch == draftSessionEpoch &&
+                _desktopBindEpoch == draftBindEpoch &&
+                serverSessionId == draftSource &&
+                sessionProfile == bindingProfile);
+        bool sharedTextBindingIsCurrent() =>
+            sharedTextRouteIsCurrent() &&
+            (sharedTextGateway == null ||
+                (sharedTextSocket != null &&
+                    sharedTextGateway.sharedReplyAuthorityGeneration ==
+                        sharedTextSocket));
+        final mustCreateDocumentSession =
+            sharedDocumentGateway != null &&
+            draftWasUnbound &&
+            firstCreatedId == null &&
+            (sessionId.startsWith('mob-') || _desktopStoredSessionKnownMissing);
+        if (mustCreateDocumentSession) {
+          // Persist the exact attempt before the non-idempotent create. A lost
+          // response cannot be recovered by creating another session.
+          if (activeDelivery == null ||
+              !await activeDelivery._reserveDocumentSessionCreate()) {
+            throw StateError('Could not reserve the Shared Gateway session');
+          }
+          if (routeGuard?.call() != true ||
+              draftSessionEpoch != _desktopSessionEpoch ||
+              draftBindEpoch != _desktopBindEpoch) {
+            return false;
+          }
+          canReleaseDocumentClaim = false;
+        }
+        Future<DesktopSessionBinding> bind() =>
+            _bindDesktopSessionForFirstSubmit(
+              gateway,
+              profile: profile,
+              history: history,
+              legacyModel: model,
+              config: sessionConfig,
+              createdSessionId: firstCreatedId,
+            );
+        final DesktopSessionBinding binding;
+        try {
+          binding = routeGuard == null
+              ? await bind()
+              : await TuiGatewayClient.withCompressionAuthorization(
+                  routeGuard,
+                  bind,
+                );
+        } on TuiGatewayRpcError catch (error) {
+          if (!sharedTextRouteIsCurrent()) return false;
+          if (error.origin == CompressionFailureOrigin.localPreflight) {
+            canReleaseDocumentClaim = true;
+          }
+          rethrow;
+        }
+        // A completed resume binds the socket, not a superseded local turn.
+        if (!sharedTextBindingIsCurrent()) {
+          if (sharedTextGateway?.sharedReplyAuthorityGeneration !=
+              sharedTextSocket) {
+            retrySharedTextBeforeWire();
+          }
+          return false;
+        }
+        if (deferExistingSharedTextClaim) {
+          if (!await _beginTurnTransport(
+            turnEpoch,
+            PreparedTurnTransport.desktop,
+            stageSharedHandoff: stagedSharedText,
+          )) {
+            return false;
+          }
+          if (!sharedTextBindingIsCurrent()) {
+            if (sharedTextGateway?.sharedReplyAuthorityGeneration !=
+                sharedTextSocket) {
+              retrySharedTextBeforeWire();
+            }
+            return false;
+          }
+        }
         runtimeId = binding.runtimeSessionId;
         if (binding.created &&
             _canRecoverTurn(turnEpoch) &&
@@ -16465,10 +17645,21 @@ class ActiveChat {
           // A5: la clave creada tiene que sobrevivir a process death ANTES de
           // prompt.submit; sin ella un 404 del id provisional no prueba nada.
           final createdKey = binding.storedSessionId;
-          final creatingDelivery = _activeTurnDelivery;
+          final creatingDelivery = sharedDocumentGateway != null
+              ? activeDelivery
+              : _activeTurnDelivery;
           if (createdKey.isNotEmpty && creatingDelivery != null) {
-            await creatingDelivery.recordCreatedSession(createdKey);
+            final recorded = await creatingDelivery.recordCreatedSession(
+              createdKey,
+            );
+            if (sharedDocumentGateway != null) {
+              if (!recorded) {
+                throw StateError('Could not save the Shared Gateway session');
+              }
+              canReleaseDocumentClaim = true;
+            }
           }
+          if (!sharedTextBindingIsCurrent()) return false;
           _stagedFirstSubmitConfig = const DesktopSessionCreateConfig();
           if (_activeTurnTranscriptBoundaryEpoch == turnEpoch &&
               _activeTurnTranscriptBoundaryIdentity == null &&
@@ -16485,6 +17676,12 @@ class ActiveChat {
               _activeTurnTranscriptBoundarySessionId = binding.storedSessionId;
             }
           }
+        }
+        if (sharedDocumentGateway != null &&
+            (!_canRecoverTurn(turnEpoch) ||
+                draftSessionEpoch != _desktopSessionEpoch ||
+                draftBindEpoch != _desktopBindEpoch)) {
+          return false;
         }
         _desktopStoredSessionId = binding.storedSessionId;
         _desktopStoredSessionKnownMissing = false;
@@ -16524,37 +17721,108 @@ class ActiveChat {
         );
       }
       captureRuntimeAttempt(runtimeId);
-      _usingDesktopGateway = true;
+      _usingDesktopGateway = sharedDocumentGateway == null;
       currentRunId = null;
       state = ChatPipelineState.waiting;
       await _onForegroundKeepAlive?.call();
       _emit(ActiveChatEvent.connected);
-      _armActivityWatchdog();
+      if (sharedDocumentGateway == null) _armActivityWatchdog();
       final annotatedText = desktopText ?? fullText;
       final mentionAnnotation = botMentionNote(annotatedText);
       var promptText = stripBotMentionNote(annotatedText);
       final attachedImagePaths = <String>[];
       final legacyFileRefs = <String>[];
       final delivery = _activeTurnDelivery;
-      final attachmentsForRuntime =
-          delivery?.current.activeAttachments ??
-          nativeAttachments
-              .where(
-                (item) => item.uploadState != AttachmentUploadState.removed,
-              )
-              .toList(growable: false);
+      bool Function()? sharedDocumentGuard;
+      final sharedImages = <Map<String, String>>[];
       if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
         // Queue admission can commit before a user row exists. A missing row
         // cannot authorize a retry or release a successor after process death.
-        delivery?.stageRetryBoundary(const PreparedTurnRetryBoundary.unknown());
-        if (attachmentsForRuntime.isNotEmpty) {
-          throw const TuiGatewayRpcError(
-            'file.attach',
-            'Shared Gateway attachments are not supported by this client',
+        // Keep the verified session.create binding for provisional-route
+        // recovery. Shared settlement never uses this as transcript evidence.
+        if (delivery?.current.retryBoundary?.createdSessionId == null) {
+          delivery?.stageRetryBoundary(
+            const PreparedTurnRetryBoundary.unknown(),
           );
         }
       }
-      if (attachmentsForRuntime.isNotEmpty) {
+      final documentGateway = sharedDocumentGateway;
+      if (documentGateway != null) {
+        final boundRuntime = runtimeId;
+        final bindEpoch = _desktopBindEpoch;
+        final sessionEpoch = _desktopSessionEpoch;
+        final socketGuard = documentGateway.captureSharedDocumentDispatchGuard(
+          boundRuntime,
+        );
+        final queuedProfile = activeDelivery?.current.queueProfileId;
+        bool canStageOrSubmit() =>
+            documentRouteGuard?.call() == true &&
+            socketGuard?.call() == true &&
+            (queuedProfile == null ||
+                documentGateway.sharedProfileForSession(boundRuntime) ==
+                    queuedProfile) &&
+            _desktopRuntimeSessionId == boundRuntime &&
+            _desktopBindEpoch == bindEpoch &&
+            _desktopSessionEpoch == sessionEpoch;
+        sharedDocumentGuard = canStageOrSubmit;
+        const stagingError = TuiGatewayRpcError(
+          'file.attach',
+          'Could not attach the complete batch to this chat.',
+        );
+        final refs = <String>[];
+        final batch = <(AttachmentDraft, String?)>[];
+        for (final attachment in attachmentsForRuntime) {
+          if (!canStageOrSubmit()) throw stagingError;
+          try {
+            batch.add((
+              attachment,
+              await AttachmentUploader.readNativeImageMime(
+                File(attachment.localPath),
+              ),
+            ));
+          } catch (_) {
+            throw stagingError;
+          }
+        }
+        if (batch.where((item) => item.$2 != null).length >
+            AttachmentUploader.maxNativeImages) {
+          throw stagingError;
+        }
+        for (final (attachment, mime) in batch) {
+          if (!canStageOrSubmit()) throw stagingError;
+          if (mime != null) {
+            sharedImages.add(
+              await documentGateway.stageSharedImage(
+                boundRuntime,
+                attachment,
+                mime: mime,
+                canDispatch: canStageOrSubmit,
+              ),
+            );
+            continue;
+          }
+          final result = await documentGateway.attachSharedDocument(
+            boundRuntime,
+            attachment,
+            canDispatch: canStageOrSubmit,
+          );
+          final ref = result.refText;
+          if (!canStageOrSubmit() ||
+              ref == null ||
+              !ref.startsWith('@file:') ||
+              ref.length <= 6 ||
+              ref.contains(RegExp(r'[\r\n\x00]'))) {
+            throw stagingError;
+          }
+          refs.add(ref);
+        }
+        // These references belong only to this wire attempt, not to the draft.
+        if (refs.isNotEmpty) {
+          promptText = '$promptText\n\n${refs.join('\n')}'.trim();
+        }
+        _usingDesktopGateway = true;
+        _armActivityWatchdog();
+      } else if (attachmentsForRuntime.isNotEmpty) {
         final String attachmentRuntimeId = runtimeId;
         final HermesDesktopAttachmentGateway? attachmentGateway =
             gateway is HermesDesktopAttachmentGateway
@@ -16970,24 +18238,78 @@ class ActiveChat {
             if (ack.state == DesktopTurnState.terminal) {
               await _completeRun();
             }
-          } else if (queued && gateway is HermesDesktopQueuedPromptGateway) {
-            Future<void> send() => (gateway as HermesDesktopQueuedPromptGateway)
-                .submitQueuedPrompt(targetRuntimeId, promptText);
-            if (gateway is TuiGatewayClient && delivery != null) {
-              await TuiGatewayClient.withSharedSubmissionIdentity(
-                delivery.current.clientTurnId,
-                send,
-              );
-            } else {
-              await send();
-            }
           } else {
-            Future<void> send() =>
-                gateway.submitPrompt(targetRuntimeId, promptText);
+            Future<void> send() => sharedImages.isNotEmpty
+                ? sharedDocumentGateway!.submitSharedAttachmentPrompt(
+                    targetRuntimeId,
+                    promptText,
+                    sharedImages,
+                  )
+                : queued && gateway is HermesDesktopQueuedPromptGateway
+                ? (gateway as HermesDesktopQueuedPromptGateway)
+                      .submitQueuedPrompt(targetRuntimeId, promptText)
+                : gateway.submitPrompt(targetRuntimeId, promptText);
             if (gateway is TuiGatewayClient && delivery != null) {
+              final documentGuard = sharedDocumentGuard;
+              final bindEpoch = _desktopBindEpoch;
+              final sessionEpoch = _desktopSessionEpoch;
+              final queueGeneration = _queueGeneration;
+              final socketGeneration = gateway.sharedReplyAuthorityGeneration;
               await TuiGatewayClient.withSharedSubmissionIdentity(
                 delivery.current.clientTurnId,
-                send,
+                documentGuard == null
+                    ? send
+                    : () => TuiGatewayClient.withCompressionAuthorization(
+                        documentGuard,
+                        send,
+                      ),
+                beforeSubmit: (scope) async {
+                  if (documentGuard?.call() == false ||
+                      !await delivery.prepareSharedSubmission(scope)) {
+                    return false;
+                  }
+                  _retainSharedDelivery(delivery);
+                  return true;
+                },
+                // The socket checks this synchronously after the secure await,
+                // with no yield before its write. Stop does not prove anything
+                // once the frame might have crossed the socket.
+                canDispatch: () =>
+                    documentGuard?.call() != false &&
+                    _canRecoverTurn(turnEpoch) &&
+                    !_conversationDeleted &&
+                    !_queueAdmissionFrozen &&
+                    !delivery.discarded &&
+                    identical(_activeTurnDelivery, delivery) &&
+                    identical(_desktopGateway, gateway) &&
+                    _desktopRuntimeSessionId == targetRuntimeId &&
+                    _desktopBindEpoch == bindEpoch &&
+                    _desktopSessionEpoch == sessionEpoch &&
+                    _queueGeneration == queueGeneration,
+                onWireAttempt: documentGuard == null && !stagedSharedText
+                    ? null
+                    : () {
+                        textWireAttempted = true;
+                        _sharedPromptWireAttemptEpoch = turnEpoch;
+                      },
+                onNotDispatched: () async {
+                  if (!await delivery.rejectUndispatchedSharedSubmission()) {
+                    return;
+                  }
+                  final key = delivery.current.storageId;
+                  if (identical(_unresolvedSharedAdmissions[key], delivery)) {
+                    _unresolvedSharedAdmissions.remove(key);
+                    if (!_disposed) _emit(ActiveChatEvent.queueChanged);
+                  }
+                  if (gateway.sharedReplyAuthorityGeneration !=
+                      socketGeneration) {
+                    retrySharedTextBeforeWire();
+                  }
+                },
+                onAdmission: (scope) async {
+                  await delivery.markAccepted(sharedPrompt: scope);
+                  if (!_disposed) _emit(ActiveChatEvent.queueChanged);
+                },
               );
             } else {
               await send();
@@ -17080,6 +18402,14 @@ class ActiveChat {
       }
       if (_turnEpoch != turnEpoch || _runTerminal) return false;
       if (promptRecoverySuperseded) return false;
+      if (stagedSharedText &&
+          !textWireAttempted &&
+          (activeDelivery!._retrySharedTextBeforeWire ||
+              (!activeDelivery.current.isUnsettledSharedDelivery &&
+                  _isTransientSharedReadFailure(error))) &&
+          retrySharedTextBeforeWire()) {
+        return false;
+      }
       final failedRuntimeId = attemptedRuntimeId;
       final failureSessionEpoch = attemptedSessionEpoch;
       final failureBindEpoch = attemptedBindEpoch;
@@ -17185,8 +18515,17 @@ class ActiveChat {
       } else {
         debugPrint('[active-chat] Desktop turn failed (${error.runtimeType})');
       }
+      final unresolvedDocumentCreate =
+          !canReleaseDocumentClaim &&
+          activeDelivery?.current.isUnresolvedSharedDocumentCreate == true;
       final rejectedBeforeAcceptance =
-          activeChatPromptWasRejectedBeforeAcceptance(error);
+          !unresolvedDocumentCreate &&
+          (activeChatPromptWasRejectedBeforeAcceptance(error) ||
+              (sharedDocumentGateway != null &&
+                  activeDelivery?.current.isUnsettledSharedDelivery != true));
+      if (unresolvedDocumentCreate) {
+        _retainSharedDelivery(activeDelivery!);
+      }
       if (idempotentSubmission && !rejectedBeforeAcceptance) {
         // Anunciada pero incompatible (method-not-found, eco/payload inválido o
         // timeout): se invalida durante esta generación. No hay fallback porque
@@ -17195,7 +18534,9 @@ class ActiveChat {
       }
       if (rejectedBeforeAcceptance) {
         _rejectedSubmissionEpoch = turnEpoch;
-        await _activeTurnDelivery?.markRejectedBeforeAcceptance();
+        if (sharedDocumentGateway == null) {
+          await _activeTurnDelivery?.markRejectedBeforeAcceptance();
+        }
       }
       if (!failureStillCurrent()) return false;
       final ownershipConflict =
@@ -17218,7 +18559,11 @@ class ActiveChat {
       _retireDesktopRuntime();
       // Solo degradamos antes de entregar el prompt. Después podría estar
       // ejecutándose pese a un timeout de respuesta y repetirlo sería peor.
-      if (!submissionAttempted && sessionConfig.allowTransportFallback) {
+      if (!submissionAttempted &&
+          sharedDocumentGateway == null &&
+          activeDelivery?.current.queueDashboardBase == null &&
+          activeDelivery?._attachmentRoute?.isCurrent != false &&
+          sessionConfig.allowTransportFallback) {
         return fallback();
       } else {
         if (submissionAttempted &&
@@ -17234,12 +18579,28 @@ class ActiveChat {
           return false;
         }
         _failRun(
-          activeChatPromptFailureUiMessage(
-            error,
-            languageCode: _desktopLanguageCode,
-          ),
+          unresolvedDocumentCreate
+              ? _sharedCreationWarning
+              : sharedDocumentGateway != null &&
+                    error is TuiGatewayRpcError &&
+                    error.method == 'file.attach'
+              ? 'Could not attach the complete batch. Your message is still queued.'
+              : activeChatPromptFailureUiMessage(
+                  error,
+                  languageCode: _desktopLanguageCode,
+                ),
         );
         return false;
+      }
+    } finally {
+      if ((sharedDocumentGateway != null && canReleaseDocumentClaim) ||
+          (stagedSharedText && !textWireAttempted)) {
+        await activeDelivery?._releaseUndispatchedStagingClaim();
+      }
+      if (sharedDocumentGateway != null || stagedSharedText) {
+        if (_preparingSharedHandoffEpoch == turnEpoch) {
+          _preparingSharedHandoffEpoch = null;
+        }
       }
     }
   }
@@ -17249,7 +18610,10 @@ class ActiveChat {
       _onDesktopEvent,
       onError: (Object error, StackTrace stackTrace) {
         final interruptedActiveTurn =
-            _usingDesktopGateway && isStreaming && !_runTerminal;
+            _usingDesktopGateway &&
+            isStreaming &&
+            !_runTerminal &&
+            !_isSharedPromptPreWire(_turnEpoch);
         final clientSubmittedTurn = _clientSubmittedCurrentTurn;
         final malformedTransport =
             error is TuiGatewayRpcError &&
@@ -17265,6 +18629,11 @@ class ActiveChat {
         final disconnectedRuntimeId = _desktopRuntimeSessionId;
         _expireInteractivePromptsForRuntime(disconnectedRuntimeId);
         _usingDesktopGateway = false;
+        final staleApproval = pendingApproval;
+        if (staleApproval?['prompt_id'] != null) {
+          _cancelApprovalNotification(staleApproval!, terminal: false);
+          pendingApproval = null;
+        }
         _retireDesktopRuntime(reason: _RuntimeRetirement.transportLoss);
         if (viewerRecoveryClosed) _closeViewerRecovery(gateway);
         if (interruptedActiveTurn && clientSubmittedTurn) {
@@ -17418,6 +18787,7 @@ class ActiveChat {
             ? snapshot.resolvedTurnStartedAt
             : null;
         _usingDesktopGateway = true;
+        _wakeExhaustedQueueOwnerProbeAfterReconnect(gateway);
         _emit(ActiveChatEvent.sessionInfo);
         return;
       } catch (error) {
@@ -17429,6 +18799,10 @@ class ActiveChat {
           // durable and the next submit resumes it. Settle instead of leaving
           // "Reconnecting…" forever, and keep recovery open for a later loss.
           _publishTransportState(ChatTransportState.connected);
+          // A valid roster without this runtime proves connectivity, not a
+          // session owner. Wake the preclaim read, which still has to prove
+          // the saved owner of the durable session before claiming the head.
+          _wakeExhaustedQueueOwnerProbeAfterReconnect(gateway);
           return;
         }
         _publishTransportState(
@@ -17597,6 +18971,7 @@ class ActiveChat {
 
     _pendingAuthoritativeTerminalEpoch = null;
     _pendingAuthoritativeTerminalOutput = null;
+    _pendingAuthoritativeTerminalPlaybackReply = null;
     _terminalWarning = null;
     _terminalWarningEpoch = null;
     final nextEpoch = ++_turnEpoch;
@@ -17902,6 +19277,9 @@ class ActiveChat {
             case DesktopTurnState.terminal:
               if (!_canRecoverTurn(turnEpoch)) return;
               // Exact terminal status does not adopt a runtime or replay cut.
+              if (status.clientTurnId == delivery.current.clientTurnId) {
+                _recordTurnActivityEnded(turnEpoch);
+              }
               debugPrint('[active-chat] converged kind=terminal');
               await _completeRun();
               return;
@@ -17959,11 +19337,14 @@ class ActiveChat {
     Object originalError,
   ) async {
     final invalidated = _turnEpochInvalidated.future;
-    for (
-      var attempt = 0;
-      attempt < 8 && _canRecoverTurn(turnEpoch);
-      attempt++
-    ) {
+    final profile = _storedSessionProfile;
+    bool sameScope() =>
+        _canRecoverTurn(turnEpoch) &&
+        identical(gateway, _desktopGateway) &&
+        _storedSessionProfile == profile &&
+        (_desktopStoredSessionId ?? serverSessionId) == sessionId &&
+        _activeTurnDelivery?.current.clientTurnId == submissionId;
+    for (var attempt = 0; attempt < 8 && sameScope(); attempt++) {
       final delay = _atLeastGatewayBackoff(
         gateway,
         _desktopRecoveryDelayForAttempt(attempt),
@@ -17972,19 +19353,69 @@ class ActiveChat {
           !await _waitForDesktopRecoveryDelay(delay, invalidated)) {
         return;
       }
+      if (!sameScope()) return;
       try {
         final receipt = await _desktopRecoveryOperationBeforeDeadline(
           gateway.readSharedPromptReceipt(sessionId, submissionId),
           invalidated,
         );
-        if (!_canRecoverTurn(turnEpoch)) return;
+        if (!sameScope()) return;
         if (receipt == null || receipt.status == 'unknown') break;
-        if (receipt.status != 'terminal') continue;
+        if (receipt.authorityGeneration !=
+            gateway.sharedReplyAuthorityGeneration) {
+          continue;
+        }
+        if (receipt.status != 'terminal') {
+          if (_desktopRuntimeSessionId == null) {
+            final bindEpoch = _desktopBindEpoch;
+            final sessionEpoch = _desktopSessionEpoch;
+            bool canAttach() =>
+                sameScope() &&
+                _desktopRuntimeSessionId == null &&
+                _desktopBindEpoch == bindEpoch &&
+                _desktopSessionEpoch == sessionEpoch;
+            final snapshot = await _desktopRecoveryOperationBeforeDeadline(
+              gateway.resumeSharedPromptForRecovery(
+                sessionId,
+                submissionId,
+                profile: profile,
+                stillCurrent: canAttach,
+              ),
+              invalidated,
+            );
+            if (!canAttach()) continue;
+            if (snapshot == null ||
+                snapshot.created ||
+                !snapshot.identityAliasesConsistent ||
+                !snapshot.storedSessionIdentityExplicit ||
+                snapshot.storedSessionId != sessionId ||
+                snapshot.runtimeSessionId != sessionId) {
+              continue;
+            }
+            _desktopStoredSessionId = sessionId;
+            _adoptDesktopRuntime(sessionId, info: snapshot.info);
+            _usingDesktopGateway = true;
+            state = ChatPipelineState.waiting;
+            _publishDashboardAuthRequired(false);
+            _publishTransportState(ChatTransportState.connected);
+            _restorePendingApproval(snapshot);
+            _armActivityWatchdog();
+            _emit(ActiveChatEvent.waiting);
+          }
+          continue;
+        }
+        _recordTurnActivityEnded(turnEpoch);
+        _sharedTerminalProofEpoch = turnEpoch;
         if (receipt.outcome == 'completed') {
           // Receipt settlement is not proof of which transcript rows we saw.
           // Use only the structured result stored on this admission.
-          if (receipt.output == null) break;
-          await _completeRun(finalOutput: receipt.output);
+          final delivery = _activeTurnDelivery;
+          if (delivery != null) {
+            delivery._liveTerminalReceiptReply = receipt.reply;
+            delivery._liveTerminalReceiptGeneration =
+                receipt.authorityGeneration;
+          }
+          await _completeRun(finalOutput: receipt.reply?.text);
         } else {
           _failRun('Hermes settled this turn without completing it.');
         }
@@ -17996,7 +19427,7 @@ class ActiveChat {
         }
       }
     }
-    if (_canRecoverTurn(turnEpoch)) {
+    if (sameScope() && _desktopRuntimeSessionId == null) {
       debugPrint(activeChatDesktopRecoveryDiagnostic(originalError));
       _reportUnresolvedDelivery();
     }
@@ -18619,6 +20050,544 @@ class ActiveChat {
     });
   }
 
+  final _sharedReceiptRows =
+      <
+        String,
+        ({
+          TuiGatewayClient gateway,
+          int generation,
+          PreparedSharedPrompt scope,
+          Map<String, dynamic> row,
+        })
+      >{};
+
+  void _rememberSharedReceiptReply(
+    PreparedSharedPrompt scope,
+    SharedReceiptReply reply, {
+    TranscriptPrivacyCheckpoint? privacy,
+  }) {
+    final gateway = _desktopGateway;
+    final generation = gateway is TuiGatewayClient
+        ? gateway.sharedReplyAuthorityGeneration
+        : null;
+    final id = scope.admissionId;
+    if (_disposed ||
+        _conversationDeleted ||
+        id == null ||
+        gateway is! TuiGatewayClient ||
+        generation == null ||
+        gateway.sharedDashboardBase != scope.dashboardBase ||
+        serverSessionId != scope.sessionId ||
+        Session.profileOwner(sessionProfile) !=
+            Session.profileOwner(scope.profileSelector)) {
+      return;
+    }
+    final content = finalizedPublicAssistantText(reply.text);
+    if (content.trim().isEmpty) return;
+    final row = Map<String, dynamic>.unmodifiable({
+      'role': 'assistant',
+      'content': content,
+      'row_id': ?reply.assistantRowId,
+      '_receiptOnly': true,
+    });
+    if (privacy != null &&
+        ((reply.assistantRowId == null && privacy.suppressedWindow) ||
+            TranscriptPrivacyGraph(
+              privacy.facts,
+            ).excludes(TranscriptPrivacyObservation.fromRaw(row)))) {
+      return;
+    }
+    _sharedReceiptRows[id] = (
+      gateway: gateway,
+      generation: generation,
+      scope: scope,
+      row: row,
+    );
+  }
+
+  // Receipt-only rows never enter the authoritative transcript, composer,
+  // cached preview, or execution lifecycle.
+  List<Map<String, dynamic>> renderSharedReceiptReplies(
+    List<Map<String, dynamic>> transcript, {
+    required bool savedPreview,
+  }) {
+    if (_sharedReceiptRows.isEmpty || _disposed || _conversationDeleted) {
+      return transcript;
+    }
+    final recovered = <Map<String, dynamic>>[];
+    for (final receipt in _sharedReceiptRows.values.toList().reversed) {
+      final (:gateway, :generation, :scope, :row) = receipt;
+      if (!identical(_desktopGateway, gateway) ||
+          gateway.sharedReplyAuthorityGeneration != generation ||
+          gateway.sharedDashboardBase != scope.dashboardBase ||
+          serverSessionId != scope.sessionId ||
+          Session.profileOwner(sessionProfile) !=
+              Session.profileOwner(scope.profileSelector) ||
+          (!savedPreview &&
+              _messages.any(
+                (message) =>
+                    message['_sharedReceiptSubmission'] == scope.submissionId,
+              ))) {
+        continue;
+      }
+      final anchor = _transcriptMessageIdentity(row);
+      if (anchor == null && _transcriptPublication.hasSuppressedWindow) {
+        continue;
+      }
+      if (anchor != null &&
+          transcript.any(
+            (message) =>
+                transcriptIdentityAliasesShareExactCoordinate(message, anchor),
+          )) {
+        continue;
+      }
+      if (!_transcriptPublication.graph.excludes(
+        TranscriptPrivacyObservation.fromRaw(row),
+      )) {
+        recovered.add(row);
+      }
+    }
+    if (recovered.isEmpty) return transcript;
+    // Do not displace the current live assistant at index zero.
+    final position = isStreaming && !savedPreview
+        ? math.min(2, transcript.length)
+        : 0;
+    return [
+      ...transcript.take(position),
+      ...recovered,
+      ...transcript.skip(position),
+    ];
+  }
+
+  TurnOutboxStore? _sharedReplyRestoreStore;
+  Future<void>? _sharedReplyRestoreFlight;
+
+  void _restoreSharedReceiptReplies(TurnOutboxStore store) {
+    _sharedReplyRestoreStore = store;
+    final gateway = _desktopGateway;
+    if (gateway is! TuiGatewayClient || _sharedReplyRestoreFlight != null) {
+      return;
+    }
+    final base = gateway.sharedDashboardBase;
+    if (base == null) return;
+    final storedId = serverSessionId;
+    final profile = Session.profileOwner(sessionProfile);
+    bool stillCurrent() =>
+        !_disposed &&
+        !_conversationDeleted &&
+        identical(_desktopGateway, gateway) &&
+        serverSessionId == storedId &&
+        Session.profileOwner(sessionProfile) == profile;
+    _sharedReplyRestoreFlight = () async {
+      try {
+        final replies = await store.loadSharedReceiptReplies(
+          connectionId: connection.id,
+          profile: profile,
+          sessionId: storedId,
+          dashboardBase: base,
+        );
+        if (!stillCurrent() || replies.isEmpty) return;
+        final privacy = (await LocalTranscriptStore.loadSnapshot(
+          connection.id,
+          storedId,
+          profile: profile,
+        )).privacyCheckpoint;
+        if (!stillCurrent()) return;
+        // Check at most the newest cached replies on a mount. Full history
+        // still comes from Hermes, and a missing witness never opens a chat.
+        for (final entry in replies.take(8).toList().reversed) {
+          int? ownerGeneration;
+          try {
+            ownerGeneration = await gateway.verifySharedReplyOwner(entry.scope);
+          } catch (_) {
+            // A removed or foreign receipt does not unlock other cached text.
+          }
+          if (!stillCurrent()) return;
+          if (ownerGeneration == null ||
+              ownerGeneration != gateway.sharedReplyAuthorityGeneration) {
+            continue;
+          }
+          _rememberSharedReceiptReply(
+            entry.scope,
+            entry.reply,
+            privacy: privacy,
+          );
+          _emit(ActiveChatEvent.queueChanged);
+        }
+      } catch (_) {
+        // An unreadable store or unverified route is not authority to display.
+      }
+    }().whenComplete(() => _sharedReplyRestoreFlight = null);
+  }
+
+  Future<List<PreparedTurn>> loadPreparedTurnsForRecovery(
+    TurnOutboxStore store, {
+    required String profile,
+    required bool provisional,
+  }) async {
+    final capturedBackend = _desktopGateway;
+    final routeRecords = await store.loadAllForChat(
+      connection.id,
+      sessionId,
+      profile: profile,
+      storedSessionId: serverSessionId,
+      storedDashboardBase: capturedBackend is TuiGatewayClient
+          ? capturedBackend.sharedDashboardBase
+          : null,
+    );
+    if (_disposed ||
+        !provisional ||
+        Session.profileOwner(profile) != Session.profileOwner(sessionProfile) ||
+        sessionId != logicalSessionId ||
+        !sessionId.startsWith('mob-') ||
+        serverSessionId != sessionId ||
+        _desktopRuntimeSessionId != null ||
+        _serverSessionOverride != null ||
+        capturedBackend is! TuiGatewayClient ||
+        !identical(capturedBackend, _desktopGateway)) {
+      _restoreSharedReceiptReplies(store);
+      return routeRecords;
+    }
+    final dashboardBase = capturedBackend.sharedDashboardBase;
+    if (dashboardBase == null) return routeRecords;
+    final bindings = await store.loadSharedDraftBindings(
+      connectionId: connection.id,
+      profile: profile,
+      draftId: sessionId,
+      dashboardBase: dashboardBase,
+    );
+    if (_disposed ||
+        _conversationDeleted ||
+        !identical(capturedBackend, _desktopGateway) ||
+        serverSessionId != sessionId ||
+        _desktopRuntimeSessionId != null) {
+      return routeRecords;
+    }
+    for (final turn in routeRecords) {
+      final stagedAlias = turn.retryBoundary?.createdSessionId;
+      if (turn.isSharedDocumentStaging &&
+          turn.sessionId == sessionId &&
+          _ownsOutboxTurn(turn) &&
+          turn.queueDashboardBase == dashboardBase &&
+          stagedAlias != null &&
+          stagedAlias != sessionId) {
+        bindings.add(stagedAlias);
+      }
+      final scope = turn.sharedPrompt;
+      if (turn.isUnsettledSharedDelivery &&
+          turn.sessionId == sessionId &&
+          _ownsOutboxTurn(turn) &&
+          scope != null &&
+          scope.sessionId != sessionId &&
+          scope.submissionId == turn.clientTurnId &&
+          scope.dashboardBase == capturedBackend.sharedDashboardBase &&
+          Session.profileOwner(scope.profileSelector) ==
+              Session.profileOwner(profile) &&
+          turn.retryBoundary?.createdSessionId == scope.sessionId) {
+        bindings.add(scope.sessionId);
+      }
+    }
+    if (bindings.length != 1) return routeRecords;
+    final binding = bindings.single;
+    if (!bindKnownStoredSession(binding, authoritative: true)) {
+      return routeRecords;
+    }
+    _createdDraftSessionId ??= binding;
+    _restoreSharedReceiptReplies(store);
+    final owner = _deliveryLifecycle;
+    if (owner != null) {
+      LocalConversationCleanupFence.authorizeCreatedSession(owner, binding);
+    }
+    return store.loadAllForChat(
+      connection.id,
+      sessionId,
+      profile: profile,
+      storedSessionId: binding,
+      storedDashboardBase: dashboardBase,
+    );
+  }
+
+  ActiveTurnDelivery? registerSharedRecovery(
+    PreparedTurn turn,
+    TurnOutboxPersistence store,
+  ) {
+    if (_disposed ||
+        !_ownsOutboxTurn(turn) ||
+        !(turn.isUnsettledSharedDelivery ||
+            (turn.isUnsettledLegacyDesktopDelivery &&
+                _desktopGateway is TuiGatewayClient))) {
+      return null;
+    }
+    if (store is TurnOutboxStore &&
+        turn.queued &&
+        turn.queueDashboardBase != null &&
+        turn.sharedPrompt != null &&
+        turn.sharedPrompt?.admissionId == null) {
+      _declinedSharedHandoffs ??= TurnOutboxStore.declinedSharedHandoffs.listen(
+        (key) {
+          final pending = _unresolvedSharedAdmissions[key];
+          if (pending != null) unawaited(_readDeclinedSharedHandoff(pending));
+        },
+      );
+    }
+    return _unresolvedSharedAdmissions.putIfAbsent(turn.storageId, () {
+      return ActiveTurnDelivery(prepared: turn, store: store);
+    });
+  }
+
+  /// Today's endpoint is not proof of the authority that received a legacy
+  /// send. Without original scope, leave it fenced and do not probe or retry.
+  bool fenceLegacyDashboardPredecessor(
+    PreparedTurn turn,
+    TurnOutboxPersistence store,
+  ) =>
+      turn.isUnsettledLegacyDesktopDelivery &&
+      registerSharedRecovery(turn, store) != null;
+
+  Future<PreparedTurn?> _readDeclinedSharedHandoff(
+    ActiveTurnDelivery delivery,
+  ) async {
+    final turn = delivery.current;
+    final scope = turn.sharedPrompt;
+    final store = delivery._store;
+    final gateway = _desktopGateway;
+    final generation = _queueGeneration;
+    final epoch = _turnEpoch;
+    final key = turn.storageId;
+    if (store is! TurnOutboxStore ||
+        gateway is! TuiGatewayClient ||
+        !turn.queued ||
+        scope == null ||
+        scope.admissionId != null ||
+        turn.queueDashboardBase != scope.dashboardBase ||
+        turn.queueOrder == null ||
+        delivery._ownsNewTransport) {
+      return null;
+    }
+    bool current() =>
+        !_disposed &&
+        !_conversationDeleted &&
+        generation == _queueGeneration &&
+        epoch == _turnEpoch &&
+        identical(_desktopGateway, gateway) &&
+        identical(_unresolvedSharedAdmissions[key], delivery) &&
+        identical(delivery.current, turn) &&
+        _ownsOutboxTurn(turn) &&
+        scope.sessionId == serverSessionId &&
+        scope.dashboardBase == gateway.sharedDashboardBase;
+    if (!current()) return null;
+    final PreparedTurn? row;
+    try {
+      row = await store.readQueueIdentity(turn);
+    } catch (_) {
+      return null;
+    }
+    if (!current() ||
+        row == null ||
+        !row.queued ||
+        row.state != PreparedTurnState.failedBeforeAcceptance ||
+        row.transport != PreparedTurnTransport.sharedDesktop ||
+        row.queueOrder != turn.queueOrder ||
+        row.queueProfileId != scope.profileId ||
+        !mapEquals(row.sharedPrompt?.toJson(), scope.toJson())) {
+      return null;
+    }
+    if (!_forgetSharedDeliveryFence(key, delivery)) return null;
+    // This is not a terminal receipt. Keep the head in the projection: drain
+    // rereads and claims it, or observes any newer sender's durable state.
+    if (_blockedPreparedTurnId == turn.clientTurnId) {
+      _blockedPreparedTurnId = null;
+    }
+    _clearQueuedRetryState(turn.clientTurnId);
+    _emit(ActiveChatEvent.queueChanged);
+    unawaited(_drainQueue());
+    return row;
+  }
+
+  Future<PreparedTurn> _recoverSavedSharedAdmission(
+    ActiveTurnDelivery delivery,
+  ) {
+    final turn = delivery.current;
+    final key = turn.storageId;
+    return _sharedReceiptRecoveries.putIfAbsent(key, () async {
+      // Always yield: also remove completed no-RPC flights from the map.
+      await Future<void>.value();
+      final scope = turn.sharedPrompt;
+      final gateway = _desktopGateway;
+      final epoch = _turnEpoch;
+      final generation = _queueGeneration;
+      bool stillCurrent() =>
+          !_disposed &&
+          !_conversationDeleted &&
+          _turnEpoch == epoch &&
+          _queueGeneration == generation &&
+          identical(_desktopGateway, gateway) &&
+          identical(_unresolvedSharedAdmissions[key], delivery) &&
+          _ownsOutboxTurn(turn);
+      bool exactScope() =>
+          stillCurrent() &&
+          scope != null &&
+          scope.submissionId == turn.clientTurnId &&
+          scope.sessionId == serverSessionId;
+      try {
+        if (gateway is! TuiGatewayClient || !stillCurrent()) return turn;
+        if (turn.isUnsettledLegacyDesktopDelivery) return turn;
+        if (scope == null || !exactScope()) {
+          return turn;
+        }
+        final missingAck = scope.admissionId == null;
+        if (missingAck) {
+          final declined = await _readDeclinedSharedHandoff(delivery);
+          if (declined != null) return declined;
+          if (!exactScope()) return turn;
+        }
+        final receipt = missingAck
+            ? await gateway.readUnacknowledgedSharedPromptReceipt(scope)
+            : await gateway.readPersistedSharedPromptReceipt(scope);
+        if (!exactScope()) return turn;
+        final status = receipt?.status;
+        if (status == 'started' || status == 'queued') {
+          _scheduleSharedReceiptPoll(key, delivery);
+          return turn;
+        }
+        if (receipt == null || status != 'terminal') return turn;
+        final settledScope = scope.admitted(receipt.admissionId);
+
+        if (!await delivery._retireAfterProof(
+          recoveredScope: missingAck ? settledScope : null,
+          receiptReply: receipt.reply,
+        )) {
+          if (exactScope() && delivery.persistenceFailed) {
+            _scheduleSharedReceiptPoll(key, delivery);
+          }
+          return turn;
+        }
+        if (exactScope()) {
+          if (receipt.authorityGeneration ==
+              gateway.sharedReplyAuthorityGeneration) {
+            if (receipt.reply case final reply?) {
+              _rememberSharedReceiptReply(settledScope, reply);
+            }
+          }
+          _releaseSharedDeliveryFence(key, delivery);
+        }
+        return delivery.current;
+      } catch (error) {
+        if (stillCurrent() && _isDashboardAuthRequired(error)) {
+          _publishDashboardAuthRequired(true);
+        } else if (exactScope() && _isTransientSharedReadFailure(error)) {
+          _scheduleSharedReceiptPoll(key, delivery);
+        }
+        return turn;
+      } finally {
+        _sharedReceiptRecoveries.remove(key);
+      }
+    });
+  }
+
+  static bool _isTransientSharedReadFailure(Object error) =>
+      error is TimeoutException ||
+      error is SocketException ||
+      error is WebSocketChannelException ||
+      (error is TuiGatewayRpcError &&
+          (error.failureKind != null ||
+              (const {
+                    'prompt.receipt',
+                    'runtime.describe',
+                    'session.info',
+                    'session.resume',
+                  }.contains(error.method) &&
+                  (const {-32603, 5001}.contains(error.code) ||
+                      (error.code == 4001 &&
+                          error.reason == 'runtime_draining')))));
+
+  void _scheduleSharedReceiptPoll(String key, ActiveTurnDelivery delivery) {
+    final attempt = _sharedReceiptPollAttempts[key] ?? 0;
+    if (_disposed || attempt >= 7 || _sharedReceiptPolls.containsKey(key)) {
+      return;
+    }
+    _sharedReceiptPollAttempts[key] = attempt + 1;
+    _sharedReceiptPolls[key] = Timer(
+      Duration(milliseconds: 500 * (1 << math.min(attempt, 4))),
+      () {
+        _sharedReceiptPolls.remove(key);
+        if (!_disposed &&
+            identical(_unresolvedSharedAdmissions[key], delivery)) {
+          unawaited(_recoverSavedSharedAdmission(delivery));
+        }
+      },
+    );
+  }
+
+  bool _forgetSharedDeliveryFence(String key, ActiveTurnDelivery delivery) {
+    if (_disposed || !identical(_unresolvedSharedAdmissions[key], delivery)) {
+      return false;
+    }
+    _unresolvedSharedAdmissions.remove(key);
+    _inconclusiveSharedStatusChecks.remove(delivery);
+    _sharedReceiptPolls.remove(key)?.cancel();
+    _sharedReceiptPollAttempts.remove(key);
+    return true;
+  }
+
+  void _releaseSharedDeliveryFence(String key, ActiveTurnDelivery delivery) {
+    if (!_forgetSharedDeliveryFence(key, delivery)) return;
+    final scope = delivery.current.sharedPrompt;
+    final gateway = _desktopGateway;
+    if (scope != null && gateway is TuiGatewayClient) {
+      gateway.noteSettledSharedAdmission(scope);
+    }
+    releaseTurnDelivery(delivery);
+    final id = delivery.current.clientTurnId;
+    final owner = _preparedTurnOwners[id];
+    if (owner == null || owner.delivery.current.storageId == key) {
+      if (owner != null) {
+        owner.state = _PreparedTurnOwnershipState.terminal;
+        _preparedTurnOwners.remove(id);
+        _preparedTurnQueue.removeWhere(
+          (item) => item.delivery == owner.delivery,
+        );
+      }
+      if (_blockedPreparedTurnId == id) _blockedPreparedTurnId = null;
+      _clearQueuedRetryState(id);
+    }
+    final withoutWarning = _messages
+        .where(
+          (message) =>
+              !isSharedDeliveryWarning(message) ||
+              message['_clientTurnId'] != id,
+        )
+        .toList();
+    if (withoutWarning.length != _messages.length) {
+      _messages = withoutWarning;
+    }
+    // The warning is a local projection. A receipt is not a transcript load;
+    // publishing messagesHydrated here could replace a valid saved preview.
+    _emit(ActiveChatEvent.queueChanged);
+    // The observer releases only its own fence. The durable winner owns the
+    // automatic FIFO wakeup for this settlement.
+    if (!delivery._sharedTerminalAlreadyCommitted &&
+        !isStreaming &&
+        queuedEntries.isNotEmpty) {
+      unawaited(_drainQueue());
+    }
+  }
+
+  void _resetSharedReceiptPollBudget() {
+    for (final key in _unresolvedSharedAdmissions.keys) {
+      _sharedReceiptPolls.remove(key)?.cancel();
+      _sharedReceiptPollAttempts.remove(key);
+    }
+  }
+
+  Future<bool> _recoverSavedSharedAdmissions() async {
+    final pending = _unresolvedSharedAdmissions.values.toList(growable: false);
+    final recovered = await Future.wait(
+      pending.map(_recoverSavedSharedAdmission),
+    );
+    return recovered.any((turn) => turn.state == PreparedTurnState.terminal);
+  }
+
   Future<PreparedTurn> _recoverRestReceipt(
     PreparedTurn turn,
     TurnOutboxPersistence store,
@@ -18634,7 +20603,7 @@ class ActiveChat {
         !_queueAdmissionFrozen &&
         !isStreaming &&
         (restoreStillCurrent?.call() ?? true) &&
-        _ownsRestOutboxTurn(turn) &&
+        _ownsOutboxTurn(turn) &&
         receipt != null &&
         receipt.serverSessionId == serverSessionId &&
         receipt.gatewayBase ==
@@ -18709,9 +20678,18 @@ class ActiveChat {
   }
 
   void _reportUnresolvedDelivery() {
+    final active = _activeTurnDelivery;
+    if (active != null && active.current.isUnsettledSharedDelivery) {
+      _retainSharedDelivery(active);
+      _failRun(_sharedDeliveryWarning);
+      if (_hasSharedStatusLookup(active)) {
+        _scheduleSharedReceiptPoll(active.current.storageId, active);
+      }
+      return;
+    }
     _deliveryUnresolved = true;
     _failRun(
-      'The previous message may still be running. Sending is paused in this chat.',
+      'The previous message may still be running. Follow-ups stay on this device.',
     );
   }
 
@@ -19113,6 +21091,17 @@ class ActiveChat {
     }
     _observeDesktopOwnershipTransport(event);
     final payload = event.payload;
+    if (event.type == 'approval.settled') {
+      final pending = pendingApproval;
+      if (pending != null &&
+          pending['prompt_id'] is String &&
+          pending['prompt_id'] == payload['prompt_id'] &&
+          payload['execution_generation'] is int &&
+          pending['execution_generation'] == payload['execution_generation']) {
+        _finishSharedApproval(pending, runtimeId);
+      }
+      return;
+    }
     if (_usingDesktopGateway &&
         event.type != 'gateway.ping' &&
         event.type != 'gateway.pong') {
@@ -19342,6 +21331,7 @@ class ActiveChat {
           activeClientTurnId != null &&
           gateway.matchesSharedSubmissionTerminal(event, activeClientTurnId);
       if (shared && activeClientTurnId != null && !sharedCorrelated) return;
+      if (sharedCorrelated) _sharedTerminalProofEpoch = _turnEpoch;
       final correlated =
           sharedCorrelated ||
           activeClientTurnId != null && eventClientTurnId == activeClientTurnId;
@@ -19444,13 +21434,22 @@ class ActiveChat {
         _upsertRunTool({
           'tool': payload['name'] ?? payload['tool'] ?? payload['tool_id'],
           'preview': payload['preview'] ?? payload['input'] ?? '',
-          'error': payload['error'] != null || payload['status'] == 'error',
+          'error': _toolEventFailed(payload),
         }, running: false);
         _upsertAssistantToolActivity(payload, running: false, startsNew: false);
         _emit(ActiveChatEvent.toolProgress);
       case 'approval.request':
         _flushTokenBuffer();
-        _handleApprovalRequest(payload);
+        final gateway = _desktopGateway;
+        if (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority) {
+          final next = gateway.currentSharedApproval(
+            runtimeId,
+            profile: _storedSessionProfile,
+          );
+          if (next != null) _handleApprovalRequest(next);
+        } else {
+          _handleApprovalRequest(payload);
+        }
       case 'message.complete':
         _clearDesktopCompactingIndicator();
         final completeText = payload['text'] ?? payload['rendered'];
@@ -19493,6 +21492,7 @@ class ActiveChat {
               : null,
           finalReasoning: reasoning.isNotEmpty ? reasoning : null,
           finalOutputNarratable: narratable,
+          explicitReplyForPlayback: narratable ? text : null,
         );
       case 'error':
         _clearDesktopCompactingIndicator();
@@ -19845,8 +21845,19 @@ class ActiveChat {
             expectedGeneration != _approvalGeneration)) {
       return;
     }
-    final pending = snapshot.pendingApproval;
+    final gateway = _desktopGateway;
+    final pending =
+        gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority
+        ? gateway.currentSharedApproval(
+            snapshot.runtimeSessionId,
+            profile: _storedSessionProfile,
+          )
+        : snapshot.pendingApproval;
     if (pending == null || pending.isEmpty) {
+      final old = pendingApproval;
+      if (old != null && old['prompt_id'] != null) {
+        _cancelApprovalNotification(old, terminal: false);
+      }
       pendingApproval = null;
       return;
     }
@@ -20524,6 +22535,19 @@ class ActiveChat {
         (message['display_kind']?.toString().trim().isEmpty ?? true),
   );
 
+  void _insertLiveAssistantProjection(Map<String, dynamic> row) {
+    _messages.insert(0, row);
+    _terminalCommitGate.liveReplyRow = row;
+  }
+
+  void _replaceLiveAssistantProjection(int index, Map<String, dynamic> row) {
+    final gate = _terminalCommitGate;
+    // Only a live projection mutation can carry the original row's lineage.
+    // A snapshot, rewrite or history row at the same index is not that row.
+    if (identical(_messages[index], gate.liveReplyRow)) gate.liveReplyRow = row;
+    _messages[index] = row;
+  }
+
   void _appendAssistantReasoningActivity(
     String incoming, {
     bool authoritative = false,
@@ -20573,11 +22597,11 @@ class ActiveChat {
         .map((step) => step['text']?.toString().trim() ?? '')
         .where((text) => text.isNotEmpty)
         .join('\n\n');
-    _messages[index] = {
+    _replaceLiveAssistantProjection(index, {
       ...message,
       'reasoning': reasoning,
       assistantActivityTraceKey: activity,
-    };
+    });
   }
 
   void _upsertAssistantToolActivity(
@@ -20632,13 +22656,15 @@ class ActiveChat {
       activityIndex = activity.lastIndexWhere(
         (step) =>
             (step['kind'] == 'tool' || step['kind'] == 'skill') &&
+            (id == null || id.isEmpty || step['id'] == null) &&
             step['label'] == label &&
             step['status'] == 'running',
       );
     }
+    if (startsNew && activityIndex >= 0) return;
     final status = running
         ? 'running'
-        : payload['error'] != null || payload['status'] == 'error'
+        : _toolEventFailed(payload)
         ? 'failed'
         : 'completed';
     // Detalle SEGURO para la pastilla/el panel (ejecutable, nombre de archivo,
@@ -20646,17 +22672,18 @@ class ActiveChat {
     // trae además `duration_s`, con lo que el «Hecho» del panel mide de verdad.
     final detail = activityToolDetail(label, payload['args']);
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final durationS = payload['duration_s'];
+    final durationS = _toolDurationSeconds(payload);
     if (activityIndex >= 0) {
       final previous = activity[activityIndex];
       final startedMs = previous['timestamp'];
       final completedAt = running
           ? null
-          : (startedMs is num && durationS is num && durationS.isFinite
+          : (startedMs is num && durationS != null
                 ? startedMs.round() + (durationS * 1000).round()
                 : nowMs);
       activity[activityIndex] = {
         ...previous,
+        if (id != null && id.isNotEmpty) 'id': id,
         'label': label,
         'status': status,
         if (detail != null && previous['detail'] == null) 'detail': detail,
@@ -20670,14 +22697,16 @@ class ActiveChat {
         if (id != null && id.isNotEmpty) 'id': id,
         'detail': ?detail,
         // Un fin sin inicio visto solo se mide si el gateway trae la duración.
-        'timestamp': !running && durationS is num && durationS.isFinite
+        'timestamp': !running && durationS != null
             ? nowMs - (durationS * 1000).round()
             : nowMs,
-        if (!running && durationS is num && durationS.isFinite)
-          'completed_at': nowMs,
+        if (!running && durationS != null) 'completed_at': nowMs,
       });
     }
-    _messages[index] = {...message, assistantActivityTraceKey: activity};
+    _replaceLiveAssistantProjection(index, {
+      ...message,
+      assistantActivityTraceKey: activity,
+    });
   }
 
   void _settleAssistantActivity(String? finalReasoning) {
@@ -20709,11 +22738,11 @@ class ActiveChat {
         ? null
         : ((DateTime.now().millisecondsSinceEpoch - firstTimestamp) / 1000)
               .clamp(0, 604800);
-    _messages[index] = {
+    _replaceLiveAssistantProjection(index, {
       ...message,
       assistantActivityTraceKey: activity,
       '_activity_duration_seconds': ?durationSeconds,
-    };
+    });
   }
 
   void _prepareDesktopPostInterimSegment() {
@@ -20733,7 +22762,7 @@ class ActiveChat {
       ..['_desktopInterimWasPreserved'] = preserve
       ..remove('_desktopReplaceInterimOnDelta')
       ..remove('_desktopPreserveInterimOnDelta');
-    _messages[0] = next;
+    _replaceLiveAssistantProjection(0, next);
   }
 
   void _sealDesktopInterim(
@@ -20757,7 +22786,7 @@ class ActiveChat {
                 ? ''
                 : '${top['content']}\n\n')
           : (top['_desktopInterimSegmentPrefix'] as String?) ?? '';
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': '$head$rawText',
         '_pipeline': true,
@@ -20768,7 +22797,7 @@ class ActiveChat {
         '_desktopInterimHead': head,
         '_desktopReplaceInterimOnDelta': true,
         '_desktopPreserveInterimOnDelta': true,
-      };
+      });
     } else {
       _messages.insert(0, {
         'role': 'assistant',
@@ -20790,6 +22819,7 @@ class ActiveChat {
   String _settleDesktopInterim(
     String finalText, {
     required bool responsePreviewed,
+    bool alreadyMerged = false,
   }) {
     final key = _pendingDesktopInterimKey;
     _pendingDesktopInterimKey = null;
@@ -20819,13 +22849,16 @@ class ActiveChat {
         (message['_desktopPreserveInterimOnDelta'] == true ||
             message['_desktopInterimWasPreserved'] == true);
     final currentText = ((message['content'] as String?) ?? '').trim();
-    final settledText = preserveInterim
+    final settledText = alreadyMerged
+        ? finalText
+        : preserveInterim
         ? currentText.startsWith(interimBlock) &&
                   currentText.endsWith(trimmedFinal)
               ? currentText
               : '$interimBlock\n\n$trimmedFinal'
         : '$head$finalText';
     final streamFinalTail =
+        !alreadyMerged &&
         currentText == interimBlock &&
         trimmedFinal.startsWith(interimText) &&
         trimmedFinal.length > interimText.length;
@@ -20839,7 +22872,7 @@ class ActiveChat {
       ..remove('_desktopReplaceInterimOnDelta')
       ..remove('_desktopPreserveInterimOnDelta')
       ..remove('_desktopInterimWasPreserved');
-    _messages[interimIndex] = settled;
+    _replaceLiveAssistantProjection(interimIndex, settled);
     return settledText;
   }
 
@@ -20887,7 +22920,7 @@ class ActiveChat {
         return false;
       }
       final delivery = _activeTurnDelivery;
-      if (delivery != null && _ownsRestOutboxTurn(delivery.current)) {
+      if (delivery != null && _ownsOutboxTurn(delivery.current)) {
         final receipt = PreparedRestRunReceipt.tryCreate(
           runId: runId,
           gatewayBase: SavedGatewayBinding.canonicalBase(attemptApi.baseUrl),
@@ -20911,37 +22944,7 @@ class ActiveChat {
       _emit(ActiveChatEvent.connected);
       // SSE silence and EOF are transport signals, not execution outcomes.
       _armActivityWatchdog();
-      var recovering = false;
-      var terminalSeen = false;
-      void reconcile() {
-        if (recovering ||
-            terminalSeen ||
-            !_canRecoverTurn(turnEpoch) ||
-            !_restRunPending) {
-          return;
-        }
-        recovering = true;
-        unawaited(_reconcileRestRun(turnEpoch, runId, profile));
-      }
-
-      _api.streamRunEvents(
-        runId,
-        profile: profile,
-        onEvent: (event) {
-          if (!terminalSeen &&
-              _isCurrentEpoch(turnEpoch) &&
-              (!event.containsKey('run_id') || event['run_id'] == runId)) {
-            terminalSeen = const {
-              'run.completed',
-              'run.failed',
-              'run.cancelled',
-            }.contains(event['event']);
-            _onRunEvent(event);
-          }
-        },
-        onDone: reconcile,
-        onError: (_) => reconcile(),
-      );
+      unawaited(_followRestRun(attemptApi, turnEpoch, runId, profile));
       return true;
     } on RunStartRejected catch (error) {
       if (!_isCurrentEpoch(turnEpoch)) return false;
@@ -20954,6 +22957,116 @@ class ActiveChat {
       if (!_isCurrentEpoch(turnEpoch)) return false;
       _reportUnresolvedDelivery();
       return false;
+    }
+  }
+
+  Future<void> _followRestRun(
+    ApiClient api,
+    int turnEpoch,
+    String runId,
+    String profile,
+  ) async {
+    bool stillCurrent() =>
+        _canRecoverTurn(turnEpoch) && currentRunId == runId && _restRunPending;
+    if (!stillCurrent()) return;
+    final invalidated = _turnEpochInvalidated.future;
+    int? lastSequence;
+    var terminalSeen = false;
+    const retryDelays = [
+      Duration(milliseconds: 250),
+      Duration(milliseconds: 500),
+    ];
+    void noteGap() {
+      if (restRunActivityGap) return;
+      _restRunActivityGapEpoch = turnEpoch;
+      _emit(ActiveChatEvent.toolProgress);
+    }
+
+    for (var attempt = 0; stillCurrent() && !terminalSeen; attempt++) {
+      final requestedSequence = lastSequence;
+      final closeStream = Completer<void>();
+      void close() {
+        if (!closeStream.isCompleted) closeStream.complete();
+      }
+
+      // Bound silence on a reattached stream, not total time spent making
+      // progress. Keepalives, duplicates and rejected records don't count.
+      Timer? replayDeadline;
+      void refreshReplayDeadline() {
+        if (requestedSequence == null) return;
+        replayDeadline?.cancel();
+        replayDeadline = Timer(const Duration(seconds: 5), close);
+      }
+
+      refreshReplayDeadline();
+      await api.streamRunEvents(
+        runId,
+        profile: profile,
+        lastEventId: requestedSequence,
+        abortTrigger: Future.any([invalidated, closeStream.future]),
+        onEvent: (event) {
+          if (!stillCurrent() ||
+              closeStream.isCompleted ||
+              terminalSeen ||
+              (event.containsKey('run_id') && event['run_id'] != runId)) {
+            return;
+          }
+          final type = event['event'];
+          if (type is! String || type.isEmpty) return;
+          if (type == 'replay.truncated') {
+            // This is an advisory, not a sequenced record or run terminal.
+            final oldest = event['oldest_retained_seq'];
+            final requested = event['requested_seq'];
+            if (oldest is int &&
+                oldest > 0 &&
+                (requestedSequence == null
+                    ? requested == null
+                    : requested is int && requested == requestedSequence) &&
+                oldest - 1 > (lastSequence ?? -1)) {
+              noteGap();
+            }
+            return;
+          }
+          final sequence = event['seq'];
+          if (sequence is int && sequence >= 0) {
+            final previous = lastSequence ?? -1;
+            if (sequence <= previous) return;
+            if (sequence > previous + 1) noteGap();
+            lastSequence = sequence;
+            refreshReplayDeadline();
+          } else if (requestedSequence != null || event.containsKey('seq')) {
+            // A server that ignored Last-Event-ID might replay old frames.
+            // Without a sequence we cannot distinguish them from new data.
+            return;
+          }
+          terminalSeen = const {
+            'run.completed',
+            'run.failed',
+            'run.cancelled',
+          }.contains(type);
+          if (terminalSeen) close();
+          _onRunEvent(event);
+        },
+        onDone: () {},
+        onError: (_) {},
+      );
+      replayDeadline?.cancel();
+      close();
+      if (!stillCurrent() || terminalSeen) return;
+      // Do not reattach on legacy streams with no verified replay cursor.
+      if (lastSequence == null || attempt == retryDelays.length) break;
+      if (!await _waitForTerminalReconcileDelay(
+        retryDelays[attempt],
+        invalidated,
+      )) {
+        return;
+      }
+    }
+    if (stillCurrent() && !terminalSeen) {
+      // A receipt can settle execution, but cannot prove we saw the full tail
+      // of a sequenced stream. Keep that activity gap even after settlement.
+      if (lastSequence != null) noteGap();
+      await _reconcileRestRun(turnEpoch, runId, profile);
     }
   }
 
@@ -21503,10 +23616,56 @@ class ActiveChat {
       ..addAll(ordered);
   }
 
-  Future<bool> enqueuePreparedTurn(ActiveTurnDelivery delivery) async {
+  Future<bool> enqueuePreparedTurn(
+    ActiveTurnDelivery delivery, {
+    SharedAttachmentEnqueueCancellation? attachmentCancellation,
+  }) async {
+    final admissionGeneration = _queueGeneration;
+    final parkGeneration = _queueParkGeneration;
     if (_queueAdmissionFrozen || mutationsBlockedByOwnershipConflict) {
       return false;
     }
+    final attachments = delivery.current.activeAttachments;
+    final preflight = delivery._attachmentRoute;
+    final route = attachments.isEmpty
+        ? null
+        : await prepareAttachmentBatch(attachments);
+    final expectedRoute = preflight ?? route;
+    bool attachmentRouteCurrent() =>
+        attachments.isEmpty ||
+        (route != null &&
+            expectedRoute != null &&
+            route.dashboardBase == expectedRoute.dashboardBase &&
+            route._permitsAdmission(this, attachments) &&
+            expectedRoute._permitsAdmission(this, attachments));
+    if (!attachmentRouteCurrent() ||
+        _disposed ||
+        _queueAdmissionFrozen ||
+        mutationsBlockedByOwnershipConflict ||
+        admissionGeneration != _queueGeneration ||
+        parkGeneration != _queueParkGeneration ||
+        (attachments.isNotEmpty &&
+            delivery.current.queueDashboardBase != null &&
+            delivery.current.queueDashboardBase !=
+                expectedRoute?.dashboardBase)) {
+      return false;
+    }
+    // Unprepared callers cannot enqueue a batch using more permissive rules
+    // than the route they actually negotiated (including legacy callers).
+    if (preflight == null &&
+        route != null &&
+        !route.isShared &&
+        !await AttachmentUploader.validateBatch(attachments)) {
+      return false;
+    }
+    if (!attachmentRouteCurrent() ||
+        _queueAdmissionFrozen ||
+        mutationsBlockedByOwnershipConflict ||
+        admissionGeneration != _queueGeneration ||
+        parkGeneration != _queueParkGeneration) {
+      return false;
+    }
+    delivery._attachmentRoute = expectedRoute;
     final id = delivery.current.clientTurnId;
     final existingOwner = _preparedTurnOwners[id];
     if (existingOwner != null) {
@@ -21517,11 +23676,65 @@ class ActiveChat {
       return true;
     }
     if (_pendingPreparedTurnIds.contains(id)) return false;
+    final gateway = _desktopGateway;
+    if (hasUnconfirmedSharedDelivery ||
+        hasSharedQueueBacklog ||
+        (gateway is TuiGatewayClient && gateway.usesSharedSessionAuthority)) {
+      final bases = <String>{
+        for (final pending in _unresolvedSharedAdmissions.values)
+          if (pending.current.sharedPrompt?.dashboardBase
+              case final String base)
+            base,
+        for (final pending in _preparedTurnQueue)
+          if (pending.turn.queueDashboardBase case final String base) base,
+      };
+      if (bases.length > 1) return false;
+      final base =
+          bases.firstOrNull ??
+          (gateway is TuiGatewayClient
+              ? gateway.sharedDashboardBase
+              : SavedGatewayBinding.canonicalBase(
+                  connection.effectiveDashboardUrl,
+                ));
+      if (base == null ||
+          (expectedRoute != null && expectedRoute.dashboardBase != base)) {
+        return false;
+      }
+      final profiles = <String>{
+        if (expectedRoute?.profileId case final String profileId) profileId,
+        if (route?.profileId case final String profileId) profileId,
+        if (delivery.current.queueProfileId case final String profileId)
+          profileId,
+        if (gateway is TuiGatewayClient)
+          if (gateway.sharedProfileForSession(serverSessionId)
+              case final String profileId)
+            profileId,
+        for (final pending in _unresolvedSharedAdmissions.values)
+          if (pending.current.sharedPrompt case final scope?
+              when scope.dashboardBase == base)
+            scope.profileId,
+      };
+      if (profiles.length > 1) return false;
+      delivery.freezeQueueDashboard(base, profileId: profiles.firstOrNull);
+    }
     delivery.freezeReplyLanguage(
       _appLanguageCode?.call() == 'es' ? 'es' : 'en',
     );
     final queueOrder = delivery.current.queueOrder ?? _nextQueueOrder;
-    if (!delivery.assignQueueOrder(queueOrder)) return false;
+    final usesDurableOrder =
+        delivery.current.queueDashboardBase != null &&
+        delivery._store is TurnOutboxStore;
+    if (attachmentCancellation != null &&
+        (attachmentCancellation.cancelled ||
+            expectedRoute?.isShared != true ||
+            !usesDurableOrder)) {
+      return false;
+    }
+    if (usesDurableOrder
+        ? delivery.current.queueOrder != null
+        : !delivery.assignQueueOrder(queueOrder)) {
+      return false;
+    }
     if (queueOrder >= _nextQueueOrder) _nextQueueOrder = queueOrder + 1;
     final queueGeneration = _queueGeneration;
     final queueParkGeneration = _queueParkGeneration;
@@ -21537,18 +23750,54 @@ class ActiveChat {
     _pendingPreparedTurnIds.add(id);
     _pendingPreparedQueueOrders.add(queueOrder);
     try {
-      if (!await delivery.persistPrepared()) {
+      if (!await delivery.persistPrepared(appendQueue: true)) {
         if (identical(_preparedTurnOwners[id], owner) &&
             owner.state == _PreparedTurnOwnershipState.pendingSave) {
           _preparedTurnOwners.remove(id);
         }
         return false;
       }
-      if (_disposed ||
-          queueGeneration != _queueGeneration ||
-          owner.state != _PreparedTurnOwnershipState.pendingSave) {
-        await _cancelOwnedPreparedTurn(owner);
+      bool admissionCurrent() =>
+          !_disposed &&
+          !_queueAdmissionFrozen &&
+          !mutationsBlockedByOwnershipConflict &&
+          queueGeneration == _queueGeneration &&
+          attachmentRouteCurrent() &&
+          owner.state == _PreparedTurnOwnershipState.pendingSave;
+      if (delivery.current.state == PreparedTurnState.pendingQueueAdmission) {
+        // Stop parks already-authorized work, but must not authorize a
+        // reservation that has yet to become dispatchable to other readers.
+        if (!await delivery.promoteQueueAdmission(
+          () =>
+              admissionCurrent() && queueParkGeneration == _queueParkGeneration,
+          cancellation: attachmentCancellation,
+        )) {
+          await _cancelOwnedPreparedTurn(
+            owner,
+            preserveComposerAttachments: true,
+          );
+          if (attachmentCancellation?.cancelled != true) {
+            _unparkQueueLeaseIfEmpty();
+          }
+          return false;
+        }
+        // The store has granted authorization after the commit returned.
+        // Another reader can now claim the same reservation; don't roll back.
+        if (_disposed ||
+            queueGeneration != _queueGeneration ||
+            owner.state != _PreparedTurnOwnershipState.pendingSave) {
+          return true;
+        }
+      } else if (!admissionCurrent()) {
+        await _cancelOwnedPreparedTurn(
+          owner,
+          preserveComposerAttachments: !attachmentRouteCurrent(),
+        );
         return false;
+      }
+      owner.queueOrder = delivery.current.queueOrder ?? queueOrder;
+      if (owner.queueOrder >= _nextQueueOrder) {
+        _nextQueueOrder = owner.queueOrder + 1;
       }
       owner.state = _PreparedTurnOwnershipState.queued;
       _insertPreparedTurnByOrder(owner.queued);
@@ -21564,7 +23813,10 @@ class ActiveChat {
     } finally {
       _pendingPreparedTurnIds.remove(id);
       _pendingPreparedQueueOrders.remove(queueOrder);
-      if (!_disposed && !_queueDrainSuspended && !isStreaming) {
+      if (!_disposed &&
+          !deliveryBlocksDispatch &&
+          !_queueDrainSuspended &&
+          !isStreaming) {
         Timer.run(_drainQueue);
       }
     }
@@ -21578,9 +23830,14 @@ class ActiveChat {
   final Map<String, int> _queuedDeliveryUnknownAt = {};
   static const Duration _queuedDeliverySettleMinInterval = Duration(seconds: 5);
 
-  bool _ownsRestOutboxTurn(PreparedTurn turn) =>
+  bool _ownsOutboxTurn(PreparedTurn turn) =>
       turn.connectionId == connection.id &&
-      (turn.sessionId == sessionId || turn.sessionId == serverSessionId) &&
+      (turn.sessionId == sessionId ||
+          turn.sessionId == serverSessionId ||
+          ((turn.isUnsettledSharedDelivery ||
+                  turn.isUnsettledLegacyDesktopDelivery) &&
+              (turn.sharedPrompt?.sessionId == serverSessionId ||
+                  turn.retryBoundary?.createdSessionId == serverSessionId))) &&
       Session.profileOwner(turn.profile) ==
           Session.profileOwner(sessionProfile);
 
@@ -21611,7 +23868,11 @@ class ActiveChat {
       return;
     }
     final uncertain = _uncertainQueuedTurns
-        .where((item) => !item.turn.isUnsettledRestDelivery)
+        .where(
+          (item) =>
+              !item.turn.legacyQueueUnbound &&
+              !item.turn.requiresReceiptToSettle,
+        )
         .toList(growable: false);
     if (uncertain.isEmpty) return;
     final nowMs = _wallClockMs();
@@ -21734,9 +23995,13 @@ class ActiveChat {
       // The screen can admit a manual send before the serialized restore runs.
       // Fence every unresolved predecessor as soon as we have the snapshot.
       for (final turn in snapshot) {
-        if (turn.queued &&
-            turn.isUnsettledRestDelivery &&
-            _ownsRestOutboxTurn(turn)) {
+        if (!turn.queued) continue;
+        final order = turn.queueOrder;
+        if (order != null && order >= _nextQueueOrder) {
+          _nextQueueOrder = order + 1;
+        }
+        registerSharedRecovery(turn, store);
+        if (turn.isUnsettledRestDelivery && _ownsOutboxTurn(turn)) {
           _fenceColdRestTurn(turn);
         }
       }
@@ -21782,7 +24047,7 @@ class ActiveChat {
         if (!persistedTurn.queued ||
             persistedTurn.state == PreparedTurnState.terminal ||
             (persistedTurn.isUnsettledRestDelivery &&
-                !_ownsRestOutboxTurn(persistedTurn))) {
+                !_ownsOutboxTurn(persistedTurn))) {
           continue;
         }
         var turn = persistedTurn;
@@ -21915,7 +24180,11 @@ class ActiveChat {
     );
     if (index < 0) return false;
     final target = items[index];
+    if (target.turn.legacyQueueUnbound) return false;
     if (target.queueOrder == occupiedOrders.reduce(math.min)) return true;
+    if (target.turn.queueDashboardBase != null || hasSharedQueueBacklog) {
+      return false;
+    }
     final promoted = QueuedPreparedTurn(
       target.delivery,
       queueOrder: promotedOrder,
@@ -21969,11 +24238,39 @@ class ActiveChat {
     return changed;
   }
 
-  Future<bool> sendQueuedNow(String id) async {
-    if (mutationsBlockedByOwnershipConflict || _disposed) return false;
-    if (!queuedEntries.any((entry) => entry.id == id) ||
-        id == 'desktop-accepted') {
+  /// Whether the row can request dispatch without bypassing the durable FIFO.
+  bool canSendQueuedNow(QueuedEntryView entry) {
+    if (deliveryBlocksDispatch ||
+        mutationsBlockedByOwnershipConflict ||
+        _disposed ||
+        entry.legacyUnbound ||
+        entry.hasMissingAttachment ||
+        entry.id == 'desktop-accepted') {
       return false;
+    }
+    if (hasSharedQueueBacklog || usesSharedQueueForComposer) {
+      final head = _preparedTurnQueue.firstOrNull;
+      return !isStreaming &&
+          head != null &&
+          head.turn.queueDashboardBase != null &&
+          entry.id == 'prepared:${head.turn.clientTurnId}';
+    }
+    return true;
+  }
+
+  Future<bool> sendQueuedNow(String id) async {
+    final entry = queuedEntries.where((entry) => entry.id == id).firstOrNull;
+    if (entry == null || !canSendQueuedNow(entry)) return false;
+    if (hasSharedQueueBacklog || usesSharedQueueForComposer) {
+      final head = _preparedTurnQueue.first;
+      // Never reorder or interrupt a Shared turn to reach a successor.
+      if (_blockedPreparedTurnId == head.turn.clientTurnId) {
+        _blockedPreparedTurnId = null;
+      }
+      _clearQueuedRetryState(head.turn.clientTurnId);
+      _unparkQueueLease();
+      await _drainQueue();
+      return true;
     }
     final preparedId = id.startsWith('prepared:')
         ? id.substring('prepared:'.length)
@@ -22007,7 +24304,12 @@ class ActiveChat {
   }
 
   Future<QueuedSteerOutcome> steerQueuedTurnWithOutcome(String id) async {
-    if (mutationsBlockedByOwnershipConflict || _disposed || !isStreaming) {
+    if (deliveryBlocksDispatch ||
+        hasSharedQueueBacklog ||
+        usesSharedQueueForComposer ||
+        mutationsBlockedByOwnershipConflict ||
+        _disposed ||
+        !isStreaming) {
       return QueuedSteerOutcome.rejected;
     }
     final matches = queuedEntries.where((entry) => entry.id == id);
@@ -22145,6 +24447,8 @@ class ActiveChat {
       return;
     }
     _queueGeneration++;
+    _queuedOwnerProbeRetry?.timer?.cancel();
+    _queuedOwnerProbeRetry = null;
     _messageQueue.clear();
     final prepared = _preparedTurnQueue.toList(growable: false);
     _preparedTurnQueue.clear();
@@ -22201,14 +24505,19 @@ class ActiveChat {
     _insertPreparedTurnByOrder(owner.queued);
   }
 
-  Future<bool> _cancelOwnedPreparedTurn(_PreparedTurnOwner owner) async {
+  Future<bool> _cancelOwnedPreparedTurn(
+    _PreparedTurnOwner owner, {
+    bool preserveComposerAttachments = false,
+  }) async {
     if (owner.state == _PreparedTurnOwnershipState.terminal) return true;
     owner.state = _PreparedTurnOwnershipState.cancelling;
     _pendingPreparedQueueOrders.remove(owner.queueOrder);
     _ensureOwnedPreparedTurnVisible(owner);
     _preparedTurnCancellationsInFlight.add(owner.id);
     final operation = owner.cancellation ??= owner.delivery
-        .markPreparedTerminalAndDelete();
+        .markPreparedTerminalAndDelete(
+          preserveComposerAttachments: preserveComposerAttachments,
+        );
     final terminal = await operation;
     if (identical(owner.cancellation, operation)) owner.cancellation = null;
     if (terminal) {
@@ -22320,9 +24629,46 @@ class ActiveChat {
     }
   }
 
+  void _wakeExhaustedQueueOwnerProbeAfterReconnect(
+    HermesDesktopGateway gateway,
+  ) {
+    if (gateway is! TuiGatewayClient ||
+        !gateway.isConnected ||
+        !gateway.usesSharedSessionAuthority ||
+        queueParked ||
+        _queueDrainSuspended ||
+        isStreaming ||
+        deliveryBlocksDispatch) {
+      return;
+    }
+    // Reconnect only rearms exhausted pre-wire work. Every dispatch must still
+    // re-prove the opaque owner and claim the exact durable head.
+    var wake = false;
+    final retry = _queuedOwnerProbeRetry;
+    if (retry != null && retry.timer == null && retry.scopeIsCurrent()) {
+      _queuedOwnerProbeRetry = null;
+      wake = true;
+    }
+    final head = _preparedTurnQueue.firstOrNull;
+    if (head != null &&
+        head.delivery._retrySharedTextBeforeWire &&
+        head.turn.queueDashboardBase == gateway.sharedDashboardBase &&
+        _ownsOutboxTurn(head.turn) &&
+        _blockedPreparedTurnId == head.turn.clientTurnId &&
+        _queuedRetriesExhausted.contains(head.turn.clientTurnId) &&
+        gateway.sharedReplyAuthorityGeneration != null &&
+        gateway.sharedReplyAuthorityGeneration !=
+            head.delivery._sharedTextRetrySocketGeneration) {
+      _clearQueuedRetryState(head.turn.clientTurnId);
+      _blockedPreparedTurnId = null;
+      wake = true;
+    }
+    if (wake) unawaited(_drainQueue());
+  }
+
   Future<void> _drainQueue() async {
     if (_disposed ||
-        _restSubmissionBlocked ||
+        deliveryBlocksDispatch ||
         _restRunPending ||
         _queueTranscriptHydrationInFlight ||
         mutationsBlockedByOwnershipConflict ||
@@ -22354,7 +24700,7 @@ class ActiveChat {
     }
     if (!await _desktopQueueDrainIsAuthorized()) return;
     if (_disposed ||
-        _restSubmissionBlocked ||
+        deliveryBlocksDispatch ||
         _restRunPending ||
         mutationsBlockedByOwnershipConflict ||
         _queueLease == QueueLease.parked ||
@@ -22375,7 +24721,10 @@ class ActiveChat {
     }
     final preparedHeadBlocked =
         _preparedTurnQueue.isNotEmpty &&
-        (_blockedPreparedTurnId == _preparedTurnQueue.first.turn.clientTurnId ||
+        ((_blockedPreparedTurnId ==
+                    _preparedTurnQueue.first.turn.clientTurnId &&
+                _preparedTurnQueue.first.turn.queueDashboardBase == null &&
+                !_preparedTurnQueue.first.turn.legacyQueueUnbound) ||
             _preparedTurnCancellationsInFlight.contains(
               _preparedTurnQueue.first.turn.clientTurnId,
             ));
@@ -22390,29 +24739,187 @@ class ActiveChat {
       if (_queuedRetriesExhausted.contains(next.turn.clientTurnId)) return;
       final owner = _preparedTurnOwners[next.turn.clientTurnId];
       if (owner?.state == _PreparedTurnOwnershipState.cancelling ||
-          _blockedPreparedTurnId == next.turn.clientTurnId ||
+          (_blockedPreparedTurnId == next.turn.clientTurnId &&
+              next.turn.queueDashboardBase == null &&
+              !next.turn.legacyQueueUnbound) ||
           _preparedTurnCancellationsInFlight.contains(next.turn.clientTurnId)) {
         return;
       }
       final turn = next.turn;
-      if (turn.queueOrder == null ||
-          turn.state == PreparedTurnState.submitting ||
-          turn.state == PreparedTurnState.ambiguous ||
-          turn.state == PreparedTurnState.accepted ||
-          turn.state == PreparedTurnState.running ||
-          turn.activeAttachments.any(
-            (attachment) =>
-                attachment.uploadState == AttachmentUploadState.error &&
-                attachment.errorKind == AttachmentErrorKind.missingFile,
-          )) {
+      if (!turn.legacyQueueUnbound &&
+          (turn.queueOrder == null ||
+              (turn.queueDashboardBase == null &&
+                  (turn.state == PreparedTurnState.submitting ||
+                      turn.state == PreparedTurnState.ambiguous ||
+                      turn.state == PreparedTurnState.accepted ||
+                      turn.state == PreparedTurnState.running)) ||
+              _queueHasMissingAttachment(turn.activeAttachments))) {
         _blockedPreparedTurnId = turn.clientTurnId;
         _emit(ActiveChatEvent.queueChanged);
         unawaited(_settleDeliveredQueuedTurns());
         return;
       }
       _preparedTurnDrainInFlight = true;
+      final pinText =
+          turn.queueDashboardBase != null && turn.activeAttachments.isEmpty;
+      // Preserve this reader's captured payload while it binds. Another
+      // reader may still edit; the durable head claim compares the row.
+      if (pinText) next.delivery._queuedTextDispatchPending = true;
       final previousEpoch = _turnEpoch;
+      var droppedStaleHead = false;
       try {
+        if (pinText) {
+          // Join any edit that passed its guard before this reader pinned
+          // the row. No mutation lock is held across the owner RPCs below.
+          await next.delivery._mutationTail;
+          if (_disposed ||
+              _queueDrainSuspended ||
+              queueParked ||
+              !identical(_preparedTurnQueue.firstOrNull, next)) {
+            return;
+          }
+          if (!identical(turn, next.turn)) {
+            droppedStaleHead = true;
+            return;
+          }
+        }
+        final store = next.delivery._store;
+        if ((turn.queueDashboardBase != null || turn.legacyQueueUnbound) &&
+            store is TurnOutboxStore) {
+          final row = await store.readQueueIdentity(turn);
+          if (_disposed || !identical(_preparedTurnQueue.firstOrNull, next)) {
+            return;
+          }
+          if (row == null) {
+            _preparedTurnQueue.removeFirst();
+            if (identical(
+              _preparedTurnOwners[turn.clientTurnId]?.delivery,
+              next.delivery,
+            )) {
+              _preparedTurnOwners.remove(turn.clientTurnId);
+            }
+            if (_blockedPreparedTurnId == turn.clientTurnId) {
+              _blockedPreparedTurnId = null;
+            }
+            _clearQueuedRetryState(turn.clientTurnId);
+            droppedStaleHead = true;
+            _emit(ActiveChatEvent.queueChanged);
+            return;
+          }
+          if (row.legacyQueueUnbound ||
+              turn.legacyQueueUnbound ||
+              TurnOutboxStore.holdsQueueAdmission(row)) {
+            return;
+          }
+          if (row.requiresReceiptToSettle) {
+            _blockedPreparedTurnId = turn.clientTurnId;
+            if (row.sharedPrompt != null) {
+              unawaited(reconcileAmbiguousTurn(row, store));
+            }
+            _emit(ActiveChatEvent.queueChanged);
+            return;
+          }
+          if (row.retryBoundary?.createdSessionId !=
+                  turn.retryBoundary?.createdSessionId ||
+              jsonEncode(row.toJson()..remove('retry_boundary')) !=
+                  jsonEncode(turn.toJson()..remove('retry_boundary'))) {
+            final replacement = _PreparedTurnOwner(
+              delivery: ActiveTurnDelivery(
+                prepared: row,
+                store: store,
+                attachmentRoute: next.delivery._attachmentRoute,
+              ),
+              queueOrder: row.queueOrder ?? next.queueOrder,
+              allowTransportFallback: false,
+              state: _PreparedTurnOwnershipState.queued,
+            );
+            _preparedTurnOwners[turn.clientTurnId] = replacement;
+            _preparedTurnQueue.removeFirst();
+            _insertPreparedTurnByOrder(replacement.queued);
+            if (_blockedPreparedTurnId == turn.clientTurnId) {
+              _blockedPreparedTurnId = null;
+            }
+            droppedStaleHead = true;
+            _emit(ActiveChatEvent.queueChanged);
+            return;
+          }
+          if (_blockedPreparedTurnId == turn.clientTurnId ||
+              !TurnOutboxStore.isQueueReadyForClaim(row)) {
+            return;
+          }
+        }
+        if (turn.legacyQueueUnbound || next.delivery._holdsQueueAdmission) {
+          return;
+        }
+        final queuedSession = serverSessionId;
+        if (turn.queueProfileId case final profileId?
+            when !queuedSession.startsWith('mob-')) {
+          final gateway = _desktopGateway;
+          final generation = _queueGeneration;
+          if (gateway is! TuiGatewayClient ||
+              gateway.sharedDashboardBase != turn.queueDashboardBase) {
+            return;
+          }
+          bool scopeIsCurrent() =>
+              !_disposed &&
+              _queueGeneration == generation &&
+              serverSessionId == queuedSession &&
+              identical(_desktopGateway, gateway) &&
+              identical(_preparedTurnQueue.firstOrNull, next);
+          bool sameQueueHead() =>
+              scopeIsCurrent() &&
+              !deliveryBlocksDispatch &&
+              !_queueDrainSuspended &&
+              !queueParked &&
+              !isStreaming;
+          final retry = _queuedOwnerProbeRetry;
+          final pending = retry != null && retry.scopeIsCurrent()
+              ? retry
+              : null;
+          if (pending != null && (pending.timer?.isActive ?? true)) {
+            return;
+          }
+          final bool verified;
+          try {
+            verified = await gateway.verifySharedQueueOwner(
+              sessionId: queuedSession,
+              selector: turn.profile,
+              profileId: profileId,
+            );
+          } catch (error) {
+            if (sameQueueHead() && _isTransientSharedReadFailure(error)) {
+              // This failed before claim or wire dispatch. Retry only the
+              // owner read; never clear a post-dispatch hold to do it.
+              final attempt = (pending?.attempt ?? 0) + 1;
+              retry?.timer?.cancel();
+              Timer? timer;
+              if (attempt <= _maxQueuedRetryAttempts) {
+                final delay = Duration(
+                  milliseconds: math.max(
+                    400 * (1 << (attempt - 1)),
+                    gateway.reconnectBackoffRemaining.inMilliseconds,
+                  ),
+                );
+                timer = Timer(delay, () {
+                  if (sameQueueHead()) unawaited(_drainQueue());
+                });
+              }
+              _queuedOwnerProbeRetry = (
+                head: next,
+                scopeIsCurrent: scopeIsCurrent,
+                attempt: attempt,
+                timer: timer,
+              );
+            }
+            return;
+          }
+          if (!verified || !sameQueueHead()) return;
+          pending?.timer?.cancel();
+          if (identical(pending, _queuedOwnerProbeRetry)) {
+            _queuedOwnerProbeRetry = null;
+          }
+        }
+        next.delivery._retrySharedTextBeforeWire = false;
         final accepted = await send(
           fullText: turn.fullText,
           desktopText: turn.desktopText,
@@ -22439,12 +24946,37 @@ class ActiveChat {
         } else if (!accepted) {
           _blockedPreparedTurnId = next.turn.clientTurnId;
           _emit(ActiveChatEvent.queueChanged);
-          if (_queueRetryWasProvenSafe(previousEpoch)) {
+          final retryGateway = _desktopGateway;
+          if (next.delivery._retrySharedTextBeforeWire &&
+              retryGateway is TuiGatewayClient &&
+              identical(_preparedTurnQueue.firstOrNull, next) &&
+              !deliveryBlocksDispatch &&
+              !queueParked &&
+              !_queueDrainSuspended) {
+            _scheduleQueuedRetry(
+              next.turn.clientTurnId,
+              minimumDelay: retryGateway.reconnectBackoffRemaining,
+            );
+          } else if (turn.queueDashboardBase == null &&
+              _queueRetryWasProvenSafe(previousEpoch)) {
             _scheduleQueuedRetry(next.turn.clientTurnId);
           }
         }
+      } catch (error) {
+        _blockedPreparedTurnId = turn.clientTurnId;
+        _emit(ActiveChatEvent.queueChanged);
       } finally {
+        if (pinText) next.delivery._queuedTextDispatchPending = false;
         _preparedTurnDrainInFlight = false;
+        if (!_disposed &&
+            !isStreaming &&
+            !deliveryBlocksDispatch &&
+            (droppedStaleHead ||
+                (next.turn.transport == PreparedTurnTransport.sharedDesktop &&
+                    next.turn.state == PreparedTurnState.terminal)) &&
+            queuedEntries.isNotEmpty) {
+          unawaited(_drainQueue());
+        }
       }
       return;
     }
@@ -22525,7 +25057,10 @@ class ActiveChat {
     );
   }
 
-  void _scheduleQueuedRetry(String clientTurnId) {
+  void _scheduleQueuedRetry(
+    String clientTurnId, {
+    Duration minimumDelay = Duration.zero,
+  }) {
     final attempt = (_queuedRetryAttempts[clientTurnId] ?? 0) + 1;
     _queuedRetryAttempts[clientTurnId] = attempt;
     _queuedRetryTimer?.cancel();
@@ -22537,7 +25072,12 @@ class ActiveChat {
       return;
     }
     _queuedRetryTimer = Timer(
-      Duration(milliseconds: 400 * (1 << (attempt - 1))),
+      Duration(
+        milliseconds: math.max(
+          minimumDelay.inMilliseconds,
+          400 * (1 << (attempt - 1)),
+        ),
+      ),
       () {
         _queuedRetryTimer = null;
         if (_disposed || _blockedPreparedTurnId != clientTurnId) return;
@@ -22640,7 +25180,11 @@ class ActiveChat {
     // SSE se cierre del todo. Si no, un `message.delta` tardío reprogramaría el
     // flush que hace `state = streaming` y resucitaría el estado "respondiendo"
     // (STOP + spinner) pese a estar ya cancelado/fallado.
-    if (_runTerminal) return;
+    if (_runTerminal || _disposed) return;
+    final eventRunId = event['run_id'];
+    if (event.containsKey('run_id') && eventRunId != currentRunId) return;
+    final exactRestRun =
+        _restRunPending && eventRunId is String && eventRunId == currentRunId;
     final type = (event['event'] ?? '').toString();
     _observeRuntimeActivity();
     switch (type) {
@@ -22649,7 +25193,19 @@ class ActiveChat {
           _streamingConfirmed = true;
           ConnectionManager.markStreamingSupported(connection.id);
         }
+        if (_restInterimRun == (_turnEpoch, currentRunId)) {
+          _prepareDesktopPostInterimSegment();
+        }
         _enqueueToken((event['delta'] ?? '').toString());
+      case 'message.interim':
+        if (exactRestRun) _acceptRestInterim(eventRunId, event);
+      case 'subagent.spawn_requested':
+      case 'subagent.start':
+      case 'subagent.thinking':
+      case 'subagent.tool':
+      case 'subagent.progress':
+      case 'subagent.complete':
+        if (exactRestRun) _acceptRestSubagent(eventRunId, type, event);
       case 'reasoning.delta':
       case 'thinking.delta':
         final delta = event['text'] ?? event['delta'];
@@ -22664,18 +25220,9 @@ class ActiveChat {
           _emit(ActiveChatEvent.toolProgress);
         }
       case 'tool.started':
-        _flushTokenBuffer();
-        state = ChatPipelineState.executing;
-        _trackVoiceToolEvent(event, running: true, startsNew: true);
-        _upsertRunTool(event, running: true);
-        _upsertAssistantToolActivity(event, running: true, startsNew: true);
-        _emit(ActiveChatEvent.toolProgress);
       case 'tool.completed':
-        _flushTokenBuffer();
-        _trackVoiceToolEvent(event, running: false, startsNew: false);
-        _upsertRunTool(event, running: false);
-        _upsertAssistantToolActivity(event, running: false, startsNew: false);
-        _emit(ActiveChatEvent.toolProgress);
+      case 'tool.failed':
+        _acceptRestTool(type, event);
       case 'approval.request':
         _flushTokenBuffer();
         _handleApprovalRequest(event);
@@ -22695,6 +25242,7 @@ class ActiveChat {
         final out = (event['output'] ?? '').toString();
         _completeRun(
           finalOutput: out.isNotEmpty ? out : null,
+          explicitReplyForPlayback: out.isNotEmpty ? out : null,
           restExecutionConfirmed: true,
         );
       case 'run.failed':
@@ -22706,32 +25254,226 @@ class ActiveChat {
     }
   }
 
-  /// Adapta un evento tool.started/tool.completed del run a una línea de trace.
-  void _upsertRunTool(Map<String, dynamic> event, {required bool running}) {
-    final tool = (event['tool'] ?? 'herramienta').toString();
-    final failed = event['error'] == true;
-    final status = running ? 'running' : (failed ? 'failed' : 'completed');
-    // Empareja con la última línea abierta de esa herramienta, o crea una nueva.
-    final idx = trace.lastIndexWhere(
-      (e) => e.id == tool && !e.isDone && !e.isFailed,
+  void _acceptRestInterim(String runId, Map<String, dynamic> event) {
+    final rawText = event['text'];
+    if (rawText is! String ||
+        (event.containsKey('role') && event['role'] != 'assistant') ||
+        !_isNarrableDesktopAssistantPayload('message.interim', event)) {
+      return;
+    }
+    final text = streamingPublicAssistantText(rawText).trim();
+    if (text.isEmpty) return;
+    final run = (_turnEpoch, runId);
+    if (_restInterimRun != run) {
+      _restInterimRun = run;
+      _restInterimSegments.clear();
+    }
+    // The seal replaces the current streamed segment when the public text was
+    // already delivered as deltas. Repeated seals must not append another one.
+    if (!_restInterimSegments.add(text)) return;
+    _sealDesktopInterim({'text': text}, narratable: true);
+  }
+
+  String? _settleRestInterim(String? finalOutput) {
+    if (_restInterimRun != (_turnEpoch, currentRunId)) return finalOutput;
+    _restInterimRun = null;
+    final segments = _restInterimSegments.toList();
+    _restInterimSegments.clear();
+    if (finalOutput == null) {
+      _pendingDesktopInterimKey = null;
+      return null; // Preserve what the stream actually delivered.
+    }
+    // Final output may repeat some or all of the commentary. Preserve earlier
+    // sealed public segments and let the authoritative final own the overlap.
+    var firstCovered = segments.length;
+    for (var i = 0; i < segments.length; ++i) {
+      final suffix = segments.skip(i).join('\n\n');
+      if (finalOutput.startsWith(suffix)) {
+        firstCovered = i;
+        break;
+      }
+    }
+    return _settleDesktopInterim(
+      [...segments.take(firstCovered), finalOutput].join('\n\n'),
+      responsePreviewed: true,
+      alreadyMerged: true,
     );
+  }
+
+  SubagentActivityScope _restSubagentScope(String runId) =>
+      _subagentScope('rest-run:$runId');
+
+  static final _restToolNamePattern = RegExp(r'^[a-zA-Z0-9_.:-]{1,128}$');
+
+  void _acceptRestSubagent(
+    String runId,
+    String type,
+    Map<String, dynamic> frame,
+  ) {
+    final scope = _restSubagentScope(runId);
+    final toolName = frame['tool_name'];
+    // Project structure only. Older run streams also send preview, goal,
+    // summary, output_tail and file names; none is needed for public activity.
+    final event = SubagentActivityEvent.tryParseNative(
+      type: type,
+      scope: scope,
+      payload: {
+        for (final key in const [
+          'subagent_id',
+          'delegation_id',
+          'child_session_id',
+          'parent_id',
+          'depth',
+          'task_count',
+          'task_index',
+          'tool_count',
+          'duration_seconds',
+          'status',
+          'event_id',
+          'event_revision',
+        ])
+          if (frame.containsKey(key)) key: frame[key],
+        if (toolName is String && _restToolNamePattern.hasMatch(toolName))
+          'tool_name': toolName,
+        'accepting_steer': false,
+      },
+      eventRevision: frame['seq'] is int ? frame['seq'] as int : null,
+    );
+    // A delegation ID can cover several children. Do not upsert a single
+    // apparent child using only the shared delegation identity.
+    if (event == null ||
+        (event.subagentId == null && event.childSessionId == null) ||
+        !_reduceSubagentActivity(event)) {
+      return;
+    }
+    _publishRestSubagents(scope);
+    _emit(ActiveChatEvent.subagentActivity);
+  }
+
+  void _publishRestSubagents(SubagentActivityScope scope) {
+    final current = _subagentActivities;
+    if (!_subagentForegroundPresentationLeased || current?.scope != scope) {
+      return;
+    }
+    _subagentPublicEligibleKeys.addAll(current!.entries.keys);
+    _subagentPresentationState = _SubagentPresentationState.foregroundCurrent;
+    // Deliberately never grant Dashboard child control from REST evidence.
+    _refreshCurrentSubagentPublicProjection();
+  }
+
+  void _settleRestSubagents() {
+    final runId = currentRunId;
+    final current = _subagentActivities;
+    if (runId == null || current?.scope != _restSubagentScope(runId)) return;
+    if (current!.activities.every((activity) => activity.isTerminal)) return;
+    // The parent terminal stops this run's feed, not necessarily its children.
+    // Retain a neutral card rather than inventing success or a running task.
+    _rememberSubagentHistoricalEvidence(current);
+    _subagentActivities = SubagentActivityState.withEntries(current.scope, {
+      for (final activity in current.activities)
+        if (activity.isTerminal) activity.key: activity,
+    });
+    _subagentMutationGeneration += 1;
+    _refreshCurrentSubagentPublicProjection();
+  }
+
+  void _acceptRestTool(String type, Map<String, dynamic> frame) {
+    final name = frame['tool'] ?? frame['tool_name'];
+    if (name is! String || !_restToolNamePattern.hasMatch(name)) return;
+    final running = type == 'tool.started';
+    final callId = _activityToolCallId(frame);
+    if (callId != null &&
+        trace.any(
+          (step) =>
+              step.toolCallId == callId &&
+              (running || step.isDone || step.isFailed),
+        )) {
+      return;
+    }
+    final durationSeconds = _toolDurationSeconds(frame);
+    final event = <String, dynamic>{
+      'tool': name,
+      'tool_call_id': ?callId,
+      'error': type == 'tool.failed' || _toolEventFailed(frame),
+      'duration_s': ?durationSeconds,
+    };
+    _flushTokenBuffer();
+    if (running) state = ChatPipelineState.executing;
+    _trackVoiceToolEvent(event, running: running, startsNew: running);
+    _upsertRunTool(event, running: running);
+    _upsertAssistantToolActivity(event, running: running, startsNew: running);
+    _emit(ActiveChatEvent.toolProgress);
+  }
+
+  static bool _toolEventFailed(Map<String, dynamic> event) {
+    final error = event['error'];
+    return (error != null && error != false) ||
+        const {'failed', 'error'}.contains(event['status']);
+  }
+
+  static double? _toolDurationSeconds(Map<String, dynamic> event) {
+    for (final key in const ['duration_s', 'duration', 'duration_ms']) {
+      final value = event[key];
+      if (value is num &&
+          value.isFinite &&
+          value >= 0 &&
+          value <= (key == 'duration_ms' ? 604800000 : 604800)) {
+        return key == 'duration_ms' ? value / 1000 : value.toDouble();
+      }
+    }
+    return null;
+  }
+
+  void _upsertRunTool(Map<String, dynamic> event, {required bool running}) {
+    final tool = (event['tool'] ?? 'Tool').toString();
+    final callId = _activityToolCallId(event);
+    final failed = _toolEventFailed(event);
+    final status = running ? 'running' : (failed ? 'failed' : 'completed');
+    final idx = callId == null
+        ? trace.lastIndexWhere(
+            (e) =>
+                e.toolCallId == null &&
+                e.id == tool &&
+                !e.isDone &&
+                !e.isFailed,
+          )
+        : trace.lastIndexWhere((e) => e.toolCallId == callId);
+    if (idx >= 0 && running && callId != null) return;
+    final durationSeconds = _toolDurationSeconds(event);
+    final duration = durationSeconds == null
+        ? null
+        : Duration(milliseconds: (durationSeconds * 1000).round());
     if (!running && idx >= 0) {
-      trace[idx].status = status;
+      final previous = trace[idx];
+      trace[idx] = ChatTraceEvent(
+        id: previous.id,
+        label: previous.label,
+        status: status,
+        toolCallId: previous.toolCallId,
+        preview: previous.preview,
+        startedAt: previous.startedAt,
+        duration: duration ?? previous.duration,
+      );
     } else {
-      // `preview` (el argumento real: query, ruta…) viaja en tool.started y se
-      // conserva solo para la tarjeta técnica. Voz clasifica el NOMBRE del tool
-      // y jamás consume este campo porque puede contener rutas o secretos.
-      final preview = (event['preview'] ?? '').toString();
       trace.add(
         ChatTraceEvent(
           id: tool,
           label: tool,
           status: status,
-          emoji: '🔧',
-          preview: preview,
+          toolCallId: callId,
+          preview: (event['preview'] ?? '').toString(),
+          duration: duration,
         ),
       );
     }
+  }
+
+  static String? _activityToolCallId(Map<String, dynamic> event) {
+    final rawId = event['tool_call_id'] ?? event['call_id'] ?? event['id'];
+    if (rawId is! String || rawId.length > 256 || rawId.trim().isEmpty) {
+      return null;
+    }
+    return rawId.trim();
   }
 
   void _trackVoiceToolEvent(
@@ -22752,7 +25494,8 @@ class ActiveChat {
         : _activeVoiceTools.lastIndexWhere((tool) => tool.callId == callId);
     if (openIndex < 0 && !startsNew) {
       openIndex = _activeVoiceTools.lastIndexWhere(
-        (tool) => tool.label == label,
+        (tool) =>
+            tool.label == label && (callId == null || tool.callId == null),
       );
     }
     if (!running) {
@@ -22782,6 +25525,12 @@ class ActiveChat {
   ///   blocked     → deniega solo (instancia/sesión solo-lectura).
   ///   ask / sin política → muestra la tarjeta y notifica si está en 2º plano.
   void _handleApprovalRequest(Map<String, dynamic> event) {
+    final current = pendingApproval;
+    if (event['prompt_id'] != null &&
+        current?['prompt_id'] == event['prompt_id'] &&
+        current?['execution_generation'] == event['execution_generation']) {
+      return;
+    }
     // User input may legitimately take longer than the transport watchdog.
     // Resume the inactivity budget only after the approval is answered.
     _activityWatchdogTimer?.cancel();
@@ -22855,7 +25604,11 @@ class ActiveChat {
       surface: notificationSurface,
       profile: sessionProfile,
       roomId: notificationRoomId,
-      approvalChoices: permittedApprovalChoices(event).toList(),
+      // Notification action payloads for chat do not carry a generation.
+      // Shared approvals can be opened in chat, but not answered from the alert.
+      approvalChoices: event['prompt_id'] != null
+          ? const []
+          : permittedApprovalChoices(event).toList(),
     );
   }
 
@@ -22904,6 +25657,24 @@ class ActiveChat {
     }
   }
 
+  void _finishSharedApproval(Map<String, dynamic> approval, String runtimeId) {
+    _cancelApprovalNotification(approval, terminal: false);
+    pendingApproval = null;
+    final gateway = _desktopGateway;
+    final next = gateway is TuiGatewayClient
+        ? gateway.currentSharedApproval(
+            runtimeId,
+            profile: _storedSessionProfile,
+          )
+        : null;
+    if (next != null) {
+      _handleApprovalRequest(next);
+    } else {
+      if (_usingDesktopGateway && !_runTerminal) _armActivityWatchdog();
+      _emit(ActiveChatEvent.toolProgress);
+    }
+  }
+
   Future<void> _resolveApprovalRequest(
     String choice,
     Map<String, dynamic> approval,
@@ -22923,7 +25694,37 @@ class ActiveChat {
       final requestBindEpoch = _desktopBindEpoch;
       final requestSessionEpoch = _desktopSessionEpoch;
       var resolved = 1;
-      if (desktop is HermesDesktopApprovalResultGateway) {
+      final promptId = approval['prompt_id'];
+      final executionGeneration = approval['execution_generation'];
+      final shared =
+          promptId != null ||
+          (desktop is TuiGatewayClient && desktop.usesSharedSessionAuthority);
+      if (shared) {
+        if (desktop is! TuiGatewayClient ||
+            promptId is! String ||
+            executionGeneration is! int) {
+          throw StateError('Approval binding is no longer current');
+        }
+        final result = await desktop.resolveSharedApproval(
+          runtimeId,
+          choice,
+          promptId: promptId,
+          executionGeneration: executionGeneration,
+          profile: _storedSessionProfile,
+        );
+        // The socket event may already have advanced the card. Apply the ACK
+        // synchronously only if this exact card still owns the attachment.
+        if (requestStillCurrent() &&
+            _desktopRuntimeSessionId == runtimeId &&
+            _desktopBindEpoch == requestBindEpoch &&
+            _desktopSessionEpoch == requestSessionEpoch) {
+          _finishSharedApproval(approval, runtimeId);
+        }
+        if (result.resolved <= 0) {
+          throw StateError('Approval is no longer pending');
+        }
+        return;
+      } else if (desktop is HermesDesktopApprovalResultGateway) {
         final result = await (desktop as HermesDesktopApprovalResultGateway)
             .resolveApprovalChecked(runtimeId, choice, requestId: approvalId);
         resolved = result.resolved;
@@ -23616,7 +26417,7 @@ class ActiveChat {
       // el tail visible y quedan justo detrás del placeholder del turno nuevo.
       _messages.insertAll(0, acceptedOptimistic);
     }
-    _messages.insert(0, {
+    _insertLiveAssistantProjection({
       'role': 'assistant',
       'content': '',
       '_pipeline': true,
@@ -23846,6 +26647,7 @@ class ActiveChat {
     String? finalOutput,
     String? finalReasoning,
     bool finalOutputNarratable = true,
+    String? explicitReplyForPlayback,
     List<Map<String, dynamic>>? authoritativeTranscript,
     bool restExecutionConfirmed = false,
   }) async {
@@ -23867,9 +26669,14 @@ class ActiveChat {
         ? null
         : finalizedPublicAssistantText(finalOutput);
     final invocationReasoning = finalReasoning?.trim();
+    final invocationPlaybackReply =
+        !finalOutputNarratable || explicitReplyForPlayback == null
+        ? null
+        : finalizedPublicAssistantText(explicitReplyForPlayback);
     if (invocationPublicOutput?.isNotEmpty == true) {
       _pendingAuthoritativeTerminalEpoch = invocationEpoch;
       _pendingAuthoritativeTerminalOutput = invocationPublicOutput;
+      _pendingAuthoritativeTerminalPlaybackReply = invocationPlaybackReply;
     }
     if (_runTerminal) {
       if (_clearFailedStopConfirmation()) {
@@ -23938,18 +26745,24 @@ class ActiveChat {
     if (restExecutionConfirmed) _restRunPending = false;
     _viewerTurnConvergenceEpoch = null;
     _settleLiveUsersAlreadyRepresentedByDurableTail();
-    final publicFinalOutput =
-        _pendingAuthoritativeTerminalEpoch == pendingMetadataTurnEpoch
+    final hasPendingTerminal =
+        _pendingAuthoritativeTerminalEpoch == pendingMetadataTurnEpoch;
+    final publicFinalOutput = hasPendingTerminal
         ? _pendingAuthoritativeTerminalOutput
         : invocationPublicOutput;
+    final playbackReply = hasPendingTerminal
+        ? _pendingAuthoritativeTerminalPlaybackReply
+        : invocationPlaybackReply;
     _pendingAuthoritativeTerminalEpoch = null;
     _pendingAuthoritativeTerminalOutput = null;
-    final settledFinalOutput = publicFinalOutput?.isNotEmpty == true
+    _pendingAuthoritativeTerminalPlaybackReply = null;
+    var settledFinalOutput = publicFinalOutput?.isNotEmpty == true
         ? publicFinalOutput
         : null;
     _observeFirstResponseContent(settledFinalOutput);
     _assistantNarration.settleFinal(
       finalOutputNarratable ? settledFinalOutput : null,
+      explicitReplyForPlayback: playbackReply,
     );
     _clearDesktopCompactingIndicator();
     final completingEpoch = _turnEpoch;
@@ -23967,6 +26780,10 @@ class ActiveChat {
     }
     if (!_isCurrentEpoch(completingEpoch)) return;
     _flushTokenBuffer();
+    if (restExecutionConfirmed) {
+      settledFinalOutput = _settleRestInterim(settledFinalOutput);
+      _settleRestSubagents();
+    }
     _settleAssistantActivity(invocationReasoning);
     if (pendingApproval != null) {
       _cancelApprovalNotification(pendingApproval!, terminal: true);
@@ -23979,15 +26796,36 @@ class ActiveChat {
         ((settledFinalOutput != null &&
                 _messages[0]['content'] != settledFinalOutput) ||
             invocationReasoning?.isNotEmpty == true)) {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': ?settledFinalOutput,
         if (invocationReasoning?.isNotEmpty == true)
           'reasoning': invocationReasoning,
         '_pipeline': false,
-      };
+      });
     }
     _settlePipelinePlaceholders();
+    if (_sharedTerminalProofEpoch == invocationEpoch &&
+        _messages.firstOrNull?['role'] == 'assistant' &&
+        _activeTurnDelivery?.current.sharedPrompt != null) {
+      _replaceLiveAssistantProjection(0, {
+        ..._messages[0],
+        '_sharedReceiptSubmission': _activeTurnDelivery!.current.clientTurnId,
+      });
+    }
+    final gate = _terminalCommitGate;
+    final liveReply = gate.liveReplyRow;
+    final explicitFinal = completedAssistantReplyForPlayback;
+    // The transport final above settles only the head of the transcript.
+    // Require that it actually received the live row we created for this turn;
+    // an older or rebuilt head cannot claim the reply, even if text matches.
+    if (liveReply != null &&
+        identical(_messages.firstOrNull, liveReply) &&
+        settledFinalOutput != null &&
+        explicitFinal.isNotEmpty) {
+      gate.completedReply = (row: liveReply, text: explicitFinal);
+    }
+    gate.liveReplyRow = null;
     // El terminal del transporte ya confirma que este turno no debe volver a
     // enviarse. Su outbox se cierra antes de esperar la persistencia tardía del
     // transcript; esa espera solo afecta a la proyección visual.
@@ -24271,7 +27109,10 @@ class ActiveChat {
       if (content.trim().isEmpty) {
         _messages.removeAt(index);
       } else {
-        _messages[index] = {...message, '_pipeline': false};
+        _replaceLiveAssistantProjection(index, {
+          ...message,
+          '_pipeline': false,
+        });
       }
     }
   }
@@ -24663,6 +27504,7 @@ class ActiveChat {
     _clearDesktopCompactingIndicator();
     _messageLoadEpoch += 1;
     _runTerminal = true;
+    _settleRestSubagents();
     _desktopTurnStartedAt = null;
     _turnSubmittedAtMs = null;
     _activityWatchdogTimer?.cancel();
@@ -24733,7 +27575,10 @@ class ActiveChat {
       return;
     }
     // Avisa del problema si la app está en 2º plano (no molesta en primer plano).
-    if (_shouldNotifyReplies && _notifications != null) {
+    if (_shouldNotifyReplies &&
+        _notifications != null &&
+        error != _sharedDeliveryWarning &&
+        error != _sharedCreationWarning) {
       unawaited(
         _deliverTerminalNotification(
           () => _notifications.replyFailed(
@@ -25458,6 +28303,7 @@ class ActiveChat {
     _clearDesktopCompactingIndicator();
     _messageLoadEpoch += 1;
     _runTerminal = true;
+    _settleRestSubagents();
     _desktopTurnStartedAt = null;
     _turnSubmittedAtMs = null;
     _activityWatchdogTimer?.cancel();
@@ -25536,7 +28382,11 @@ class ActiveChat {
               !_runTerminal;
           if (completionWon) {
             unawaited(
-              _completeRun(finalOutput: _pendingAuthoritativeTerminalOutput),
+              _completeRun(
+                finalOutput: _pendingAuthoritativeTerminalOutput,
+                explicitReplyForPlayback:
+                    _pendingAuthoritativeTerminalPlaybackReply,
+              ),
             );
           }
           if (releaseRequested && !isStreaming && !hasListeners) {
@@ -25807,11 +28657,14 @@ class ActiveChat {
     final cancelGateway = stop.gateway;
     final usesExactDesktopRuntime =
         cancelRuntimeId != null && cancelGateway != null;
+    final beforeSharedPromptWire = _isSharedPromptPreWire(cancelEpoch);
     final hasDesktopStopTarget =
+        !beforeSharedPromptWire &&
         cancelGateway != null &&
         ((stop.affectsLiveTurn && _usingDesktopGateway) ||
             _activeTurnDelivery?.current.transport ==
                 PreparedTurnTransport.desktop ||
+            _activeTurnDelivery?.current.isUnsettledSharedDelivery == true ||
             _recoveringDesktopTurnEpoch == cancelEpoch);
     final retriesFailedStop =
         _stopConfirmationState == StopConfirmationState.failed;
@@ -25898,7 +28751,7 @@ class ActiveChat {
       stop,
       _StopTransitionState.confirmed,
       StopConfirmationState.confirmed,
-      requestServerStop: !hasDesktopStopTarget,
+      requestServerStop: !hasDesktopStopTarget && !beforeSharedPromptWire,
     );
   }
 
@@ -26284,9 +29137,19 @@ class ActiveChat {
   /// `sessions.changed`. Incluso un tail assistant ya final puede haber quedado
   /// obsoleto por un turno creado en Desktop. Las llamadas concurrentes
   /// comparten una única lectura; un stream vivo conserva siempre la autoridad.
-  Future<bool> reconcileAfterResume() {
+  Future<bool> reconcileAfterResume() => _reconcileDurableState();
+
+  Future<bool> _reconcileDurableState({bool appResumed = false}) {
     requestImmediateTransportRecovery();
+    if ((appResumed ? _sharedReplyRestoreStore : null) case final store?) {
+      _restoreSharedReceiptReplies(store);
+    }
     if (_runtimeReleaseInFlight) return Future<bool>.value(false);
+    if (appResumed && !_disposed && !isStreaming) {
+      // Refresh the budget even if an explicit check is already in flight.
+      // Its exact-scope receipt read stays single-flight.
+      _resetSharedReceiptPollBudget();
+    }
     final existing = _resumeReconcileFlight;
     if (existing != null) return existing;
     late final Future<bool> flight;
@@ -26301,6 +29164,9 @@ class ActiveChat {
 
   Future<bool> _reconcileAfterResumeOnce() async {
     if (_disposed || isStreaming) return false;
+    if (hasUnconfirmedSharedDelivery) {
+      return _recoverSavedSharedAdmissions();
+    }
     final expectedUsers = _messages.where(isRealUserTurn).length;
     Map<String, dynamic>? latestVisibleUser;
     for (final message in _messages) {
@@ -26597,11 +29463,11 @@ class ActiveChat {
     final chunk = pending.substring(0, take);
     state = ChatPipelineState.streaming;
     if (_messages.isNotEmpty && _messages[0]['role'] == 'assistant') {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': ((_messages[0]['content'] as String?) ?? '') + chunk,
         '_pipeline': false,
-      };
+      });
     }
     _emit(ActiveChatEvent.token);
   }
@@ -26666,11 +29532,11 @@ class ActiveChat {
     final accumulated = _tokenBuffer.toString();
     _tokenBuffer.clear();
     if (_messages.isNotEmpty && _messages[0]['role'] == 'assistant') {
-      _messages[0] = {
+      _replaceLiveAssistantProjection(0, {
         ..._messages[0],
         'content': ((_messages[0]['content'] as String?) ?? '') + accumulated,
         '_pipeline': false,
-      };
+      });
     }
   }
 
@@ -26690,6 +29556,12 @@ class ActiveChat {
     _disposed = true;
     _messageLoadEpoch++;
     _storedMessagesRestFlights.clear();
+    for (final timer in _sharedReceiptPolls.values) {
+      timer.cancel();
+    }
+    _sharedReceiptPolls.clear();
+    unawaited(_declinedSharedHandoffs?.cancel());
+    _declinedSharedHandoffs = null;
     final stop = _stopTransition;
     if (stop != null && !stop.isFinal) {
       stop.state = _StopTransitionState.superseded;
@@ -26707,6 +29579,8 @@ class ActiveChat {
     _voiceBargeHandoffTimer?.cancel();
     _voiceBargeHandoffTimer = null;
     _voiceBargeHandoffPending = false;
+    _queuedOwnerProbeRetry?.timer?.cancel();
+    _queuedOwnerProbeRetry = null;
     _queuedRetryTimer?.cancel();
     _queuedRetryTimer = null;
     _queuedTextRetryTimer?.cancel();
@@ -26722,6 +29596,8 @@ class ActiveChat {
     unawaited(_desktopGateway?.close());
     _api.close();
     _transportStatusListenable.dispose();
+    _activityEndedAtTurnEpoch.dispose();
+    _replyLifecycle.dispose();
     _changes.close();
   }
 }
@@ -26730,6 +29606,8 @@ final class _TerminalCommitGate {
   _TerminalCommitGate(this.epoch);
 
   final int epoch;
+  Map<String, dynamic>? liveReplyRow;
+  ({Map<String, dynamic> row, String text})? completedReply;
   bool terminalClaimed = false;
   bool donePublished = false;
   bool drainScheduled = false;
@@ -27830,7 +30708,7 @@ class ActiveChatService {
     try {
       for (final chat in chats) {
         try {
-          await chat.reconcileAfterResume();
+          await chat._reconcileDurableState(appResumed: true);
         } finally {
           chat._releaseResumeReconciliation();
           reserved.remove(chat);
@@ -27878,7 +30756,12 @@ class ActiveChatService {
       }
       match = chat;
     }
-    return match?.reconcileAfterResume() ?? Future<bool>.value(false);
+    // A transcript invalidation is not a receipt or a recovery signal. Leave
+    // an unresolved Shared admission to its own bounded receipt polling.
+    if (match == null || match.hasUnconfirmedSharedDelivery) {
+      return Future<bool>.value(false);
+    }
+    return match.reconcileAfterResume();
   }
 
   Future<void> suspendIdleConnections() async {
@@ -27984,7 +30867,7 @@ class ActiveChatService {
   void _releaseDetachedChat(String key) {
     // Retain the admission fence across navigation, including for legacy
     // sends that have no durable outbox entry to reconstruct it from.
-    if (_chats[key]?._restSubmissionBlocked == true) return;
+    if (_chats[key]?.deliveryBlocksDispatch == true) return;
     if (!_navigationReleaseRequested.contains(key) || _appSuspended) {
       _dispose(key);
     }
@@ -27999,7 +30882,7 @@ class ActiveChatService {
         continue;
       }
       if (!chat.releaseRequested ||
-          chat._restSubmissionBlocked ||
+          chat.deliveryBlocksDispatch ||
           chat.sessionActivity.active ||
           chat.hasPendingBackgroundProcessRefresh ||
           chat.hasPendingDurableCancellation ||

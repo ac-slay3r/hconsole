@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../app_header_title.dart';
 import '../theme/app_theme.dart';
 
 /// Tamaño de la mascota en la cabecera (el de siempre).
@@ -8,11 +9,12 @@ const double kAvatarMascotSize = 44;
 /// Ancho reservado a la mascota, más un respiro hasta el título.
 const double kAvatarSlotWidth = 50;
 
-/// «HERMES CONSOLE» / «hermes» se muestra en «Hermes Console»; un nombre con
-/// mayúsculas mezcladas se respeta tal cual.
+/// Title-case uniform-case names, preserving mixed case and the lowercase
+/// hconsole wordmark.
 String displayAgentName(String raw) {
   final name = raw.trim();
   if (name.isEmpty) return 'Hermes';
+  if (name == kDefaultHeaderTitle) return name;
   if (name != name.toLowerCase() && name != name.toUpperCase()) return name;
   return name
       .split(RegExp(r'\s+'))

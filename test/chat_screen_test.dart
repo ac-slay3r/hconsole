@@ -44,6 +44,7 @@ import 'package:hermes_android/main.dart';
 import 'package:hermes_android/core/companion/models/companion_presence_level.dart';
 import 'package:hermes_android/core/companion/render/companion_status_indicator.dart';
 import 'package:hermes_android/core/companion/render/companion_view.dart';
+import 'package:hermes_android/core/companion/state/companion_controller.dart';
 import 'package:hermes_android/core/config/flavor.dart';
 import 'package:hermes_android/core/widgets/hermes_spark_mascot.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
@@ -103,8 +104,12 @@ import 'package:hermes_android/core/services/ssh_manager.dart';
 import 'package:hermes_android/core/services/ssh_session_service.dart';
 import 'package:hermes_android/core/services/tui_gateway_client.dart';
 import 'package:hermes_android/core/services/turn_outbox_store.dart';
+
+import 'package:hermes_android/core/services/voice/local_voice_profile.dart';
+import 'package:hermes_android/core/services/voice/read_aloud_session.dart';
 import 'package:hermes_android/core/services/voice/stt_engine.dart';
 import 'package:hermes_android/core/services/voice/stt_remote.dart';
+import 'package:hermes_android/core/services/voice/tts_engine.dart';
 import 'package:hermes_android/core/services/voice/conversation/native_voice.dart';
 import 'package:hermes_android/core/services/voice/voice_phase.dart';
 import 'package:hermes_android/core/widgets/attachment_card.dart';
@@ -114,6 +119,8 @@ import 'package:hermes_android/core/widgets/chat_event_cards.dart';
 import 'package:hermes_android/core/widgets/compaction_dock.dart';
 import 'package:hermes_android/core/widgets/generated_image_card.dart';
 import 'package:hermes_android/core/widgets/activity_panel.dart';
+import 'package:hermes_android/core/widgets/activity_task_linger.dart';
+import 'package:hermes_android/l10n/app_localizations.dart';
 import 'package:hermes_android/core/widgets/hermes_notice.dart';
 import 'package:hermes_android/core/widgets/reasoning_block.dart';
 import 'package:hermes_android/core/widgets/hermes_premium_ui.dart';
@@ -470,6 +477,54 @@ class _ScreenServerSttEngine implements SttEngine {
 
   @override
   Future<void> dispose() => delegate.dispose();
+}
+
+class _ChatAutoReadPlayer implements TtsEngine {
+  final words = <String>[];
+  Completer<void>? hold;
+
+  @override
+  Future<void> speak(String text) async {
+    words.add(text);
+    await hold?.future;
+  }
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _ChatAuditionStudio implements VoiceProfileStudio {
+  _ChatAuditionStudio(this.profile);
+
+  final LocalVoiceProfile profile;
+  bool modelReady = false;
+  int modelChecks = 0;
+  int profileReads = 0;
+  final referenceIds = <String>[];
+
+  @override
+  Future<bool> modelInstalled() async {
+    modelChecks++;
+    return modelReady;
+  }
+
+  @override
+  Future<List<LocalVoiceProfile>> listProfiles() async {
+    profileReads++;
+    return [profile];
+  }
+
+  @override
+  Future<Uint8List> loadReference(String id) async {
+    referenceIds.add(id);
+    return Uint8List.fromList([42]);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _UiRewindGateway
@@ -1830,6 +1885,94 @@ class _PreviewAuthorityGateway extends _UiRewindGateway {
   }
 }
 
+class _PickerOwnerGateway extends _RecordingBotModeGateway {
+  _PickerOwnerGateway(
+    super.connection, {
+    required this.shared,
+    this.offline = false,
+    this.replaceAfterPreflight = false,
+  });
+
+  final bool shared;
+  final bool offline;
+  final bool replaceAfterPreflight;
+  bool replaceOnConnect = false;
+  bool replaced = false;
+  final legacyFiles = <String>[];
+  final sharedFiles = <String>[];
+  final interrupts = <String>[];
+
+  @override
+  Future<void> interrupt(String runtimeSessionId) async {
+    interrupts.add(runtimeSessionId);
+  }
+
+  @override
+  Future<void> submitSharedAttachmentPrompt(
+    String runtimeSessionId,
+    String text,
+    List<Map<String, String>> images,
+  ) async {
+    submissions.add(text);
+  }
+
+  @override
+  Future<bool> canSubmitSharedDocuments() async {
+    if (replaceAfterPreflight) replaceOnConnect = true;
+    return usesSharedSessionAuthority;
+  }
+
+  @override
+  bool Function()? captureSharedDocumentDispatchGuard(String? session) =>
+      () => usesSharedSessionAuthority;
+
+  @override
+  Future<DesktopAttachmentResult> attachSharedDocument(
+    String session,
+    AttachmentDraft attachment, {
+    required bool Function() canDispatch,
+  }) async {
+    sharedFiles.add(attachment.name);
+    return DesktopAttachmentResult(refText: '@file:${attachment.name}');
+  }
+
+  @override
+  Future<DesktopAttachmentResult> attachFileBytes(
+    String session, {
+    required String filename,
+    required String mimeType,
+    required String contentBase64,
+  }) async {
+    legacyFiles.add(filename);
+    return DesktopAttachmentResult(refText: '@file:$filename');
+  }
+
+  @override
+  Future<void> submitQueuedPrompt(String session, String text) async {
+    submissions.add(text);
+  }
+
+  final ready = Completer<void>();
+  int connectCalls = 0;
+  bool _connected = false;
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  bool get usesSharedSessionAuthority => _connected && shared && !replaced;
+
+  @override
+  Future<void> connect() async {
+    connectCalls++;
+    final replace = replaceOnConnect;
+    await ready.future;
+    if (offline) throw StateError('Picker owner offline');
+    if (replace) replaced = true;
+    _connected = true;
+  }
+}
+
 class _RecordingBotModeGateway extends TuiGatewayClient {
   _RecordingBotModeGateway(super.connection);
 
@@ -1933,8 +2076,8 @@ class _RecordingBotModeGateway extends TuiGatewayClient {
 
 /// Conexión sintética. Host 127.0.0.1 → cualquier red real (p.ej. el badge de
 /// modelo del Dashboard) falla de inmediato con «connection refused», sin colgar.
-SavedConnection _conn() => SavedConnection(
-  id: 'conn-test',
+SavedConnection _conn([String id = 'conn-test']) => SavedConnection(
+  id: id,
   label: 'Test',
   host: '127.0.0.1',
   port: 8642,
@@ -1953,6 +2096,21 @@ SavedConnection _remoteConn([
   // informativa del Dashboard falla de inmediato sin tocar la red pública.
   dashboardUrl: 'http://127.0.0.1:9119',
 );
+
+class _SharedRecoveryDashboard extends DashboardClient {
+  _SharedRecoveryDashboard(int port)
+    : super(host: '127.0.0.1', port: port, manualToken: 'unused');
+
+  @override
+  Future<DashboardWebSocketAuth> webSocketAuth() async =>
+      const DashboardWebSocketAuth(
+        queryName: 'ticket',
+        credential: 'fixture-ticket',
+      );
+}
+
+// Use real dart:io only for the fixture's TuiGatewayClient handshake.
+class _SharedRecoverySocketOverrides extends HttpOverrides {}
 
 Session _session() => Session(
   id: 'sess-test',
@@ -2037,7 +2195,9 @@ void main() {
   var draftStoreNamespace = 0;
   var compressionRestoreStoreNamespace = 0;
   var failOutboxWrites = false;
+  var failedOutboxWriteCalls = 0;
   var outboxWriteCalls = 0;
+  Future<void> Function()? afterOutboxWrite;
   Completer<String?>? delayedOutboxRead;
   Completer<void>? heldPreviewPrivacyRead;
   Completer<void>? previewPrivacyReadStarted;
@@ -2244,6 +2404,7 @@ void main() {
     BotMentionRoster.shared.clear();
     secureStore = <String, String>{};
     failOutboxWrites = false;
+    failedOutboxWriteCalls = 0;
     outboxWriteCalls = 0;
     delayedOutboxRead = null;
     heldPreviewPrivacyRead = null;
@@ -2277,12 +2438,17 @@ void main() {
             switch (call.method) {
               case 'write':
                 if (failOutboxWrites && args['key'] == 'chat_turn_outbox_v1') {
+                  failedOutboxWriteCalls++;
                   throw PlatformException(code: 'secure_unavailable');
                 }
                 if (args['key'] == 'chat_turn_outbox_v1') {
                   outboxWriteCalls++;
                 }
                 secureStore[args['key'] as String] = args['value'] as String;
+                final hook = afterOutboxWrite;
+                if (args['key'] == 'chat_turn_outbox_v1' && hook != null) {
+                  await hook();
+                }
                 return null;
               case 'read':
                 final key = args['key'] as String;
@@ -2373,6 +2539,7 @@ void main() {
     CompressionRestoreStore? compressionRestoreStore,
     FlutterSecureStorage? draftSecureStorage,
     VoidCallback? beforeChatPush,
+    Future<void> Function(ActiveChat)? beforeChatMount,
     Duration chatRouteTransition = const Duration(milliseconds: 350),
     bool registerActiveChatsTearDown = true,
     int transcriptPageSizeForTesting = 120,
@@ -2381,6 +2548,7 @@ void main() {
     Future<void> Function(CancelledTurnTombstone)? onCancelledTurn,
     CancelledTurnTombstoneStore? cancelledTurnStore,
     void Function(ActiveChat)? onChatCreated,
+    VoiceProfileStudio? auditionStudio,
   }) async {
     // Keep the legacy Spanish behavior fixtures independent of the English app.
     tester.platformDispatcher.localesTestValue = [const Locale('es')];
@@ -2521,6 +2689,7 @@ void main() {
     // bootstrap haya asentado, inmediatamente antes de montar el sujeto.
     secureStore.addAll(seededV3Drafts);
     beforeChatPush?.call();
+    if (beforeChatMount != null) await beforeChatMount(chat);
     final ctx = tester.element(find.byType(Navigator).first);
     Navigator.of(ctx).push(
       MaterialPageRoute(
@@ -2538,6 +2707,7 @@ void main() {
           attachmentPrivateCopyDeleter: attachmentPrivateCopyDeleter,
           cancelStreamOverride: cancelStreamOverride,
           sendAttemptObserver: sendAttemptObserver,
+          auditionStudioForTesting: auditionStudio,
           initialStoredSessionId: initialStoredSessionId,
           missionBotProfile: missionBotProfile,
           missionAvatarCache: missionAvatarCache,
@@ -2771,7 +2941,8 @@ void main() {
           {
             'message_id': 'offline-preview',
             'role': 'assistant',
-            'content': 'OFFLINE_PREVIEW_REMAINS_VISIBLE',
+            'content':
+                'OFFLINE_PREVIEW_REMAINS_VISIBLE [paper](https://example.com/source)\uE200cite\uE202turn0…',
           },
         ],
       );
@@ -2789,7 +2960,12 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('OFFLINE_PREVIEW_REMAINS_VISIBLE'), findsOneWidget);
+      expect(
+        find.text(
+          'OFFLINE_PREVIEW_REMAINS_VISIBLE paper (https://example.com/source)…',
+        ),
+        findsOneWidget,
+      );
       expect(chat.messages, isEmpty);
       expect(gateway.submissions, isEmpty);
       expect(tester.takeException(), isNull);
@@ -3673,7 +3849,7 @@ void main() {
     });
   }
 
-  Future<void> enableFullCompanion(WidgetTester tester) async {
+  Future<CompanionController> awaitCompanionInit(WidgetTester tester) async {
     final companion = tester
         .state<HermesAppState>(find.byType(HermesApp))
         .companion;
@@ -3688,6 +3864,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 10));
     }
     expect(companion.isInitialized, isTrue);
+    return companion;
+  }
+
+  Future<void> enableFullCompanion(WidgetTester tester) async {
+    final companion = await awaitCompanionInit(tester);
     await companion.setPresenceLevel(CompanionPresenceLevel.full);
     await tester.pump();
   }
@@ -3812,7 +3993,16 @@ void main() {
             .onPressed!();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
-        await tester.tap(find.text('Borrar'));
+        final delete = find.byKey(const ValueKey('chat-control-delete'));
+        await tester.scrollUntilVisible(
+          delete,
+          100,
+          scrollable: find.descendant(
+            of: find.byKey(const ValueKey('chat-control-dialog')),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.tap(delete.hitTestable());
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         await tester.tap(find.text('Borrar').last);
@@ -4867,6 +5057,395 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Chat auditions only the witnessed explicit public final reply', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const profile = LocalVoiceProfile(
+      id: 'synthetic-audition-voice',
+      name: 'Synthetic audition voice',
+      transcript: 'Synthetic reference',
+      tuning: VoiceProfileTuning(),
+    );
+    final studio = _ChatAuditionStudio(profile);
+    final gateway = _UiRewindGateway();
+    final chat = await pumpChat(
+      tester,
+      connection: _remoteConn('chat-audition'),
+      auditionStudio: studio,
+      desktopGateway: gateway,
+      initialStoredSessionId: 'sess-test',
+      acquireDesktopRuntimeBeforeMount: true,
+      registerActiveChatsTearDown: false,
+      messages: const [
+        {
+          'role': 'assistant',
+          'content': 'Public reply in 42 seconds.',
+          'id': 'old-a',
+        },
+        {'role': 'user', 'content': 'Old prompt', 'id': 'old-u'},
+      ],
+      initialPreferences: {
+        'local_voice_profile_active_for_read_aloud': profile.id,
+        'voice_tts_engine': 'elevenlabs',
+        'voice_auto_speak': false,
+      },
+    );
+    final app = tester.state<HermesAppState>(find.byType(HermesApp));
+    final voice = app.voice;
+    final standard = _ChatAutoReadPlayer()..hold = Completer<void>();
+    var providerCalls = 0;
+    voice.prepareReadAloudPlayback = () async => true;
+    voice.debugTtsFactory = () {
+      providerCalls++;
+      return standard;
+    };
+    final preview = find.byTooltip('Preview this reply');
+    Future<void> send(String prompt) async {
+      await tester.enterText(find.byType(TextField), prompt);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(gateway.submissions.last, prompt);
+    }
+
+    expect(preview, findsNothing);
+    await send('Explicit final');
+    gateway.emit('message.interim', const {'text': 'Public progress update.'});
+    await tester.pump(const Duration(milliseconds: 100));
+    gateway.emit('message.delta', const {'text': 'Discard this draft.'});
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(preview, findsNothing);
+    gateway.emit('message.complete', const {
+      'text': '<think>Hidden reasoning</think>\nPublic reply in 42 seconds.',
+    });
+    await tester.pump();
+    expect(chat.messages.first['content'], contains('Public progress update.'));
+    expect(
+      chat.completedAssistantReplyForPlayback,
+      'Public reply in 42 seconds.',
+    );
+    expect(studio.modelChecks, 1);
+    expect(preview, findsNothing);
+    expect(studio.referenceIds, isEmpty);
+    studio.modelReady = true;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(studio.modelChecks, greaterThanOrEqualTo(2));
+    expect(voice.localVoiceProfiles.activeProfileId, profile.id);
+    await tester.pump();
+    expect(studio.profileReads, 1);
+    expect(studio.referenceIds, [profile.id]);
+    expect(preview, findsOneWidget);
+    await voice.startAutoRead(
+      messageKey: 'unrelated-reply',
+      revision: 'v1',
+      markdown: 'Existing standard playback.',
+    );
+    await tester.pump();
+    expect(standard.words, ['Existing standard playback.']);
+    final readBefore = voice.readAloud.value;
+    expect(readBefore.isActive, isTrue);
+    await tester.ensureVisible(preview);
+    final staleTap = tester
+        .widget<InkWell>(
+          find.descendant(of: preview, matching: find.byType(InkWell)),
+        )
+        .onTap!;
+    await tester.tap(preview.hitTestable());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('Voice audition'), findsOneWidget);
+    final field = find.byType(TextField).hitTestable();
+    expect(
+      tester.widget<TextField>(field).controller!.text,
+      'Public reply in 42 seconds.',
+    );
+    expect(voice.localVoiceProfiles.activeProfileId, profile.id);
+    expect(voice.readAloud.value, same(readBefore));
+    expect(providerCalls, 1);
+    expect(studio.referenceIds, [profile.id]);
+    expect(gateway.submissions, ['Explicit final']);
+    Navigator.of(tester.element(field)).pop();
+    standard.hold!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    // A callback retained across hydration must not open audition for a
+    // replacement, even with the exact same public transcript projection.
+    final witnessedRow = chat.messages.first;
+    final [committed, ...tail] = chat.internalMessagesForTesting;
+    chat.internalMessagesForTesting = [
+      {...committed},
+      ...tail,
+    ];
+    expect(chat.messages.first, equals(witnessedRow));
+    expect(chat.messages.first, isNot(same(witnessedRow)));
+    staleTap();
+    await tester.pump();
+    expect(find.text('Voice audition'), findsNothing);
+
+    await send('Interim only');
+    gateway.emit('message.interim', const {
+      'text': 'This is not a final reply.',
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(chat.assistantContent, contains('This is not a final reply.'));
+    gateway.emit('message.complete', const {});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(chat.completedAssistantReplyForPlayback, isEmpty);
+    expect(preview, findsNothing);
+
+    await voice.localVoiceProfiles.usePreviousVoice();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(preview, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.activeChats.dispose();
+    await tester.pump();
+  });
+
+  for (final replacement in ['reordered old reply', 'rewritten live reply']) {
+    testWidgets('Chat rejects an explicit terminal on a $replacement', (
+      tester,
+    ) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const profile = LocalVoiceProfile(
+        id: 'synthetic-audition-voice',
+        name: 'Synthetic audition voice',
+        transcript: 'Synthetic reference',
+        tuning: VoiceProfileTuning(),
+      );
+      const answer = 'Identical public final.';
+      final studio = _ChatAuditionStudio(profile)..modelReady = true;
+      final gateway = _UiRewindGateway();
+      final chat = await pumpChat(
+        tester,
+        connection: _remoteConn('chat-audition-replacement'),
+        auditionStudio: studio,
+        desktopGateway: gateway,
+        initialStoredSessionId: 'sess-test',
+        acquireDesktopRuntimeBeforeMount: true,
+        registerActiveChatsTearDown: false,
+        messages: const [
+          {'role': 'assistant', 'content': answer, 'id': 'old-a'},
+          {'role': 'user', 'content': 'Old prompt', 'id': 'old-u'},
+        ],
+        initialPreferences: {
+          'local_voice_profile_active_for_read_aloud': profile.id,
+          'voice_auto_speak': false,
+        },
+      );
+      final app = tester.state<HermesAppState>(find.byType(HermesApp));
+      await tester.enterText(find.byType(TextField), 'New prompt');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(gateway.submissions, ['New prompt']);
+      final [live, user, oldReply, oldUser] = chat.internalMessagesForTesting;
+      expect(user['content'], 'New prompt');
+      expect(oldReply['content'], answer);
+      chat.internalMessagesForTesting = replacement == 'reordered old reply'
+          ? [oldReply, live, user, oldUser]
+          : [
+              {...live, 'content': answer, '_pipeline': false},
+              user,
+              oldReply,
+              oldUser,
+            ];
+      gateway.emit('message.complete', const {'text': answer});
+      await tester.pump();
+      expect(chat.completedAssistantReplyForPlayback, answer);
+      expect(studio.modelChecks, 0);
+      expect(find.byTooltip('Preview this reply'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.activeChats.dispose();
+      await tester.pump();
+    });
+  }
+
+  for (final change in [
+    'opt out',
+    'opt out then back in before terminal',
+    'restore previous voice',
+    'late opt-in',
+    'stop',
+    'stop while unmounted',
+    'reopen unchanged',
+  ]) {
+    testWidgets('Chat Auto Read fences a held reply after $change', (
+      tester,
+    ) async {
+      final gateway = _UiRewindGateway();
+      final startedLocal = change != 'late opt-in';
+      final chat = await pumpChat(
+        tester,
+        connection: _remoteConn('auto-read-held'),
+        desktopGateway: gateway,
+        initialStoredSessionId: 'sess-test',
+        acquireDesktopRuntimeBeforeMount: true,
+        initialPreferences: {
+          'voice_auto_speak': true,
+          'voice_tts_engine': 'elevenlabs',
+          'voice_local_profile_auto_read': startedLocal,
+          'local_voice_profile_active_for_read_aloud': 'synthetic-a',
+        },
+      );
+      final voice = tester.state<HermesAppState>(find.byType(HermesApp)).voice;
+      final standard = _ChatAutoReadPlayer();
+      final local = _ChatAutoReadPlayer();
+      var standardFactories = 0;
+      final localProfiles = <String>[];
+      voice.prepareReadAloudPlayback = () async => true;
+      voice.debugTtsFactory = () {
+        standardFactories++;
+        return standard;
+      };
+      voice.debugVoiceProfileTtsFactory = (id) {
+        localProfiles.add(id);
+        return local;
+      };
+
+      Future<void> send(String text) async {
+        await tester.enterText(find.byType(TextField), text);
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.tap(find.byKey(const ValueKey('send')));
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(gateway.submissions.last, text);
+        expect(chat.isStreaming, isTrue);
+      }
+
+      // A real Chat terminal reaches the local engine when its route is valid.
+      await send('Control prompt');
+      gateway.emit('message.complete', {'text': 'Control reply.'});
+      await tester.pump();
+      expect(local.words, startedLocal ? ['Control reply.'] : isEmpty);
+      expect(localProfiles, startedLocal ? ['synthetic-a'] : isEmpty);
+      expect(standard.words, startedLocal ? isEmpty : ['Control reply.']);
+      expect(standardFactories, startedLocal ? 0 : 1);
+
+      await send('Held prompt');
+      expect(gateway.submissions, ['Control prompt', 'Held prompt']);
+      switch (change) {
+        case 'opt out':
+          expect(await voice.setUseLocalProfileForAutoRead(false), isTrue);
+        case 'opt out then back in before terminal':
+          expect(await voice.setUseLocalProfileForAutoRead(false), isTrue);
+          expect(voice.useLocalProfileForAutoRead, isFalse);
+          expect(await voice.setUseLocalProfileForAutoRead(true), isTrue);
+          expect(voice.useLocalProfileForAutoRead, isTrue);
+        case 'restore previous voice':
+          await voice.localVoiceProfiles.usePreviousVoice();
+          expect(voice.localVoiceProfiles.activeProfileId, isNull);
+          expect(await voice.setUseLocalProfileForAutoRead(false), isTrue);
+        case 'late opt-in':
+          expect(await voice.setUseLocalProfileForAutoRead(true), isTrue);
+        case 'stop':
+          await voice.stopAndDiscardReadAloud();
+        case 'stop while unmounted':
+        case 'reopen unchanged':
+          final screen = tester.widget<ChatScreen>(find.byType(ChatScreen));
+          Navigator.of(tester.element(find.byType(ChatScreen))).pop();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(find.byType(ChatScreen), findsNothing);
+          expect(chat.isStreaming, isTrue);
+          if (change == 'stop while unmounted') {
+            await voice.stopAndDiscardReadAloud();
+          }
+          Navigator.of(
+            tester.element(find.byType(Navigator).first),
+          ).push(MaterialPageRoute(builder: (_) => screen));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+      }
+      gateway.emit('message.complete', {'text': 'Held final reply.'});
+      await tester.pump();
+      expect(chat.state, ChatPipelineState.completed);
+      expect(chat.assistantContent, 'Held final reply.');
+      expect(standardFactories, startedLocal ? 0 : 1);
+      expect(standard.words, startedLocal ? isEmpty : ['Control reply.']);
+      if (change == 'reopen unchanged') {
+        expect(localProfiles, ['synthetic-a', 'synthetic-a']);
+        expect(local.words, ['Control reply.', 'Held final reply.']);
+        return;
+      }
+      expect(localProfiles, startedLocal ? ['synthetic-a'] : isEmpty);
+      expect(local.words, startedLocal ? ['Control reply.'] : isEmpty);
+
+      if (change == 'opt out then back in before terminal') {
+        await send('New prompt after re-enabling');
+        gateway.emit('message.complete', {'text': 'New local reply.'});
+        await tester.pump();
+        expect(local.words, ['Control reply.', 'New local reply.']);
+        expect(standardFactories, 0);
+      }
+      if (!voice.useLocalProfileForAutoRead) {
+        await send('Fresh prompt after opting out');
+        gateway.emit('message.complete', {'text': 'Fresh standard reply.'});
+        await tester.pump();
+        expect(standard.words, ['Fresh standard reply.']);
+        expect(standardFactories, 1);
+      }
+      if (!startedLocal) {
+        final held = local.hold = Completer<void>();
+        try {
+          await send('Fresh prompt after opting in');
+          gateway.emit('message.complete', {'text': 'Fresh local reply.'});
+          await tester.pump();
+          expect(localProfiles, ['synthetic-a']);
+          expect(local.words, ['Fresh local reply.']);
+          expect(voice.readAloud.value.phase, ReadAloudPhase.playing);
+          await voice.localVoiceProfiles.usePreviousVoice();
+          expect(voice.localVoiceProfiles.activeProfileId, isNull);
+          expect(voice.readAloud.value.phase, ReadAloudPhase.playing);
+          expect(standardFactories, 1);
+        } finally {
+          held.complete();
+          await tester.pump();
+        }
+      }
+    });
+  }
+
+  testWidgets('Chat Auto Read does not capture a turn from before mount', (
+    tester,
+  ) async {
+    final gateway = _UiRewindGateway();
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: gateway,
+      connection: _remoteConn('auto-read-before-mount'),
+      initialStoredSessionId: 'sess-test',
+      acquireDesktopRuntimeBeforeMount: true,
+      initialPreferences: const {'voice_auto_speak': true},
+      beforeChatMount: (chat) async {
+        expect(
+          await chat.send(
+            fullText: 'Already running',
+            model: 'hermes-agent',
+            history: const [],
+          ),
+          isTrue,
+        );
+        expect(chat.isStreaming, isTrue);
+      },
+    );
+    final voice = tester.state<HermesAppState>(find.byType(HermesApp)).voice;
+    final output = _ChatAutoReadPlayer();
+    voice.prepareReadAloudPlayback = () async => true;
+    voice.debugTtsFactory = () => output;
+    expect(gateway.submissions, ['Already running']);
+    gateway.emit('message.complete', {'text': 'Already running reply.'});
+    await tester.pump();
+    expect(chat.state, ChatPipelineState.completed);
+    expect(chat.assistantContent, 'Already running reply.');
+    expect(output.words, isEmpty);
+  });
 
   testWidgets(
     'message.complete warning surfaces once without replacing final text',
@@ -8980,11 +9559,14 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('send')));
       await tester.pump();
       expect(find.byType(AlertDialog), findsNothing);
-      for (var frame = 0; frame < 40 && chat.queuedTurns.isEmpty; frame++) {
+      final queueIo = Stopwatch()..start();
+      // File materialization and the durable outbox share the host I/O loop.
+      while (chat.queuedTurns.isEmpty &&
+          queueIo.elapsed < const Duration(seconds: 15)) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 5)),
         );
-        await tester.pump(const Duration(milliseconds: 10));
+        await tester.pump();
       }
 
       expect(chat.queuedTurns, hasLength(1));
@@ -10109,6 +10691,29 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('assistant copy keeps its source URL but not opaque citations', (
+    tester,
+  ) async {
+    const marker = '\uE200cite\uE202turn179432view1\uE202turn748208view3\uE201';
+    await pumpChat(
+      tester,
+      messages: const [
+        {
+          'role': 'assistant',
+          'content': 'Verified.$marker [Evidence](https://example.com/source)',
+        },
+        {'role': 'user', 'content': 'Find evidence'},
+      ],
+    );
+    final copy = find.byIcon(Icons.copy_rounded).first;
+    await tester.tap(
+      find.ancestor(of: copy, matching: find.byType(InkWell)).first,
+    );
+    await tester.pump();
+    final clipboard = await Clipboard.getData(Clipboard.kTextPlain);
+    expect(clipboard?.text, 'Verified. Evidence (https://example.com/source)');
+  });
 
   testWidgets('video_generate estructurado inicia carga sin mostrar la ruta', (
     tester,
@@ -11854,35 +12459,49 @@ void main() {
               '${List.filled(18, 'Contenido de relleno.').join(' ')}',
         };
       });
-      await pumpChat(
+      final chat = await pumpChat(
         tester,
+        desktopGateway: _UiRewindGateway(),
+        connection: _remoteConn('conn-active-activity-history-scroll'),
         chatState: ChatPipelineState.executing,
         messages: history,
       );
-
-      var host = tester.widget<ActivityPillHost>(
-        find.descendant(
-          of: find.byKey(const ValueKey('chat-activity-pill')),
-          matching: find.byType(ActivityPillHost),
-        ),
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      final pill = find.descendant(
+        of: find.byKey(const ValueKey('chat-activity-pill')),
+        matching: find.byType(ActivityPillHost),
       );
-      final initialSnapshot = host.snapshot;
-      final initialActions = host.actions;
-      expect(host.snapshot.headline, isNotNull);
+      ActivityPillHost host() => tester.widget<ActivityPillHost>(pill);
+      final strings = Strings.of(tester.element(pill));
+      final initialSnapshot = host().snapshot;
+      final initialActions = host().actions;
+      expect(initialSnapshot.headline, strings.chaPipelineExecuting);
+      expect(initialSnapshot.turnActive, isTrue);
 
-      await dragChatAwayFromBottom(tester);
+      final scroll = await dragChatAwayFromBottom(tester);
+      // Scrolling is not a new activity publication; compare what is shown.
+      expect(host().snapshot, initialSnapshot);
+      expect(host().actions, same(initialActions));
 
-      host = tester.widget<ActivityPillHost>(
-        find.descendant(
-          of: find.byKey(const ValueKey('chat-activity-pill')),
-          matching: find.byType(ActivityPillHost),
-        ),
+      final status =
+          chat.transportStatusListenable as ValueNotifier<ChatTransportStatus>;
+      status.value = ChatTransportStatus(
+        ChatTransportState.reconnecting,
+        disconnectedSince: DateTime.now(),
       );
-      expect(host.snapshot.headline, isNotNull);
-      expect(host.snapshot.turnActive, isTrue);
-      expect(identical(host.snapshot, initialSnapshot), isFalse);
-      expect(host.snapshot, initialSnapshot);
-      expect(identical(host.actions, initialActions), isTrue);
+      await tester.pump();
+      expect(host().snapshot.headline, strings.chaConnectionLostReconnecting);
+      expect(host().snapshot.turnActivityInterrupted, isTrue);
+      expect(host().snapshot.turnActive, isTrue);
+
+      status.value = chat.transportStatus;
+      await tester.pump();
+      expect(host().snapshot, initialSnapshot);
+      expect(
+        scroll.position.pixels,
+        greaterThan(scroll.position.minScrollExtent),
+      );
     },
   );
 
@@ -12521,115 +13140,227 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Archivos admite lote, deduplica, aplica límite y limpia al quitar',
-    (tester) async {
-      tester.view.physicalSize = const Size(800, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      final temp = Directory.systemTemp.createTempSync(
-        'chat-attachment-picker-',
-      );
-      addTearDown(() {
-        if (temp.existsSync()) temp.deleteSync(recursive: true);
-      });
-      File pdf(String name, int marker) =>
-          File('${temp.path}/$name')
-            ..writeAsBytesSync([0x25, 0x50, 0x44, 0x46, marker]);
-      final first = pdf('primero.pdf', 1);
-      final duplicate = pdf('duplicado.pdf', 1);
-      final second = pdf('segundo.pdf', 2);
-      final source = File('${temp.path}/tarea.py')
-        ..writeAsStringSync('print("archivo visible")');
-      final blocked = File('${temp.path}/payload.apk')
-        ..writeAsBytesSync([0x50, 0x4b, 0x03, 0x04]);
-      final oversized = File('${temp.path}/grande.pdf');
-      final oversizedHandle = oversized.openSync(mode: FileMode.write);
-      oversizedHandle
-        ..setPositionSync(8 * 1024 * 1024)
-        ..writeByteSync(0)
-        ..closeSync();
+  for (final route in [
+    'legacy',
+    'cold legacy',
+    'cold shared',
+    'offline',
+    'cross-owner draft',
+  ]) {
+    testWidgets(
+      'Archivos admite lote, deduplica, aplica límite y limpia al quitar ($route)',
+      (tester) async {
+        final replacesOwner = route == 'cross-owner draft';
+        final sharedOwner = route == 'cold shared' || replacesOwner;
+        final allowsArbitraryFiles = sharedOwner || route == 'offline';
+        final expectedCards = allowsArbitraryFiles ? 5 : 3;
+        Future<void> waitForAttachmentIo(
+          String operation,
+          bool Function() completed,
+        ) async {
+          // File hashing/copying uses the real event loop. Let it finish without
+          // advancing the fake clock for draft saves or Gateway timeouts.
+          final elapsed = Stopwatch()..start();
+          do {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(Duration.zero);
+            if (completed()) return;
+          } while (elapsed.elapsed < const Duration(seconds: 15));
+          fail('$route: timed out waiting for $operation');
+        }
 
-      PlatformFile platformFile(File file) => PlatformFile(
-        name: file.uri.pathSegments.last,
-        path: file.path,
-        size: file.lengthSync(),
-      );
-      final picker = _FakeFilePicker(
-        FilePickerResult([
-          platformFile(first),
-          platformFile(duplicate),
-          platformFile(second),
-          platformFile(source),
-          platformFile(blocked),
-          platformFile(oversized),
-        ]),
-      );
-      FilePicker.platform = picker;
-      addTearDown(() => FilePicker.platform = _FakeFilePicker(null));
-
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(pathProvider, (call) async => temp.path);
-      addTearDown(
-        () => TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(pathProvider, null),
-      );
-
-      await pumpChat(tester);
-      await tester.tap(find.byKey(const ValueKey('composer-add')));
-      await tester.pump();
-      tester
-          .widget<MenuItemButton>(find.byType(MenuItemButton).last)
-          .onPressed!();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)),
-      );
-      for (
-        var frame = 0;
-        frame < 240 && find.byType(AttachmentCard).evaluate().length < 3;
-        frame++
-      ) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        // The draft mutation fence is process-wide; don't leave test-owned
+        // writes queued in a fake clock zone for the next widget fixture.
+        addTearDown(LocalConversationCleanupFence.resetForTesting);
+        tester.view.physicalSize = const Size(800, 1000);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final temp = Directory.systemTemp.createTempSync(
+          'chat-attachment-picker-',
         );
-        await tester.pump(const Duration(milliseconds: 10));
-      }
+        addTearDown(() {
+          if (temp.existsSync()) temp.deleteSync(recursive: true);
+        });
+        File pdf(String name, int marker) =>
+            File('${temp.path}/$name')
+              ..writeAsBytesSync([0x25, 0x50, 0x44, 0x46, marker]);
+        final first = pdf('primero.pdf', 1);
+        final duplicate = pdf('duplicado.pdf', 1);
+        final second = pdf('segundo.pdf', 2);
+        final source = File('${temp.path}/tarea.py')
+          ..writeAsStringSync('print("archivo visible")');
+        final blocked = File('${temp.path}/payload.apk')
+          ..writeAsBytesSync([0x50, 0x4b, 0x03, 0x04]);
+        final longSource = File('${temp.path}/long.txt')
+          ..writeAsStringSync('a' * (AttachmentUploader.maxTextBytes + 1));
+        final oversized = File('${temp.path}/grande.pdf');
+        final oversizedHandle = oversized.openSync(mode: FileMode.write);
+        oversizedHandle
+          ..setPositionSync(8 * 1024 * 1024)
+          ..writeByteSync(0)
+          ..closeSync();
 
-      expect(picker.requestedAllowMultiple, isTrue);
-      expect(picker.requestedType, FileType.any);
-      expect(picker.requestedExtensions, isNull);
-      expect(find.byType(AttachmentCard), findsNWidgets(3));
-      expect(find.text('primero.pdf'), findsOneWidget);
-      expect(find.text('duplicado.pdf'), findsNothing);
-      expect(find.text('segundo.pdf'), findsOneWidget);
-      expect(find.text('tarea.py'), findsOneWidget);
-      expect(find.text('payload.apk'), findsNothing);
-      expect(find.textContaining('8 MB'), findsOneWidget);
-      final draftsDir = Directory('${temp.path}/attachment_drafts');
-      expect(draftsDir.listSync().whereType<File>(), hasLength(3));
-
-      final firstCard = find.byType(AttachmentCard).first;
-      await tester.tap(
-        find.descendant(of: firstCard, matching: find.byIcon(Icons.close)),
-      );
-      await tester.pump();
-      for (
-        var frame = 0;
-        frame < 40 && draftsDir.listSync().whereType<File>().length > 1;
-        frame++
-      ) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        PlatformFile platformFile(File file) => PlatformFile(
+          name: file.uri.pathSegments.last,
+          path: file.path,
+          size: file.lengthSync(),
         );
-        await tester.pump(const Duration(milliseconds: 10));
-      }
-      expect(find.byType(AttachmentCard), findsNWidgets(2));
-      expect(draftsDir.listSync().whereType<File>(), hasLength(2));
-      expect(tester.takeException(), isNull);
-    },
-  );
+        final picker = _FakeFilePicker(
+          FilePickerResult([
+            platformFile(first),
+            platformFile(duplicate),
+            platformFile(second),
+            platformFile(source),
+            platformFile(blocked),
+            platformFile(longSource),
+            platformFile(oversized),
+          ]),
+        );
+        FilePicker.platform = picker;
+        addTearDown(() => FilePicker.platform = _FakeFilePicker(null));
+
+        const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+        TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(pathProvider, (call) async => temp.path);
+        addTearDown(
+          () => TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(pathProvider, null),
+        );
+
+        final connection = route == 'legacy'
+            ? _conn('picker-legacy')
+            : _remoteConn('picker-$route');
+        final gateway = route == 'legacy'
+            ? null
+            : _PickerOwnerGateway(
+                connection,
+                shared: sharedOwner,
+                offline: route == 'offline',
+                replaceAfterPreflight: replacesOwner,
+              );
+        final chat = await pumpChat(
+          tester,
+          connection: connection,
+          desktopGateway: gateway,
+          attachDesktopRuntimeOnLoad: false,
+          initialPreferences: {
+            if (replacesOwner) 'approval_global_mode': 'yolo',
+          },
+        );
+        if (route == 'offline' || replacesOwner) {
+          await tester.enterText(find.byType(TextField), 'Editable draft');
+        }
+        await tester.tap(find.byKey(const ValueKey('composer-add')));
+        await tester.pump();
+        final connectsBeforePick = gateway?.connectCalls ?? 0;
+        tester
+            .widget<MenuItemButton>(find.byType(MenuItemButton).last)
+            .onPressed!();
+        var negotiated = false;
+        if (gateway != null) {
+          await tester.pump();
+          expect(gateway.isConnected, isFalse);
+          expect(chat.usesSharedQueueForComposer, isFalse);
+          negotiated = gateway.connectCalls > connectsBeforePick;
+          gateway.ready.complete();
+        }
+        // The oversized-file notice is emitted after the entire batch has
+        // been processed. Wait for that separately from the exact chip count.
+        final limitNotice = find.textContaining(
+          allowsArbitraryFiles ? '8 MB' : '256 KB',
+        );
+        await waitForAttachmentIo(
+          'picker batch to finish',
+          () => limitNotice.evaluate().isNotEmpty,
+        );
+
+        expect(picker.requestedAllowMultiple, isTrue);
+        expect(picker.requestedType, FileType.any);
+        expect(picker.requestedExtensions, isNull);
+        expect(find.byType(AttachmentCard), findsNWidgets(expectedCards));
+        expect(find.text('primero.pdf'), findsOneWidget);
+        expect(find.text('duplicado.pdf'), findsNothing);
+        expect(find.text('segundo.pdf'), findsOneWidget);
+        expect(find.text('tarea.py'), findsOneWidget);
+        expect(
+          find.text('payload.apk'),
+          allowsArbitraryFiles ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.text('long.txt'),
+          allowsArbitraryFiles ? findsOneWidget : findsNothing,
+        );
+        expect(limitNotice, findsOneWidget);
+        if (gateway != null) expect(negotiated, isTrue);
+        expect(chat.usesSharedQueueForComposer, sharedOwner);
+        if (replacesOwner) {
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.runAsync(() async {
+            await tester.tap(find.byKey(const ValueKey('send')));
+            await Future<void>.delayed(const Duration(milliseconds: 150));
+          });
+          for (var frame = 0; frame < 100 && !gateway!.replaced; frame++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+          }
+          expect(gateway!.replaced, isTrue);
+          await tester.pump(const Duration(milliseconds: 600));
+          expect(chat.queuedEntries, isEmpty);
+          expect(gateway.legacyFiles, isEmpty);
+          expect(gateway.sharedFiles, isEmpty);
+          expect(gateway.submissions, isEmpty);
+          expect(outboxWriteCalls, 0);
+          expect(find.text('Editable draft'), findsOneWidget);
+          expect(find.byType(AttachmentCard), findsNWidgets(expectedCards));
+          await tester.enterText(find.byType(TextField), 'Still editable');
+          expect(find.text('Still editable'), findsOneWidget);
+        }
+        if (route == 'offline') {
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.tap(find.byKey(const ValueKey('send')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 600));
+          expect(chat.queuedEntries, isEmpty);
+          expect(gateway!.submissions, isEmpty);
+          expect(find.text('Editable draft'), findsOneWidget);
+          expect(find.byType(AttachmentCard), findsNWidgets(expectedCards));
+          expect(
+            find.textContaining('Your draft is unchanged'),
+            findsOneWidget,
+          );
+        }
+        final draftsDir = Directory('${temp.path}/attachment_drafts');
+        expect(
+          draftsDir.listSync().whereType<File>(),
+          hasLength(expectedCards),
+        );
+
+        final firstCard = find.byType(AttachmentCard).first;
+        await tester.tap(
+          find.descendant(of: firstCard, matching: find.byIcon(Icons.close)),
+        );
+        await waitForAttachmentIo(
+          'private draft copy to be removed',
+          () => draftsDir.listSync().whereType<File>().length < expectedCards,
+        );
+        expect(find.byType(AttachmentCard), findsNWidgets(expectedCards - 1));
+        expect(
+          draftsDir.listSync().whereType<File>(),
+          hasLength(expectedCards - 1),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('el límite total de adjuntos usa copy de lote, no de archivo', (
     tester,
@@ -12775,16 +13506,19 @@ void main() {
       tester
           .widget<MenuItemButton>(find.byType(MenuItemButton).last)
           .onPressed!();
-      for (
-        var frame = 0;
-        frame < 40 && find.byType(AttachmentCard).evaluate().isEmpty;
-        frame++
-      ) {
+      await tester.pump();
+      final pickIo = Stopwatch()..start();
+      bool canSend() => tester
+          .widget<ConsoleComposer>(find.byType(ConsoleComposer))
+          .sendEnabled;
+      // A nonempty draft can send again only once the pick has retired.
+      while (!canSend() && pickIo.elapsed < const Duration(seconds: 15)) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 5)),
         );
-        await tester.pump(const Duration(milliseconds: 10));
+        await tester.pump();
       }
+      expect(canSend(), isTrue, reason: 'Attachment pick did not finish');
 
       expect(find.byType(AttachmentCard), findsOneWidget);
       expect(
@@ -12857,21 +13591,28 @@ void main() {
       tester,
       attachmentMaterializer: (attachment) async => attachment,
     );
+    // Keep Send eligible regardless of how many images the batch publishes.
+    // Chat disables it while the serialized attachment mutation is in flight.
+    await tester.enterText(find.byType(TextField), 'Gallery draft');
     await tester.tap(find.byKey(const ValueKey('composer-add')));
     await tester.pump();
+    bool canSend() => tester
+        .widget<ConsoleComposer>(find.byType(ConsoleComposer))
+        .sendEnabled;
+    expect(canSend(), isTrue);
     tester
         .widget<MenuItemButton>(find.byType(MenuItemButton).at(1))
         .onPressed!();
-    for (
-      var frame = 0;
-      frame < 120 && find.byType(AttachmentCard).evaluate().length < 10;
-      frame++
-    ) {
+    await tester.pump();
+    // Yield for real file hashing without advancing draft or Gateway timers.
+    final elapsed = Stopwatch()..start();
+    while (!canSend() && elapsed.elapsed < const Duration(seconds: 15)) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 5)),
       );
-      await tester.pump(const Duration(milliseconds: 10));
+      await tester.pump(Duration.zero);
     }
+    expect(canSend(), isTrue, reason: 'Gallery batch did not finish');
 
     expect(fake.requestedMultiOptions?.limit, 10);
     expect(find.byType(AttachmentCard), findsNWidgets(10));
@@ -16722,6 +17463,1045 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final (missingAck, provisionalFollowers) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
+    testWidgets(
+      switch ((missingAck, provisionalFollowers)) {
+        (true, _) =>
+          'Shared queue settles completed send after a lost submit ACK and drains in order',
+        (_, true) =>
+          'Shared queue settles provisional followers and sends each once in order',
+        _ =>
+          'Shared queue waits for exact durable completion and then sends in order',
+      },
+      (tester) async {
+        const sessionId = 'shared-recovery-session';
+        final outboxRoute = provisionalFollowers
+            ? 'mob-shared-recovery'
+            : sessionId;
+        const submissionId = 'saved-submission';
+        const admissionId = 'saved-admission';
+        const reply = 'Recovered reply from the saved preview';
+        const receiptReply = 'Exact receipt-only reply 🌿';
+        const foreignReply = 'Mismatched receipt must never be displayed';
+        mockCompanionStorage();
+        final receipts = <Map<String, dynamic>>[];
+        final submits = <Map<String, dynamic>>[];
+        final interrupts = <Map<String, dynamic>>[];
+        final releaseMismatchedReceipt = Completer<void>();
+        final releaseExactReceipt = Completer<void>();
+        final releaseTerminalWrite = Completer<void>();
+        final terminalWrite = Completer<void>();
+        final finishFirstFollower = Completer<void>();
+        final canonicalHistory = Completer<List<Map<String, dynamic>>>();
+        final replacementHistory = Completer<List<Map<String, dynamic>>>();
+        var canonicalHistoryStarted = false;
+        var fixtureClosing = false;
+        var reportedOwner = 'owner';
+        var replacementOwnerProofs = 0;
+        var replacementQueuePreflights = 0;
+        var replyRestoreAttaches = 0;
+        final sockets = <WebSocket>[];
+        final server = (await tester.runAsync(() async {
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server.listen((request) async {
+            final socket = await WebSocketTransformer.upgrade(request);
+            sockets.add(socket);
+            final socketOwner = reportedOwner;
+            socket.add(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'method': 'event',
+                'params': {
+                  'type': 'gateway.ready',
+                  'payload': {
+                    'session_authority': true,
+                    'replay_epoch': 'fixture',
+                  },
+                },
+              }),
+            );
+            // Only the followers receive live completion events. The original
+            // admission must settle through its saved receipt.
+            await for (final raw in socket) {
+              if (fixtureClosing || socket.closeCode != null) break;
+              final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+              final method = frame['method'];
+              final params = frame['params'] as Map<String, dynamic>;
+              if (method == 'prompt.submit') submits.add(params);
+              if (method == 'session.interrupt') interrupts.add(params);
+              if (socketOwner != 'owner' &&
+                  method == 'session.info' &&
+                  params['profile'] == 'default') {
+                replacementQueuePreflights++;
+              }
+              if (method == 'session.resume' &&
+                  params['omit_messages'] == true) {
+                replyRestoreAttaches++;
+                if (socketOwner != 'owner') replacementOwnerProofs++;
+              }
+              final originalReceipt =
+                  method == 'prompt.receipt' &&
+                  (missingAck
+                      ? params['submission_id'] == submissionId
+                      : params['admission_id'] == admissionId);
+              final exact =
+                  originalReceipt && receipts.length >= (missingAck ? 1 : 2);
+              if (originalReceipt) {
+                if (socketOwner != 'owner') replacementOwnerProofs++;
+                receipts.add(params);
+                await (exact ? releaseExactReceipt : releaseMismatchedReceipt)
+                    .future;
+                if (fixtureClosing || socket.closeCode != null) break;
+              }
+              if (method == 'prompt.submit') {
+                final sequence = submits.length;
+                void completeFollower() => socket.add(
+                  jsonEncode({
+                    'jsonrpc': '2.0',
+                    'method': 'event',
+                    'params': {
+                      'type': 'message.complete',
+                      'session_id': sessionId,
+                      'seq': sequence,
+                      'payload': {
+                        'admission_id': 'admission-${params['submission_id']}',
+                        'text': 'Follower complete',
+                      },
+                    },
+                  }),
+                );
+                if (sequence == 1) {
+                  unawaited(
+                    finishFirstFollower.future.then((_) => completeFollower()),
+                  );
+                } else {
+                  completeFollower();
+                }
+              }
+              socket.add(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': frame['id'],
+                  'result': switch (method) {
+                    'gateway.capabilities' => {
+                      'per_session_exclusive_submit': true,
+                    },
+                    'runtime.describe' => {
+                      'profile_id': socketOwner,
+                      'capabilities': [
+                        'durable-admission-v1',
+                        if (missingAck) 'submission-receipt-v1',
+                      ],
+                    },
+                    'session.resume' => {
+                      'session_id': sessionId,
+                      'stored_session_id': sessionId,
+                      'info': {'profile_id': socketOwner},
+                      'messages': [],
+                    },
+                    'session.info' => {'profile_id': socketOwner},
+                    'prompt.submit' => {
+                      'status': 'queued',
+                      'admission_id': 'admission-${params['submission_id']}',
+                      'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                    },
+                    'prompt.receipt' when originalReceipt => {
+                      'status': missingAck && !exact ? 'started' : 'terminal',
+                      if (!missingAck || exact) 'outcome': 'completed',
+                      'admission_id': exact || missingAck
+                          ? admissionId
+                          : 'different-admission',
+                      'submission_id': submissionId,
+                      'ref': {
+                        'session_id': sessionId,
+                        'profile_id': socketOwner,
+                      },
+                      'result': {
+                        'final_response': exact ? receiptReply : foreignReply,
+                        'persisted_turn': {'final_assistant_row_id': 42},
+                      },
+                    },
+                    'prompt.receipt' => {
+                      'status': 'terminal',
+                      'outcome': 'completed',
+                      'admission_id': params['admission_id'],
+                      'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                    },
+                    _ => <String, dynamic>{},
+                  },
+                }),
+              );
+            }
+          });
+          return server;
+        }))!;
+        final base = 'http://127.0.0.1:${server.port}';
+        final connection = SavedConnection(
+          id: 'shared-recovery-widget',
+          label: 'Shared recovery fixture',
+          host: '127.0.0.1',
+          port: server.port,
+          apiKey: 'k',
+          dashboardUrl: base,
+          // Exercise the remote chat preview path without a remote endpoint.
+          kind: InstanceKind.homelab,
+        );
+        final client = TuiGatewayClient(
+          connection,
+          dashboard: _SharedRecoveryDashboard(server.port),
+          heartbeatInterval: Duration.zero,
+        );
+        addTearDown(() async {
+          fixtureClosing = true;
+          afterOutboxWrite = null;
+          if (!releaseMismatchedReceipt.isCompleted) {
+            releaseMismatchedReceipt.complete();
+          }
+          if (!releaseExactReceipt.isCompleted) releaseExactReceipt.complete();
+          if (!releaseTerminalWrite.isCompleted) {
+            releaseTerminalWrite.complete();
+          }
+          await tester.runAsync(() async {
+            client.close();
+            await Future.wait(sockets.map((socket) => socket.close()));
+            await server.close(force: true);
+          });
+        });
+
+        final scope = ChatPreviewScope(
+          connectionId: connection.id,
+          profile: 'default',
+          sessionId: sessionId,
+        );
+        ChatPreviewStore.resetForTesting();
+        await ChatPreviewStore.save(scope, const [
+          {'message_id': 'saved-reply', 'role': 'assistant', 'content': reply},
+        ]);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final outbox = TurnOutboxStore();
+        final originalScope = PreparedSharedPrompt(
+          dashboardBase: base,
+          sessionId: sessionId,
+          profileId: 'owner',
+          profileSelector: 'default',
+          submissionId: submissionId,
+          admissionId: missingAck ? null : admissionId,
+        );
+        final original = PreparedTurn(
+          connectionId: connection.id,
+          sessionId: outboxRoute,
+          clientTurnId: submissionId,
+          createdAtMs: now,
+          updatedAtMs: now,
+          text: 'Original prompt',
+          attachments: const [],
+          model: '',
+          profile: 'default',
+          state: missingAck
+              ? PreparedTurnState.prepared
+              : PreparedTurnState.accepted,
+          queued: missingAck,
+          queueOrder: missingAck ? 0 : null,
+          queueDashboardBase: missingAck ? base : null,
+          transport: missingAck
+              ? PreparedTurnTransport.unknown
+              : PreparedTurnTransport.sharedDesktop,
+          sharedPrompt: missingAck ? null : originalScope,
+          retryBoundary: provisionalFollowers
+              ? const PreparedTurnRetryBoundary.knownMissing()
+                    .withCreatedSessionId(sessionId)
+              : null,
+        );
+        await outbox.save(original);
+        if (missingAck) {
+          // Reproduce the stored state of the first process exactly at the
+          // handoff. No live owner or ACK survives into the mounted widget.
+          final sender = ActiveTurnDelivery(prepared: original, store: outbox);
+          expect(
+            await sender.beginTransport(PreparedTurnTransport.desktop),
+            isTrue,
+          );
+          expect(await sender.prepareSharedSubmission(originalScope), isTrue);
+        }
+        const missingId = 'queued-missing';
+        for (final (order, id) in [
+          'queued-first',
+          'queued-second',
+          missingId,
+        ].indexed) {
+          await outbox.save(
+            PreparedTurn(
+              connectionId: connection.id,
+              sessionId: outboxRoute,
+              clientTurnId: id,
+              createdAtMs: now,
+              updatedAtMs: now,
+              text: id,
+              model: '',
+              profile: 'default',
+              attachments: [
+                if (id == missingId)
+                  const AttachmentDraft(
+                    localId: 'missing-file',
+                    type: AttachmentType.document,
+                    name: 'missing.pdf',
+                    mimeType: 'application/pdf',
+                    sizeBytes: 1,
+                    localPath: '/fixture/missing.pdf',
+                    uploadState: AttachmentUploadState.error,
+                    errorKind: AttachmentErrorKind.missingFile,
+                  ),
+              ],
+              queued: true,
+              queueOrder: missingAck ? order + 1 : order,
+              queueDashboardBase: base,
+            ),
+          );
+        }
+        afterOutboxWrite = () async {
+          if (terminalWrite.isCompleted ||
+              !(secureStore[TurnOutboxStore.storageKeyForTesting]?.contains(
+                    '"state":"terminal"',
+                  ) ??
+                  false)) {
+            return;
+          }
+          terminalWrite.complete();
+          await releaseTerminalWrite.future;
+        };
+
+        await tester.runAsync(
+          () => HttpOverrides.runWithHttpOverrides(
+            client.connect,
+            _SharedRecoverySocketOverrides(),
+          ),
+        );
+        expect(client.usesSharedSessionAuthority, isTrue);
+        Future<ActiveChat> mount(
+          TuiGatewayClient gateway, {
+          bool replacement = false,
+        }) => pumpChat(
+          tester,
+          connection: connection,
+          session: _session().copyWith(
+            id: outboxRoute,
+            messageCount: provisionalFollowers ? 1 : 0,
+          ),
+          initialStoredSessionId: sessionId,
+          desktopGateway: gateway,
+          messagesLoaded: false,
+          attachDesktopRuntimeOnLoad: !identical(gateway, client),
+          allowUnownedDesktopSnapshotForTesting: false,
+          storedMessageLoader: (_, _) {
+            canonicalHistoryStarted = true;
+            return replacement
+                ? replacementHistory.future
+                : canonicalHistory.future;
+          },
+        );
+        var chat = await mount(client);
+        Future<void> pumpUntil(bool Function() ready, String boundary) async {
+          for (var attempt = 0; attempt < 200; attempt++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(const Duration(milliseconds: 10));
+            if (ready()) return;
+          }
+          fail('Did not reach $boundary');
+        }
+
+        final checkStatus = find.widgetWithText(TextButton, 'Check status');
+        final warning = find.text(
+          'Waiting for Hermes to confirm the run ended',
+        );
+        await pumpUntil(() => receipts.isNotEmpty, 'automatic receipt read');
+        // Join the initial reconciliation before the held terminal receipt.
+        var initialReadFinished = false;
+        unawaited(
+          chat.reconcileAfterResume().then((_) => initialReadFinished = true),
+        );
+        releaseMismatchedReceipt.complete();
+        await pumpUntil(() => initialReadFinished, 'initial receipt handled');
+        expect(receipts, hasLength(1));
+        expect(canonicalHistoryStarted, isTrue);
+        expect(find.text(reply), findsOneWidget);
+        expect(find.text(foreignReply), findsNothing);
+        expect(find.text(receiptReply), findsNothing);
+        expect(find.textContaining('Delivery unconfirmed'), findsNothing);
+        expect(warning, findsOneWidget);
+        expect(checkStatus, findsOneWidget);
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        await tester.tap(find.byKey(const ValueKey('chat-queue-toggle')));
+        await tester.pump();
+        if (missingAck) {
+          expect(
+            find.text('Held: awaiting confirmation from Hermes'),
+            findsOneWidget,
+          );
+          expect(find.text('Send pending. Try again.'), findsNothing);
+        }
+        IconButton queueButton(String action, String id) => tester.widget(
+          find.descendant(
+            of: find.byKey(ValueKey('chat-queue-$action-prepared:$id')),
+            matching: find.byType(IconButton),
+          ),
+        );
+        final semantics = tester.ensureSemantics();
+        try {
+          await tester.pump();
+          for (final id in ['queued-first', 'queued-second']) {
+            expect(queueButton('send-now', id).onPressed, isNull);
+            expect(
+              tester.getSemantics(
+                find.byKey(ValueKey('chat-queue-send-now-prepared:$id')),
+              ),
+              matchesSemantics(
+                label: 'Waiting for the previous run',
+                isButton: true,
+                hasEnabledState: true,
+                isEnabled: false,
+                hasTapAction: false,
+              ),
+            );
+            expect(
+              queueButton('send-now', id).tooltip,
+              'Waiting for the previous run',
+            );
+            expect(queueButton('edit', id).onPressed, isNotNull);
+            expect(queueButton('delete', id).onPressed, isNotNull);
+          }
+        } finally {
+          semantics.dispose();
+        }
+        await tester.tap(
+          find.byKey(
+            const ValueKey('chat-queue-send-now-prepared:queued-first'),
+          ),
+        );
+        await tester.pump();
+        expect(receipts, hasLength(1));
+        expect(submits, isEmpty);
+        expect(interrupts, isEmpty);
+        final inconclusive = find.text('Couldn’t confirm the run ended');
+        final checkingStatus = find.widgetWithText(
+          TextButton,
+          'Checking status…',
+        );
+        if (!missingAck) {
+          await tester.tap(checkStatus);
+          await pumpUntil(
+            () => inconclusive.evaluate().isNotEmpty,
+            'inconclusive check',
+          );
+          expect(receipts, hasLength(2));
+          expect(chat.deliveryBlocksDispatch, isTrue);
+          expect(find.text(reply), findsOneWidget);
+          expect(submits, isEmpty);
+          await tester.tap(checkStatus);
+        }
+        final expectedReceiptReads = missingAck ? 2 : 3;
+        await pumpUntil(
+          () => receipts.length == expectedReceiptReads,
+          missingAck
+              ? 'automatic terminal receipt poll'
+              : 'receipt lookup from Check status',
+        );
+        expect(inconclusive, findsNothing);
+        expect(
+          receipts,
+          List.filled(expectedReceiptReads, {
+            'session_id': sessionId,
+            if (missingAck)
+              'submission_id': submissionId
+            else
+              'admission_id': admissionId,
+            'include_result': true,
+            'profile': 'default',
+          }),
+        );
+        expect(terminalWrite.isCompleted, isFalse);
+        expect(find.text(reply), findsOneWidget);
+        if (!missingAck) {
+          expect(checkingStatus, findsOneWidget);
+          expect(tester.widget<TextButton>(checkingStatus).onPressed, isNull);
+        }
+        expect(warning, findsOneWidget);
+        expect(submits, isEmpty);
+
+        if (missingAck) failOutboxWrites = true;
+        releaseExactReceipt.complete();
+        if (missingAck) {
+          await pumpUntil(
+            () => failedOutboxWriteCalls == 1,
+            'rejected terminal write before storage mutation',
+          );
+          expect(
+            secureStore[TurnOutboxStore.storageKeyForTesting],
+            isNot(contains(receiptReply)),
+          );
+          expect(find.text(receiptReply), findsNothing);
+          expect(warning, findsOneWidget);
+          expect(submits, isEmpty);
+          failOutboxWrites = false;
+        }
+        await pumpUntil(
+          () => terminalWrite.isCompleted,
+          'terminal write awaiting acknowledgement',
+        );
+        expect(find.text(reply), findsOneWidget);
+        expect(find.text(receiptReply), findsNothing);
+        expect(
+          secureStore[TurnOutboxStore.storageKeyForTesting],
+          contains(receiptReply),
+        );
+        expect(warning, findsOneWidget);
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        expect(submits, isEmpty);
+        expect(interrupts, isEmpty);
+        expect(queueButton('send-now', 'queued-first').onPressed, isNull);
+
+        if (missingAck) {
+          // Persisted, but the original chat never sees the write return and
+          // never publishes the reply. Restart with no in-memory owner/socket.
+          await awaitCompanionInit(tester);
+          await tester.pumpWidget(const SizedBox.shrink());
+          chat.dispose();
+          releaseTerminalWrite.complete();
+          await tester.pump();
+          Future<ActiveChat> reopen({bool replacement = false}) async {
+            final fresh = TuiGatewayClient(
+              connection,
+              dashboard: _SharedRecoveryDashboard(server.port),
+              heartbeatInterval: Duration.zero,
+            );
+            addTearDown(fresh.close);
+            await tester.runAsync(
+              () => HttpOverrides.runWithHttpOverrides(
+                fresh.connect,
+                _SharedRecoverySocketOverrides(),
+              ),
+            );
+            return mount(fresh, replacement: replacement);
+          }
+
+          // A reused selector and the same canonical ID aren't authorization
+          // to display the former opaque owner's fallback.
+          reportedOwner = 'replacement-owner';
+          final unrelated = await reopen(replacement: true);
+          await pumpUntil(
+            () => replacementOwnerProofs > 0,
+            'replacement owner session verification',
+          );
+          await awaitCompanionInit(tester);
+          await tester.pump();
+          expect(find.text(receiptReply), findsNothing);
+          expect(
+            (await ChatPreviewStore.load(scope)).messages.single['content'],
+            reply,
+          );
+          replacementHistory.complete(const []);
+          await pumpUntil(
+            () => unrelated.messagesLoaded && replacementQueuePreflights > 0,
+            'replacement owner queue dispatch preflight',
+          );
+          for (var frame = 0; frame < 25; frame++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+          expect(submits, isEmpty);
+          expect(
+            replyRestoreAttaches,
+            0,
+            reason: 'reply display must not open a session',
+          );
+          expect(
+            (await TurnOutboxStore().loadAllForChat(
+              connection.id,
+              sessionId,
+              profile: 'default',
+            )).map((turn) => turn.clientTurnId),
+            ['queued-first', 'queued-second', missingId],
+          );
+          expect(receipts, hasLength(expectedReceiptReads + 2));
+          await tester.pumpWidget(const SizedBox.shrink());
+          unrelated.dispose();
+
+          reportedOwner = 'owner';
+          chat = await reopen();
+          await pumpUntil(
+            () => find.text(receiptReply).evaluate().isNotEmpty,
+            'receipt reply restored from a fresh encrypted outbox reader',
+          );
+        } else {
+          releaseTerminalWrite.complete();
+          await pumpUntil(
+            () => warning.evaluate().isEmpty,
+            'terminal warning removal',
+          );
+        }
+        expect(checkStatus, findsNothing);
+        expect(chat.deliveryBlocksDispatch, isFalse);
+        expect(chat.messagesLoaded, isFalse);
+        expect(find.text(receiptReply), findsOneWidget);
+        if (!missingAck) {
+          expect(find.text(reply), findsOneWidget);
+          expect(
+            (await ChatPreviewStore.load(scope)).messages.single['content'],
+            reply,
+          );
+        }
+        expect(
+          (await TurnOutboxStore().loadAllForChat(
+            connection.id,
+            sessionId,
+            profile: 'default',
+          )).map((turn) => turn.clientTurnId),
+          isNot(contains(submissionId)),
+        );
+        expect(
+          receipts,
+          hasLength(expectedReceiptReads + (missingAck ? 3 : 0)),
+        );
+        expect(submits, isEmpty);
+        expect(inconclusive, findsNothing);
+        expect(checkingStatus, findsNothing);
+        canonicalHistory.complete(
+          missingAck
+              ? const [
+                  {'role': 'user', 'content': 'Original prompt', 'row_id': 41},
+                  {'role': 'assistant', 'content': receiptReply, 'row_id': 42},
+                  {
+                    'role': 'user',
+                    'content': 'Independent prompt',
+                    'row_id': 43,
+                  },
+                  {'role': 'assistant', 'content': receiptReply, 'row_id': 44},
+                ]
+              : const [],
+        );
+        if (missingAck) {
+          await tester.tap(find.byKey(const ValueKey('chat-queue-toggle')));
+          await tester.pump();
+        }
+        await pumpUntil(() => submits.isNotEmpty, 'first queued send');
+        expect(submits.map((submit) => submit['submission_id']), [
+          'queued-first',
+        ]);
+        expect(queueButton('send-now', 'queued-second').onPressed, isNull);
+        finishFirstFollower.complete();
+        await pumpUntil(() => submits.length >= 2, 'both queued sends');
+        expect(submits.map((submit) => submit['submission_id']), [
+          'queued-first',
+          'queued-second',
+        ]);
+        await pumpUntil(
+          () => !chat.deliveryBlocksDispatch && !chat.isStreaming,
+          'both queued sends complete',
+        );
+        expect(submits.map((submit) => submit['submission_id']), [
+          'queued-first',
+          'queued-second',
+        ]);
+        if (missingAck) {
+          await pumpUntil(() => chat.messagesLoaded, 'canonical history');
+          final restoredRows = chat
+              .renderSharedReceiptReplies(chat.messages, savedPreview: false)
+              .where((row) => row['content'] == receiptReply)
+              .toList();
+          expect(restoredRows.map((row) => row['row_id']), [44, 42]);
+          expect(
+            restoredRows.every((row) => row['_receiptOnly'] != true),
+            isTrue,
+          );
+        }
+        expect(find.text('Held: attachment file missing'), findsOneWidget);
+        expect(queueButton('send-now', missingId).onPressed, isNull);
+        expect(queueButton('delete', missingId).onPressed, isNotNull);
+        expect(
+          (await TurnOutboxStore().loadAllForChat(
+            connection.id,
+            sessionId,
+            profile: 'default',
+          )).map((turn) => turn.clientTurnId),
+          [missingId],
+        );
+        expect(interrupts, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final (scenario, dormant, wrongOwner) in [
+    ('wakes after exhausted owner reads and real reattach', false, false),
+    ('wakes after exhausted owner reads and dormant reconnect', true, false),
+    ('holds a dormant reconnect under a replacement owner', true, true),
+  ]) {
+    test(
+      'Shared FIFO $scenario',
+      () => HttpOverrides.runWithHttpOverrides(() async {
+        const sessionId = 'shared-outage-session';
+        const predecessorId = 'saved-predecessor';
+        const predecessorAdmission = 'saved-admission';
+        const followers = ['first-follower', 'second-follower'];
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final sockets = <WebSocket>[];
+        final submitted = <String>[];
+        final releaseReattach = Completer<void>();
+        var reattachReads = 0;
+        var replacementOwnerReads = 0;
+        var creates = 0;
+        var failedReads = 0;
+        var predecessorReads = 0;
+        var healthy = false;
+        server.listen((request) async {
+          final socket = await WebSocketTransformer.upgrade(request);
+          sockets.add(socket);
+          final socketNumber = sockets.length;
+          socket.add(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'method': 'event',
+              'params': {
+                'type': 'gateway.ready',
+                'payload': {
+                  'session_authority': true,
+                  'replay_epoch': 'socket-$socketNumber',
+                },
+              },
+            }),
+          );
+          await for (final raw in socket) {
+            final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+            final params = frame['params'] as Map<String, dynamic>;
+            final method = frame['method'];
+            final ownerRead =
+                method == 'session.info' && params['profile'] == 'default';
+            if (method == 'session.create') creates++;
+            if (ownerRead && socketNumber > 1) replacementOwnerReads++;
+            if (!healthy && ownerRead) {
+              failedReads++;
+              socket.add(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': frame['id'],
+                  'error': {
+                    'code': 5001,
+                    'message': 'Owner read temporarily unavailable',
+                  },
+                }),
+              );
+              continue;
+            }
+            final reconnectProof = dormant
+                ? method == 'session.active_list'
+                : method == 'session.resume' && params['omit_messages'] == true;
+            if (method == 'prompt.receipt' &&
+                params['admission_id'] == predecessorAdmission) {
+              predecessorReads++;
+            }
+            if (method == 'prompt.submit') {
+              submitted.add(params['submission_id'] as String);
+            }
+            final response = jsonEncode({
+              'jsonrpc': '2.0',
+              'id': frame['id'],
+              'result': switch (method) {
+                'gateway.capabilities' => {
+                  'per_session_exclusive_submit': true,
+                },
+                'runtime.describe' => {
+                  'profile_id': 'owner',
+                  'capabilities': ['durable-admission-v1'],
+                },
+                'session.active_list' => {
+                  'sessions': [
+                    if (!dormant || socketNumber == 1 || submitted.isNotEmpty)
+                      {
+                        'id': sessionId,
+                        'session_key': sessionId,
+                        'status': 'idle',
+                      },
+                  ],
+                },
+                'session.resume' || 'session.activate' => {
+                  'session_id': sessionId,
+                  'stored_session_id': sessionId,
+                  'info': {'profile_id': 'owner'},
+                  'messages': [],
+                  'status': 'idle',
+                },
+                'session.info' => {
+                  'profile_id': wrongOwner && socketNumber > 1
+                      ? 'replacement-owner'
+                      : 'owner',
+                },
+                'prompt.receipt' => {
+                  'status': 'terminal',
+                  'outcome': 'completed',
+                  'admission_id': params['admission_id'],
+                  'submission_id': predecessorId,
+                  'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                },
+                'prompt.submit' => {
+                  'status': 'queued',
+                  'admission_id': 'admission-${submitted.last}',
+                  'ref': {'session_id': sessionId, 'profile_id': 'owner'},
+                },
+                _ => <String, dynamic>{},
+              },
+            });
+            if (reconnectProof &&
+                socketNumber > 1 &&
+                !releaseReattach.isCompleted) {
+              reattachReads++;
+              // Hold only the response. Keep reading the wire so an early
+              // ownership check or prompt cannot pass unseen in this fixture.
+              unawaited(
+                releaseReattach.future.then((_) {
+                  if (socket.readyState == WebSocket.open) socket.add(response);
+                }),
+              );
+              continue;
+            }
+            socket.add(response);
+            if (method == 'prompt.submit') {
+              socket.add(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'method': 'event',
+                  'params': {
+                    'type': 'message.complete',
+                    'session_id': sessionId,
+                    'seq': submitted.length,
+                    'payload': {
+                      'admission_id': 'admission-${submitted.last}',
+                      'text': 'Done',
+                    },
+                  },
+                }),
+              );
+            }
+          }
+        });
+        final base = 'http://127.0.0.1:${server.port}';
+        final connection = SavedConnection(
+          id: 'shared-outage-test',
+          label: 'Shared outage fixture',
+          host: '127.0.0.1',
+          port: server.port,
+          apiKey: 'k',
+          dashboardUrl: base,
+          kind: InstanceKind.homelab,
+        );
+        final client = TuiGatewayClient(
+          connection,
+          dashboard: _SharedRecoveryDashboard(server.port),
+          heartbeatInterval: Duration.zero,
+        );
+        final chat = ActiveChat(
+          connection: connection,
+          sessionId: sessionId,
+          sessionTitle: 'Outage',
+          initialStoredSessionId: sessionId,
+          sessionProfile: 'default',
+          notifications: null,
+          onTerminal: () {},
+          api: ApiClient(
+            baseUrl: base,
+            apiKey: 'k',
+            httpClient: MockClient(
+              (_) async => http.Response('not found', 404),
+            ),
+          ),
+          desktopGateway: client,
+          attachDesktopRuntimeOnLoad: true,
+          storedMessageLoader: (_, _) async => const [],
+        );
+        addTearDown(() async {
+          chat.dispose();
+          if (!releaseReattach.isCompleted) releaseReattach.complete();
+          await client.close();
+          await Future.wait(sockets.map((socket) => socket.close()));
+          await server.close(force: true);
+        });
+        Future<void> until(bool Function() ready, String boundary) async {
+          for (var i = 0; i < 400; i++) {
+            if (ready()) return;
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          fail(
+            'Did not reach $boundary (failed reads: $failedReads, submits: $submitted)',
+          );
+        }
+
+        await chat.loadMessages(profile: 'default');
+        await until(
+          () => chat.desktopRuntimeSessionId == sessionId,
+          'initial attachment',
+        );
+        final outbox = TurnOutboxStore();
+        PreparedTurn row(
+          String id, {
+          int? order,
+          PreparedSharedPrompt? receipt,
+        }) => PreparedTurn(
+          connectionId: connection.id,
+          sessionId: sessionId,
+          clientTurnId: id,
+          createdAtMs: 1,
+          updatedAtMs: 1,
+          text: id,
+          model: '',
+          profile: 'default',
+          attachments: const [],
+          queued: order != null,
+          queueOrder: order,
+          queueDashboardBase: order == null ? null : base,
+          queueProfileId: order == null ? null : 'owner',
+          sharedPrompt: receipt,
+          state: receipt == null
+              ? PreparedTurnState.prepared
+              : PreparedTurnState.accepted,
+          transport: receipt == null
+              ? PreparedTurnTransport.unknown
+              : PreparedTurnTransport.sharedDesktop,
+        );
+        final original = row(
+          predecessorId,
+          receipt: PreparedSharedPrompt(
+            dashboardBase: base,
+            sessionId: sessionId,
+            profileId: 'owner',
+            profileSelector: 'default',
+            submissionId: predecessorId,
+            admissionId: predecessorAdmission,
+          ),
+        );
+        final queued = [
+          for (final (i, id) in followers.indexed) row(id, order: i),
+        ];
+        for (final turn in [original, ...queued]) {
+          await outbox.save(turn);
+        }
+        chat.registerSharedRecovery(original, outbox);
+        expect(chat.deliveryBlocksDispatch, isTrue);
+        await chat.restoreQueuedTurns(queued, outbox);
+        expect(submitted, isEmpty);
+        await chat.reconcileAmbiguousTurn(original, outbox);
+        // One initial owner read and all three automatic retries fail preclaim.
+        await until(() => failedReads == 4, 'retry budget exhaustion');
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(predecessorReads, 1);
+        expect(chat.deliveryBlocksDispatch, isFalse);
+        expect(submitted, isEmpty);
+        expect(chat.queuedMessages, followers);
+
+        await sockets.single.close(WebSocketStatus.goingAway, 'fixture outage');
+        await until(
+          () => reattachReads == 1,
+          'replacement socket reattach request',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(chat.desktopRuntimeSessionId, isNull);
+        expect(submitted, isEmpty);
+        expect(replacementOwnerReads, 0);
+        healthy = true;
+        releaseReattach.complete();
+        if (dormant) {
+          await until(
+            () => chat.transportStatus.state == ChatTransportState.connected,
+            'valid dormant reconnect',
+          );
+        } else {
+          await until(
+            () => chat.desktopRuntimeSessionId == sessionId,
+            'verified reattach',
+          );
+        }
+        if (wrongOwner) {
+          await until(
+            () => replacementOwnerReads == 1,
+            'replacement owner check',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          expect(submitted, isEmpty);
+          expect(creates, 0);
+          expect(chat.queuedMessages, followers);
+          expect(chat.desktopRuntimeSessionId, isNull);
+          return;
+        }
+        await until(
+          () => submitted.length >= 2,
+          'automatic follower dispatch after reattach',
+        );
+        await until(
+          () => chat.queuedMessages.isEmpty && !chat.isStreaming,
+          'FIFO settlement',
+        );
+        expect(sockets, hasLength(2));
+        expect(failedReads, 4);
+        expect(replacementOwnerReads, 2);
+        expect(creates, 0);
+        expect(
+          submitted,
+          followers,
+          reason: 'each follower once, no predecessor resend',
+        );
+      }, _SharedRecoverySocketOverrides()),
+    );
+  }
+
+  testWidgets('stale unconfirmed card cannot resend a completed turn', (
+    tester,
+  ) async {
+    const prompt = 'original prompt';
+    const reply = 'original final assistant reply';
+    final gateway = _SubmissionGateway();
+    var attempts = 0;
+    final chat = await pumpChat(
+      tester,
+      connection: _remoteConn('stale-shared-warning-probe'),
+      desktopGateway: gateway,
+      messagesLoaded: true,
+      messages: const [
+        {'role': 'assistant', 'content': reply},
+        {
+          'role': 'assistant_error',
+          'content': 'Delivery unconfirmed. Follow-ups stay on this device.',
+          '_prompt': prompt,
+          '_clientTurnId': 'original-client-turn',
+        },
+        {'role': 'user', 'content': prompt},
+      ],
+      chatState: ChatPipelineState.completed,
+      sendAttemptObserver: () => attempts++,
+    );
+    await tester.pump();
+    expect(chat.deliveryBlocksDispatch, isFalse);
+    expect(find.text(reply), findsOneWidget);
+    final retry = find.text('↺ reintentar');
+    if (retry.evaluate().isNotEmpty) {
+      await tester.ensureVisible(retry);
+      await tester.tap(retry);
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(
+      gateway.submissions,
+      isEmpty,
+      reason: 'stale status must not submit a second prompt',
+    );
+    expect(retry, findsNothing);
+    expect(find.textContaining('Delivery unconfirmed'), findsNothing);
+    expect(attempts, 0);
+  });
+
   testWidgets(
     'Reintentar reenvía el prompt cuando el servidor no tiene el turno',
     (tester) async {
@@ -17987,6 +19767,376 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'reopen hides an unconfirmed linked draft without clearing storage',
+    (tester) async {
+      final connection = _remoteConn('linked-shared-draft');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final marker = PreparedTurn(
+        connectionId: connection.id,
+        sessionId: 'sess-test',
+        clientTurnId: 'hidden-draft',
+        createdAtMs: now,
+        updatedAtMs: now,
+        text: 'do not resend this',
+        attachments: const [],
+        model: '',
+        profile: 'default',
+        state: PreparedTurnState.ambiguous,
+        transport: PreparedTurnTransport.sharedDesktop,
+      );
+      secureStore['chat_turn_outbox_v1'] = jsonEncode({
+        marker.storageId: marker.toJson(),
+      });
+      final key = ChatDraftStore.keyForTesting(
+        connection.id,
+        'sess-test',
+        profile: 'default',
+      );
+      secureStore[key] = jsonEncode({
+        'savedAt': now,
+        'text': marker.text,
+        'attachments': [],
+        'preparedTurnClientTurnId': marker.clientTurnId,
+      });
+      await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: _SubmissionGateway(),
+      );
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller?.text,
+        isEmpty,
+      );
+      expect(secureStore[key], isNotNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(secureStore[key], isNotNull);
+    },
+  );
+
+  testWidgets(
+    'Shared no-ACK recovery rejects an unsupported attachment before enqueue',
+    (tester) async {
+      mockCompanionStorage();
+      final directory = Directory.systemTemp.createTempSync('shared-followup-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/fixture.txt')
+        ..writeAsStringSync('local fixture');
+      final attachment = AttachmentDraft(
+        localId: 'shared-follow-up-file',
+        type: AttachmentType.document,
+        name: 'fixture.txt',
+        mimeType: 'text/plain',
+        sizeBytes: file.lengthSync(),
+        localPath: file.path,
+      );
+      final connection = _remoteConn('conn-shared-no-ack');
+      final gateway = _SubmissionGateway();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final previous = PreparedTurn(
+        connectionId: connection.id,
+        sessionId: 'sess-test',
+        clientTurnId: 'lost-ack-predecessor',
+        createdAtMs: now,
+        updatedAtMs: now,
+        text: 'Previous message, not a draft',
+        attachments: const [],
+        model: '',
+        profile: 'default',
+        state: PreparedTurnState.ambiguous,
+        transport: PreparedTurnTransport.sharedDesktop,
+      );
+      secureStore['chat_turn_outbox_v1'] = jsonEncode({
+        previous.storageId: previous.toJson(),
+      });
+      secureStore[ChatDraftStore.keyForTesting(
+        connection.id,
+        'sess-test',
+        profile: 'default',
+      )] = jsonEncode({
+        'savedAt': now,
+        'text': 'A different draft',
+        'attachments': [attachment.toJson()],
+      });
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: gateway,
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      final field = find.byType(TextField);
+      expect(
+        tester.widget<TextField>(field).controller?.text,
+        'A different draft',
+      );
+      expect(
+        find.text('Couldn’t confirm Hermes received the message'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('attachment-card-shared-follow-up-file')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(chat.queuedEntries, isEmpty);
+      expect(
+        tester.widget<TextField>(field).controller?.text,
+        'A different draft',
+      );
+      expect(
+        find.byKey(const ValueKey('attachment-card-shared-follow-up-file')),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Shared Gateway attachment staging is unavailable'),
+        findsOneWidget,
+      );
+      expect(
+        await chat.resolveAmbiguousRetryFromTranscript(previous),
+        AmbiguousRetryEvidence.unknown,
+      );
+      expect(gateway.submissions, isEmpty);
+      final stored = jsonDecode(secureStore['chat_turn_outbox_v1']!) as Map;
+      expect(stored.keys, [previous.storageId]);
+    },
+  );
+
+  for (final (holdWrite, leaveImmediately) in [
+    (1, false),
+    (2, false),
+    (1, true),
+    (2, true),
+  ]) {
+    testWidgets('composer cancels Shared attachment enqueue at write $holdWrite'
+        '${leaveImmediately ? ' and leaves immediately' : ''}', (tester) async {
+      mockCompanionStorage();
+      final directory = Directory.systemTemp.createTempSync('shared-cancel-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final file = File('${directory.path}/fixture.txt')
+        ..writeAsStringSync('local fixture');
+      final attachment = AttachmentDraft(
+        localId: 'shared-cancel-file',
+        type: AttachmentType.document,
+        name: 'fixture.txt',
+        mimeType: 'text/plain',
+        sizeBytes: file.lengthSync(),
+        localPath: file.path,
+      );
+      final connection = _remoteConn('conn-shared-cancel-$holdWrite');
+      final gateway = _PickerOwnerGateway(connection, shared: true);
+      gateway.ready.complete();
+      const draftText = 'Keep this draft';
+      secureStore[ChatDraftStore.keyForTesting(
+        connection.id,
+        'sess-test',
+        profile: 'default',
+      )] = jsonEncode({
+        'savedAt': DateTime.now().millisecondsSinceEpoch,
+        'text': draftText,
+        'attachments': [attachment.toJson()],
+      });
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: gateway,
+        chatState: holdWrite == 2
+            ? ChatPipelineState.streaming
+            : ChatPipelineState.idle,
+        attachDesktopRuntimeOnLoad: false,
+        initialPreferences: {'approval_global_mode': 'yolo'},
+      );
+      // The test may dispose the whole app mid-write. Finish unrelated
+      // companion startup before arming the outbox and draft timing checks.
+      await awaitCompanionInit(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      final field = find.byType(TextField);
+      final chip = find.byKey(
+        const ValueKey('attachment-card-shared-cancel-file'),
+      );
+      expect(tester.widget<TextField>(field).controller?.text, draftText);
+      expect(chip, findsOneWidget);
+
+      const latestText = 'Latest text before cancelling';
+      if (leaveImmediately) await tester.enterText(field, latestText);
+      // Hold the reply after the platform has written the reservation bytes.
+      const outboxKey = 'chat_turn_outbox_v1';
+      final held = Completer<void>();
+      final release = Completer<void>();
+      final cancel = find.byKey(const ValueKey('cancel-attachment-send'));
+      var cancelWasTappable = false;
+      var writes = 0;
+      afterOutboxWrite = () async {
+        if (++writes != holdWrite) return;
+        held.complete();
+        await release.future;
+      };
+      try {
+        final send = find.byKey(const ValueKey('send'));
+        expect(send.hitTestable(), findsOneWidget);
+        await tester.runAsync(() => tester.tap(send));
+        for (var frame = 0; frame < 100 && !held.isCompleted; frame++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
+        expect(held.isCompleted, isTrue, reason: 'outbox writes: $writes');
+        final stored = jsonDecode(secureStore[outboxKey]!) as Map;
+        final reservation = stored.values.single as Map;
+        expect(
+          reservation['queue_promotion_token'],
+          startsWith(holdWrite == 1 ? 'reserved:' : 'promoting:'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 230));
+        expect(gateway.sharedFiles, isEmpty);
+        expect(gateway.submissions, isEmpty);
+        expect(find.byKey(const ValueKey('stop')).hitTestable(), findsNothing);
+        cancelWasTappable = cancel.hitTestable().evaluate().length == 1;
+        if (cancelWasTappable) await tester.tap(cancel);
+        if (leaveImmediately) {
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+      } finally {
+        release.complete();
+        afterOutboxWrite = null;
+      }
+
+      for (var frame = 0; frame < 50; frame++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (!leaveImmediately &&
+            tester.widget<TextField>(field).enabled == true) {
+          break;
+        }
+      }
+      expect(
+        cancelWasTappable,
+        isTrue,
+        reason: 'composer must offer local cancel',
+      );
+      expect(cancel.hitTestable(), findsNothing);
+      expect(chat.queuedEntries, isEmpty);
+      expect(gateway.sharedFiles, isEmpty);
+      expect(gateway.legacyFiles, isEmpty);
+      expect(gateway.submissions, isEmpty);
+      expect(gateway.interrupts, isEmpty);
+      if (holdWrite == 2) expect(chat.state, ChatPipelineState.streaming);
+      // A recovery read hides unapproved reservations, so inspect raw bytes too.
+      expect(jsonDecode(secureStore[outboxKey] ?? '{}'), isEmpty);
+      const editedText = 'Edited after cancelling';
+      if (!leaveImmediately) {
+        expect(tester.widget<TextField>(field).controller?.text, draftText);
+        expect(chip, findsOneWidget);
+        expect(tester.widget<TextField>(field).enabled, isTrue);
+        await tester.enterText(field, editedText);
+        expect(find.text(editedText), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 650));
+      }
+      expect(
+        await TurnOutboxStore().loadAllForChat(
+          connection.id,
+          'sess-test',
+          profile: 'default',
+        ),
+        isEmpty,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final reopenedGateway = _PickerOwnerGateway(connection, shared: true);
+      reopenedGateway.ready.complete();
+      final reopenedChat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: reopenedGateway,
+        attachDesktopRuntimeOnLoad: false,
+      );
+      await awaitCompanionInit(tester);
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(
+        tester.widget<TextField>(field).controller?.text,
+        leaveImmediately ? latestText : editedText,
+      );
+      expect(chip, findsOneWidget);
+      expect(tester.widget<TextField>(field).enabled, isTrue);
+      expect(reopenedChat.queuedEntries, isEmpty);
+      expect(reopenedGateway.sharedFiles, isEmpty);
+      expect(reopenedGateway.submissions, isEmpty);
+    });
+  }
+
+  testWidgets(
+    'unconfirmed predecessor queues a follow-up only after durable save',
+    (tester) async {
+      final gateway = _SubmissionGateway();
+      final connection = _remoteConn('conn-unconfirmed-successor');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final predecessor = PreparedTurn(
+        connectionId: connection.id,
+        sessionId: 'sess-test',
+        clientTurnId: 'unknown-predecessor',
+        createdAtMs: now,
+        updatedAtMs: now,
+        text: 'Previous message',
+        attachments: const [],
+        model: 'hermes-agent',
+        profile: '',
+        transport: PreparedTurnTransport.rest,
+        state: PreparedTurnState.ambiguous,
+        restoresComposer: false,
+      );
+      secureStore['chat_turn_outbox_v1'] = jsonEncode({
+        predecessor.storageId: predecessor.toJson(),
+      });
+      final chat = await pumpChat(
+        tester,
+        connection: connection,
+        desktopGateway: gateway,
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(chat.awaitingDurableTurnRecovery, isTrue);
+
+      final field = find.byType(TextField);
+      final send = find.byKey(const ValueKey('send'));
+      const next = 'Follow-up stays on this device';
+      await tester.enterText(field, next);
+      await tester.pump(const Duration(milliseconds: 400));
+      failOutboxWrites = true;
+      await tester.tap(send);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.widget<TextField>(field).controller?.text, next);
+      expect(chat.queuedMessages, isEmpty);
+      expect(gateway.submissions, isEmpty);
+
+      failOutboxWrites = false;
+      await tester.tap(send);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(chat.queuedMessages, [next]);
+      expect(tester.widget<TextField>(field).controller?.text, isEmpty);
+      expect(gateway.submissions, isEmpty);
+      final stored = jsonDecode(secureStore['chat_turn_outbox_v1']!) as Map;
+      expect(stored, hasLength(2));
+      expect(
+        stored.values.singleWhere(
+          (value) => value['client_turn_id'] == predecessor.clientTurnId,
+        )['state'],
+        'ambiguous',
+      );
+      final queued = stored.values.singleWhere(
+        (value) => value['queued'] == true,
+      );
+      expect(queued['text'], next);
+      expect(queued['queue_order'], isA<int>());
+      expect(find.textContaining('Queued on this device'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('si Keystore no guarda la outbox no toca el transporte', (
     tester,
   ) async {
@@ -18030,6 +20180,8 @@ void main() {
     expect(find.byType(TextField), findsOneWidget);
   });
 
+  final assistantName = find.byKey(const ValueKey('assistant-header-name'));
+
   testWidgets('los mensajes del ActiveChat aparecen en la lista', (
     tester,
   ) async {
@@ -18045,8 +20197,8 @@ void main() {
     expect(find.byType(ListView), findsOneWidget);
     expect(find.textContaining('hola mundo'), findsOneWidget);
     expect(find.textContaining('Hola, soy Hermes'), findsOneWidget);
-    expect(find.text('Hermes Console'), findsOneWidget);
-    final agentLabel = tester.widget<Text>(find.text('Hermes Console'));
+    final agentLabel = tester.widget<Text>(assistantName);
+    expect(agentLabel.data, 'hconsole');
     expect(agentLabel.style?.fontSize, greaterThanOrEqualTo(12.5));
     expect(
       find.byIcon(Icons.edit_outlined),
@@ -18226,7 +20378,7 @@ void main() {
         find.byKey(const ValueKey('assistant-header-working')),
         findsOneWidget,
       );
-      expect(find.text('Hermes Console'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(tester.takeException(), isNull);
     },
   );
@@ -18248,7 +20400,7 @@ void main() {
         find.byKey(const ValueKey('assistant-header-working')),
         findsOneWidget,
       );
-      expect(find.text('Hermes Console'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(tester.takeException(), isNull);
     },
   );
@@ -18278,7 +20430,7 @@ void main() {
       );
 
       expect(find.byType(ToolActivityGroup), findsOneWidget);
-      expect(find.text('Hermes Console'), findsNothing);
+      expect(assistantName, findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -18322,7 +20474,7 @@ void main() {
         find.byKey(const ValueKey('assistant-header-working')),
         findsOneWidget,
       );
-      expect(find.text('Hermes Console'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(tester.takeException(), isNull);
     },
   );
@@ -18434,28 +20586,50 @@ void main() {
   testWidgets('los controles del chat se abren como ventana flotante', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     await pumpChat(tester);
 
     await tester.tap(find.byKey(const ValueKey('chat-control-trigger')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 240));
 
-    expect(find.byKey(const ValueKey('chat-control-dialog')), findsOneWidget);
+    final surface = find.byKey(const ValueKey('chat-control-dialog'));
+    expect(surface, findsOneWidget);
     expect(find.byType(BottomSheet), findsNothing);
     expect(find.text('Modelo y razonamiento'), findsNothing);
     expect(find.text('Preferencias'), findsNothing);
     expect(find.text('Densidad del chat'), findsNothing);
     expect(find.text('Agentes y subagentes'), findsNothing);
     expect(find.text('Artefactos'), findsOneWidget);
-    final surfaceSize = tester.getSize(
-      find.byKey(const ValueKey('chat-control-dialog')),
-    );
+    final surfaceSize = tester.getSize(surface);
     expect(surfaceSize.width, lessThanOrEqualTo(520));
     expect(
       surfaceSize.height,
       lessThan(480),
       reason: 'the menu should fit its actions instead of filling the viewport',
     );
+    final scrollable = find.descendant(
+      of: surface,
+      matching: find.byType(Scrollable),
+    );
+    final delete = find.byKey(const ValueKey('chat-control-delete'));
+    await tester.scrollUntilVisible(delete, 100, scrollable: scrollable);
+    expect(delete.hitTestable(), findsOneWidget);
+
+    tester.view.physicalSize = const Size(800, 900);
+    await tester.pump();
+    final contentSize = tester.getSize(surface);
+    expect(contentSize.height, greaterThan(surfaceSize.height));
+    expect(
+      tester.state<ScrollableState>(scrollable).position.maxScrollExtent,
+      0,
+    );
+    tester.view.physicalSize = const Size(800, 1100);
+    await tester.pump();
+    expect(tester.getSize(surface), contentSize);
     expect(tester.takeException(), isNull);
   });
 
@@ -19389,6 +21563,80 @@ void main() {
     },
   );
 
+  testWidgets('active Activity bar follows transport-only changes', (
+    tester,
+  ) async {
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: _UiRewindGateway(),
+      connection: _remoteConn('conn-active-activity-transport'),
+      chatState: ChatPipelineState.executing,
+    );
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    final host = find.byKey(const ValueKey('chat-activity-pill'));
+    final strings = Strings.of(tester.element(host));
+    String? headline() =>
+        tester.widget<ActivityTaskLingerHost>(host).snapshot.headline;
+    final status =
+        chat.transportStatusListenable as ValueNotifier<ChatTransportStatus>;
+    expect(chat.isStreaming, isTrue);
+    expect(headline(), strings.chaPipelineExecuting);
+
+    status.value = ChatTransportStatus(
+      ChatTransportState.reconnecting,
+      disconnectedSince: DateTime.now(),
+    );
+    await tester.pump();
+    expect(headline(), strings.chaConnectionLostReconnecting);
+
+    status.value = chat.transportStatus;
+    await tester.pump();
+    expect(headline(), strings.chaPipelineExecuting);
+  });
+
+  testWidgets('chat has no top reconnect banner during a prolonged loss', (
+    tester,
+  ) async {
+    const retainedReply = 'The previous reply stays visible.';
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: _UiRewindGateway(),
+      connection: _remoteConn('conn-no-top-reconnect-banner'),
+      messages: const [
+        {'role': 'assistant', 'content': retainedReply},
+      ],
+    );
+    // Exercise the screen at the transport-status boundary without waiting
+    // for wall-clock time or performing a real socket reconnect.
+    final status =
+        chat.transportStatusListenable as ValueNotifier<ChatTransportStatus>;
+    final since = DateTime.now().subtract(const Duration(minutes: 6));
+    const banner = ValueKey('chat-connection-recovery-row');
+    for (final state in [
+      ChatTransportState.offline,
+      ChatTransportState.reconnecting,
+    ]) {
+      status.value = ChatTransportStatus(state, disconnectedSince: since);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(banner), findsNothing);
+      expect(find.text(retainedReply), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget);
+    }
+
+    final reconnected = find.byKey(
+      const ValueKey('hermes-notice-chat-transport-reconnected'),
+    );
+    status.value = chat.transportStatus;
+    await tester.pump();
+    expect(reconnected, findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(reconnected, findsOneWidget);
+    expect(find.byKey(banner), findsNothing);
+  });
+
   testWidgets(
     'banner de auth Dashboard se cierra y reaparece cuando vuelve a exigirse',
     (tester) async {
@@ -19993,7 +22241,15 @@ void main() {
       );
 
       final edit = find.byIcon(Icons.edit_outlined);
-      await tester.ensureVisible(edit);
+      // The reply controls take their own row. Scroll the previous message into
+      // view instead of assuming the compact keyboard viewport built it.
+      await tester.scrollUntilVisible(
+        edit,
+        80,
+        scrollable: find
+            .descendant(of: chatListFinder(), matching: find.byType(Scrollable))
+            .first,
+      );
       await tester.pumpAndSettle();
       expect(edit.hitTestable(), findsOneWidget);
       await tester.tap(edit);
@@ -20505,7 +22761,8 @@ void main() {
       expect(activeCompanion.size, 44);
       expect(activeCompanion.mood, HermesSparkMood.thinking);
       expect(activeCompanion.animate, isTrue);
-      final activeHeader = tester.getRect(find.text('Hermes Console'));
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
+      final activeHeader = tester.getRect(assistantName);
       final activeAnswer = tester.getRect(
         find.textContaining('PUBLIC_ACTIVE_ANSWER'),
       );
@@ -20529,8 +22786,9 @@ void main() {
       expect(finishedCompanion.animate, isFalse);
       // Terminado: la línea bajo el título es el desplegable apagado del turno.
       expect(find.textContaining('Pensó'), findsOneWidget);
+      expect(tester.widget<Text>(assistantName).data, 'hconsole');
       expect(
-        tester.getRect(find.text('Hermes Console')).left,
+        tester.getRect(assistantName).left,
         closeTo(activeHeader.left, 0.5),
       );
       expect(
@@ -23275,6 +25533,58 @@ void main() {
     });
   }
 
+  testWidgets('stream reveal sleeps while caught up and resumes on new text', (
+    tester,
+  ) async {
+    final gateway = _UiRewindGateway();
+    final probe = ChatPerformanceProbe();
+    final chat = await pumpChat(
+      tester,
+      connection: _remoteConn('conn-stream-reveal-idle'),
+      desktopGateway: gateway,
+      performanceProbe: probe,
+    );
+    addTearDown(chat.dispose);
+    await chat.send(fullText: 'test', model: 'hermes-agent', history: const []);
+    gateway.emit('message.start');
+    const first = 'The first part is now visible.';
+    const second = ' More text arrived after the pause.';
+    await pumpDesktopDelta(
+      tester,
+      gateway,
+      chat,
+      first,
+      expectedFragment: first,
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.textContaining(first), findsOneWidget);
+    expect(chat.isStreaming, isTrue);
+    final caughtUpTicks = probe.streamingRevealTicks;
+    expect(caughtUpTicks, greaterThan(0));
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(probe.streamingRevealTicks - caughtUpTicks, 0);
+
+    await pumpDesktopDelta(
+      tester,
+      gateway,
+      chat,
+      second,
+      expectedFragment: second,
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(probe.streamingRevealTicks, greaterThan(caughtUpTicks));
+    expect(find.textContaining('$first$second'), findsOneWidget);
+
+    gateway.emit('message.complete', const {'text': '$first$second'});
+    for (var frame = 0; frame < 60 && chat.isStreaming; frame++) {
+      await tester.pump(const Duration(milliseconds: 33));
+    }
+    await tester.pump();
+    expect(chat.isStreaming, isFalse);
+    expect(find.textContaining('$first$second'), findsOneWidget);
+  });
+
   testWidgets('scroll durante streaming conserva todo el texto ya recibido', (
     tester,
   ) async {
@@ -25074,7 +27384,7 @@ void main() {
       find.text(
         'Mensaje en cola: se enviará como siguiente turno cuando Hermes termine.',
       ),
-      findsOneWidget,
+      findsNothing,
     );
     final queueToggle = find.byKey(const ValueKey('chat-queue-toggle'));
     expect(queueToggle, findsOneWidget);
@@ -27496,6 +29806,44 @@ void main() {
       );
     },
   );
+
+  testWidgets('Bot Chat header stops showing work on terminal Activity proof', (
+    tester,
+  ) async {
+    final chat = await pumpChat(
+      tester,
+      desktopGateway: _UiRewindGateway(),
+      connection: _remoteConn('conn-bot-terminal-activity'),
+      chatState: ChatPipelineState.executing,
+      session: const Session(
+        id: 'mob-bot-terminal-activity',
+        lineageRootId: 'stored-bot-terminal-activity',
+        title: 'Bot Chat',
+        model: 'hermes-agent',
+        source: 'bot-mode',
+        messageCount: 0,
+        isActive: false,
+        preview: '',
+        startedAt: 1,
+        profile: 'infra',
+      ),
+    );
+    final subtitle = find.byKey(const ValueKey('bot-chat-header-subtitle'));
+    String? header() => tester.widget<Text>(subtitle).data;
+    final pill = find.byKey(const ValueKey('chat-activity-pill'));
+    bool pillHasTurn() =>
+        tester.widget<ActivityTaskLingerHost>(pill).snapshot.turnActive;
+    expect(header(), contains('Working'));
+    expect(pillHasTurn(), isTrue);
+
+    // This seeded, never-submitted chat is at epoch zero. Exercise the same
+    // proof publication used by the recovery test without changing its state.
+    (chat.turnActivityProofListenable as ValueNotifier<int?>).value = 0;
+    await tester.pump();
+    expect(chat.isStreaming, isTrue);
+    expect(pillHasTurn(), isFalse);
+    expect(header(), '@infra');
+  });
 
   testWidgets('Bot Chat chrome leads with bot identity, not the model picker', (
     tester,

@@ -1,28 +1,39 @@
-import 'bot_mention_text.dart';
 import 'package:markdown/markdown.dart' as md;
+
+import 'bot_mention_text.dart';
+import 'web_citation_markdown.dart';
 
 /// Texto que se copia desde un mensaje escrito por la propia persona.
 ///
 /// Se mantiene separado del copiado de respuestas para poder preservar el
 /// contrato de round-trip del mensaje original.
-String userMessageClipboardText(String markdown) => stripBotMentionNote(markdown);
+String userMessageClipboardText(String markdown) =>
+    stripBotMentionNote(markdown);
 
 /// Convierte el Markdown de un mensaje en el texto legible que ve el usuario.
 ///
 /// Se usa únicamente al copiar mensajes completos. Los botones específicos de
 /// código y diagnóstico deben seguir copiando su contenido literal.
-String markdownToClipboardText(String markdown) {
+String markdownToClipboardText(
+  String markdown, {
+  bool includeLinkUrls = false,
+  bool allowPartialWebCitations = false,
+}) {
   if (markdown.isEmpty) return '';
 
   final document = md.Document(
     extensionSet: md.ExtensionSet.gitHubFlavored,
+    inlineSyntaxes: webCitationSyntaxes(
+      markdown,
+      streaming: allowPartialWebCitations,
+    ),
     // El AST se usa como representación de texto, no para generar HTML. Si se
     // deja activo, operadores y comillas de código llegan como `&gt;`/`&quot;`.
     encodeHtml: false,
   );
-  final rendered = _ClipboardMarkdownRenderer().render(
-    document.parse(markdown),
-  );
+  final rendered = _ClipboardMarkdownRenderer(
+    includeLinkUrls,
+  ).render(document.parse(markdown));
   return rendered.replaceAll('\r\n', '\n').replaceAll(RegExp(r'^\n+|\n+$'), '');
 }
 
@@ -61,6 +72,10 @@ String markdownToCompactText(String markdown) {
 }
 
 class _ClipboardMarkdownRenderer {
+  const _ClipboardMarkdownRenderer(this.includeLinkUrls);
+
+  final bool includeLinkUrls;
+
   String render(List<md.Node> nodes) => _renderBlocks(nodes);
 
   String _renderBlocks(List<md.Node>? nodes) {
@@ -96,7 +111,15 @@ class _ClipboardMarkdownRenderer {
         return _renderInline(node.children);
       case 'a':
         final label = _renderInline(node.children);
-        return label.isNotEmpty ? label : (node.attributes['href'] ?? '');
+        final href = node.attributes['href'] ?? '';
+        if (label.isEmpty) return href;
+        final scheme = Uri.tryParse(href)?.scheme;
+        if (includeLinkUrls &&
+            label != href &&
+            (scheme == 'https' || scheme == 'http')) {
+          return '$label ($href)';
+        }
+        return label;
       case 'img':
         return node.attributes['alt'] ?? '';
       case 'br':

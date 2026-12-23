@@ -944,6 +944,9 @@ void main() {
 
     // Sin dock no hay tiles de destino…
     expect(find.byKey(const ValueKey('bot-mode-floating-dock')), findsNothing);
+    final viewport = find.byType(Scrollable).hitTestable().first;
+    final screen = tester.getRect(find.byType(Scaffold).first);
+    expect(tester.getRect(viewport).bottom, screen.bottom);
     expect(
       find.byKey(const ValueKey('mission-destination-work')),
       findsNothing,
@@ -1844,6 +1847,38 @@ void main() {
     expect(find.byKey(const ValueKey('mission-create-agent')), findsOneWidget);
   });
 
+  testWidgets('Analytics opens from Mission Control and shows recorded usage', (
+    tester,
+  ) async {
+    final manager = await _manager();
+    await tester.pumpWidget(
+      _host(
+        manager: manager,
+        connection: _connection.copyWith(readOnly: true),
+        snapshot: _snapshot(
+          profiles: const [AgentProfile(name: 'infra')],
+          sessions: [_session('session-infra', 'infra')],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final entry = find.byTooltip('Analytics & Insights');
+    expect(entry.hitTestable(), findsOneWidget);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    expect(find.text('Analytics & Insights'), findsOneWidget);
+    expect(find.text('Mission QA'), findsOneWidget);
+    expect(find.text('Recorded sessions'), findsOneWidget);
+    expect(find.text('Recorded input tokens'), findsOneWidget);
+    expect(find.text('120'), findsOneWidget);
+    expect(find.text('30'), findsOneWidget);
+
+    await tester.tap(find.byType(BackButton).hitTestable());
+    await tester.pumpAndSettle();
+    expect(entry.hitTestable(), findsOneWidget);
+  });
+
   testWidgets('unknown usage is not rendered as a published zero', (
     tester,
   ) async {
@@ -1881,6 +1916,306 @@ void main() {
     expect(find.text(r'$0.0000'), findsNothing);
     // Tasks live on the shared board, never as a pending tray in Bots.
     expect(find.text('OTROS PENDIENTES'), findsNothing);
+  });
+
+  testWidgets(
+    'Analytics ranges use session starts, not activity or token time',
+    (tester) async {
+      final manager = await _manager();
+      double seconds(DateTime when) => when.millisecondsSinceEpoch / 1000;
+      final capture = DateTime(2026, 12, 17, 12);
+      final recent = Session.tryParse({
+        'id': 'recent',
+        'profile': 'infra',
+        'started_at': seconds(DateTime(2026, 12, 11)),
+        'input_tokens': 0,
+      })!;
+      final older = _session('older', 'infra').copyWith(
+        startedAt: seconds(DateTime(2026, 12, 10, 23, 59)),
+        updatedAt: seconds(DateTime(2026, 12, 17, 11)),
+      );
+      final undated = _session('undated', 'infra').copyWith(startedAt: 0);
+      await tester.pumpWidget(
+        _host(
+          manager: manager,
+          snapshot: MissionBackendSnapshot(
+            profiles: const [AgentProfile(name: 'infra')],
+            sessions: [older, undated, recent],
+            sessionsCapability: MissionCapabilityState.available,
+            loadedAt: capture,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Analytics & Insights'));
+      await tester.pumpAndSettle();
+      expect(find.text('240'), findsOneWidget);
+      expect(
+        find.text('Some sessions did not report this counter.'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Last 7 days').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('240'), findsNothing);
+      expect(find.text('0'), findsOneWidget);
+      expect(find.text('Not reported'), findsOneWidget);
+      final chart = find.text('Recorded sessions by start date');
+      await tester.scrollUntilVisible(chart, 140);
+      expect(chart.hitTestable(), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Analytics workspace excludes sessions without a reported owner',
+    (tester) async {
+      final manager = await _manager();
+      final store = MissionOrganizationStore(manager.prefs);
+      await store.save(
+        connectionId: _connection.id,
+        name: 'Homelab',
+        profileNames: const ['infra'],
+      );
+      final snapshot = _snapshot(
+        profiles: const [AgentProfile(name: 'infra')],
+        sessions: [
+          _session('known', 'infra'),
+          _session('other', 'absent-profile'),
+          _session('unknown', ''),
+        ],
+      );
+      await tester.pumpWidget(
+        _host(manager: manager, snapshot: snapshot, store: store),
+      );
+      await tester.pumpAndSettle();
+      await _openWorkspaces(tester);
+      await tester.tap(find.text('Homelab').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Analytics & Insights'));
+      await tester.pumpAndSettle();
+      expect(find.text('Homelab'), findsOneWidget);
+      expect(find.text('120'), findsOneWidget);
+      expect(find.text('240'), findsNothing);
+
+      await tester.tap(find.byType(BackButton).hitTestable());
+      await tester.pumpAndSettle();
+      await _openWorkspaces(tester);
+      await tester.tap(find.byKey(const ValueKey('mission-workspace-all')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Analytics & Insights'));
+      await tester.pumpAndSettle();
+      expect(find.text('360'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Analytics stops history reads on profile change and return', (
+    tester,
+  ) async {
+    final manager = await _manager();
+    final calls = <String>[];
+    final response = Completer<Map<String, dynamic>>();
+    late bool Function() valid;
+    final source = MissionControlRepository(
+      profilesLoader: () async => const [AgentProfile(name: 'infra')],
+      sessionsLoader: () async => [
+        _session('s1', 'infra'),
+        _session('s2', 'infra'),
+      ],
+      boardLoader: () async => const KanbanBoard(columns: []),
+      analyticsGet: (endpoint, canRead) {
+        calls.add(endpoint);
+        valid = canRead;
+        return response.future;
+      },
+    );
+    await tester.binding.setSurfaceSize(const Size(430, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      _host(manager: manager, snapshot: _snapshot(), dataSource: source),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Analytics & Insights'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tools'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tester.tap(find.text('Analyze recent history'));
+    await tester.pump();
+    expect(calls, hasLength(1));
+    expect(valid(), isTrue);
+    await manager.setActiveProfile(_connection.id, 'qa');
+    await manager.setActiveProfile(_connection.id, 'default');
+    expect(valid(), isFalse);
+    response.complete({'profile': 'infra', 'session_id': 's1', 'messages': []});
+    await tester.pumpAndSettle();
+    expect(calls, hasLength(1));
+    expect(find.textContaining('sampled sessions'), findsNothing);
+  });
+
+  testWidgets(
+    'Analytics stops history reads when a refresh replaces the snapshot',
+    (tester) async {
+      final manager = await _manager();
+      var loads = 0;
+      final refresh = Completer<List<Session>>();
+      final calls = <String>[];
+      final response = Completer<Map<String, dynamic>>();
+      late bool Function() valid;
+      final source = MissionControlRepository(
+        profilesLoader: () async => const [AgentProfile(name: 'infra')],
+        sessionsLoader: () async => ++loads > 1
+            ? refresh.future
+            : [_session('s1', 'infra'), _session('s2', 'infra')],
+        boardLoader: () async => const KanbanBoard(columns: []),
+        analyticsGet: (endpoint, canRead) {
+          calls.add(endpoint);
+          valid = canRead;
+          return response.future;
+        },
+      );
+      await tester.binding.setSurfaceSize(const Size(430, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        _host(manager: manager, snapshot: _snapshot(), dataSource: source),
+      );
+      await tester.pumpAndSettle();
+      await _pullToRefresh(tester);
+      expect(loads, 2);
+      await tester.tap(find.byTooltip('Analytics & Insights').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('Tools'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(calls, isEmpty);
+      await tester.tap(find.text('Analyze recent history'));
+      await tester.pump();
+      expect(calls, hasLength(1));
+      expect(valid(), isTrue);
+      refresh.complete([_session('replacement', 'infra')]);
+      // Invalidate before the next frame can rebuild the analytics route.
+      await tester.idle();
+      expect(valid(), isFalse);
+      response.complete({
+        'profile': 'infra',
+        'session_id': 's1',
+        'messages': [],
+      });
+      await tester.pumpAndSettle();
+      expect(calls, hasLength(1));
+      expect(find.textContaining('sampled sessions'), findsNothing);
+    },
+  );
+
+  testWidgets('Analytics discards counts when the bound connection changes', (
+    tester,
+  ) async {
+    final manager = await _manager();
+    final initial = _snapshot(
+      profiles: const [AgentProfile(name: 'infra')],
+      sessions: [_session('s-infra', 'infra')],
+    );
+    final source = _SequenceSource([Future.value(initial)]);
+    await tester.pumpWidget(
+      _host(manager: manager, snapshot: initial, dataSource: source),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Analytics & Insights'));
+    await tester.pumpAndSettle();
+    expect(find.text('120'), findsOneWidget);
+    expect(source.loadCount, 1);
+
+    await manager.setActiveProfile('other-instance', 'qa');
+    await tester.pump();
+    expect(find.text('120'), findsOneWidget);
+
+    await manager.setActiveProfile(_connection.id, 'qa');
+    await manager.setActiveProfile(_connection.id, 'default');
+    await tester.pump();
+    expect(find.text('120'), findsNothing);
+    expect(
+      find.text(
+        'The connection scope changed. Reopen Mission Control to view usage.',
+      ),
+      findsOneWidget,
+    );
+    expect(source.loadCount, 1);
+  });
+
+  testWidgets(
+    'Analytics distinguishes a stale empty snapshot from a fresh one',
+    (tester) async {
+      final manager = await _manager();
+      final empty = _snapshot(profiles: const [AgentProfile(name: 'infra')]);
+      final failedRefresh = Completer<MissionBackendSnapshot>();
+      final source = _SequenceSource([
+        Future.value(empty),
+        failedRefresh.future,
+      ]);
+      await tester.pumpWidget(
+        _host(manager: manager, snapshot: empty, dataSource: source),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Analytics & Insights'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('No recorded sessions in this selection.'),
+        findsOneWidget,
+      );
+      expect(find.text('Recorded sessions'), findsNothing);
+      await tester.tap(find.byType(BackButton).hitTestable());
+      await tester.pumpAndSettle();
+
+      await _pullToRefresh(tester);
+      expect(source.loadCount, 2);
+      await tester.tap(find.byTooltip('Analytics & Insights').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      failedRefresh.complete(
+        MissionBackendSnapshot(
+          profiles: empty.profiles,
+          sessionsCapability: MissionCapabilityState.unavailable,
+          failures: {'sessions': StateError('failed refresh')},
+          loadedAt: DateTime.fromMillisecondsSinceEpoch(300000),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'Could not refresh sessions. Showing the last loaded snapshot.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('No recorded sessions in this selection.'),
+        findsNothing,
+      );
+      expect(
+        find.text(
+          'The last snapshot contains no recorded sessions in this selection.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Recorded sessions'), findsNothing);
+    },
+  );
+
+  testWidgets('Analytics does not label initial session errors as empty data', (
+    tester,
+  ) async {
+    final manager = await _manager();
+    final failed = MissionBackendSnapshot(
+      profilesCapability: MissionCapabilityState.available,
+      failures: {'sessions': StateError('initial session failure')},
+      loadedAt: DateTime.fromMillisecondsSinceEpoch(120000),
+    );
+    await tester.pumpWidget(_host(manager: manager, snapshot: failed));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Analytics & Insights'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not load recorded sessions.'), findsOneWidget);
+    expect(find.text('No recorded sessions in this selection.'), findsNothing);
+    expect(find.text('Recorded sessions'), findsNothing);
   });
 
   testWidgets('the shared task board opens from the New menu', (tester) async {

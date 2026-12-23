@@ -898,7 +898,11 @@ class ChatApprovalCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (what.isNotEmpty) ...[
+            if (hasUninspectableApprovalEdit(approval)) ...[
+              const SizedBox(height: 11),
+              const Text('This app can’t show the proposed edit.'),
+            ],
+            if (what.isNotEmpty && !hasUninspectableApprovalEdit(approval)) ...[
               const SizedBox(height: 11),
               ApprovalCommandBox(command: what, oneLine: oneLine),
             ],
@@ -1377,6 +1381,7 @@ enum ChatTraceEventKind { reasoning, tool, skill }
 class ChatTraceEvent {
   final String id;
   final String label;
+  final String? toolCallId;
   String status; // running | completed | finished | failed | error
   final String emoji;
   final ChatTraceEventKind kind;
@@ -1398,6 +1403,7 @@ class ChatTraceEvent {
     required this.id,
     required this.label,
     required this.status,
+    this.toolCallId,
     this.emoji = '🔧',
     this.preview = '',
     this.kind = ChatTraceEventKind.tool,

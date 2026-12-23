@@ -327,6 +327,168 @@
       "version": "1.9.0"
     },
     {
+      "bom-ref": "pkg:maven/androidx.camera.featurecombinationquery/featurecombinationquery@1.5.3",
+      "group": "androidx.camera.featurecombinationquery",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "featurecombinationquery",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/androidx.camera.featurecombinationquery/featurecombinationquery@1.5.3",
+      "type": "library",
+      "version": "1.5.3"
+    },
+    {
+      "bom-ref": "pkg:maven/androidx.camera/camera-camera2@1.5.3",
+      "group": "androidx.camera",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "camera-camera2",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/androidx.camera/camera-camera2@1.5.3",
+      "type": "library",
+      "version": "1.5.3"
+    },
+    {
+      "bom-ref": "pkg:maven/androidx.camera/camera-core@1.5.3",
+      "group": "androidx.camera",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "camera-core",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/androidx.camera/camera-core@1.5.3",
+      "type": "library",
+      "version": "1.5.3"
+    },
+    {
+      "bom-ref": "pkg:maven/androidx.camera/camera-lifecycle@1.5.3",
+      "group": "androidx.camera",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "camera-lifecycle",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/androidx.camera/camera-lifecycle@1.5.3",
+      "type": "library",
+      "version": "1.5.3"
+    },
+    {
+      "bom-ref": "pkg:maven/androidx.camera/camera-video@1.5.3",
+      "group": "androidx.camera",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "camera-video",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/androidx.camera/camera-video@1.5.3",
+      "type": "library",
+      "version": "1.5.3"
+    },
+    {
+      "bom-ref": "pkg:maven/androidx.camera/camera-view@1.5.3",
+      "group": "androidx.camera",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "camera-view",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/androidx.camera/camera-view@1.5.3",
+      "type": "library",
+      "version": "1.5.3"
+    },
+    {
       "bom-ref": "pkg:maven/androidx.collection/collection-jvm@1.5.0",
       "group": "androidx.collection",
       "licenses": [
@@ -3270,6 +3432,87 @@
       "version": "1.4.5"
     },
     {
+      "bom-ref": "pkg:maven/com.google.ai.edge.litert/litert-api@1.4.2",
+      "group": "com.google.ai.edge.litert",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "litert-api",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert-api/1.4.2/litert-api-1.4.2.pom"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/com.google.ai.edge.litert/litert-api@1.4.2",
+      "type": "library",
+      "version": "1.4.2"
+    },
+    {
+      "bom-ref": "pkg:maven/com.google.ai.edge.litert/litert@1.4.2",
+      "group": "com.google.ai.edge.litert",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "litert",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert/1.4.2/litert-1.4.2.pom"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/com.google.ai.edge.litert/litert@1.4.2",
+      "type": "library",
+      "version": "1.4.2"
+    },
+    {
+      "bom-ref": "pkg:maven/com.google.auto.value/auto-value-annotations@1.6.3",
+      "group": "com.google.auto.value",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "auto-value-annotations",
+      "properties": [
+        {
+          "name": "hermes.gradle.configuration",
+          "value": "playReleaseRuntimeClasspath"
+        },
+        {
+          "name": "hermes.license.evidence",
+          "value": "https://github.com/google/auto/blob/auto-value-1.6.3/LICENSE.txt"
+        },
+        {
+          "name": "hermes.license.evidenceKind",
+          "value": "curated-catalog"
+        }
+      ],
+      "purl": "pkg:maven/com.google.auto.value/auto-value-annotations@1.6.3",
+      "type": "library",
+      "version": "1.6.3"
+    },
+    {
       "bom-ref": "pkg:maven/com.google.code.findbugs/jsr305@3.0.2",
       "group": "com.google.code.findbugs",
       "licenses": [
@@ -6058,7 +6301,7 @@
       "version": "2.3.2"
     },
     {
-      "bom-ref": "pkg:pub/hermes_android@0.1.19+4023",
+      "bom-ref": "pkg:pub/hermes_android@0.1.54+4064",
       "licenses": [
         {
           "expression": "GPL-3.0-only"
@@ -6079,9 +6322,9 @@
           "value": "LICENSE"
         }
       ],
-      "purl": "pkg:pub/hermes_android@0.1.19+4023",
+      "purl": "pkg:pub/hermes_android@0.1.54+4064",
       "type": "application",
-      "version": "0.1.19+4023"
+      "version": "0.1.54+4064"
     },
     {
       "bom-ref": "pkg:pub/highlight@0.7.0",
@@ -10458,7 +10701,7 @@
         "pkg:pub/whisper_ggml_plus@1.5.2",
         "pkg:pub/xterm@4.0.0"
       ],
-      "ref": "pkg:pub/hermes_android@0.1.19+4023"
+      "ref": "pkg:pub/hermes_android@0.1.54+4064"
     },
     {
       "dependsOn": [
@@ -11631,7 +11874,7 @@
   ],
   "metadata": {
     "component": {
-      "bom-ref": "pkg:pub/hermes_android@0.1.19+4023",
+      "bom-ref": "pkg:pub/hermes_android@0.1.54+4064",
       "licenses": [
         {
           "expression": "GPL-3.0-only"
@@ -11652,14 +11895,14 @@
           "value": "LICENSE"
         }
       ],
-      "purl": "pkg:pub/hermes_android@0.1.19+4023",
+      "purl": "pkg:pub/hermes_android@0.1.54+4064",
       "type": "application",
-      "version": "0.1.19+4023"
+      "version": "0.1.54+4064"
     },
     "properties": [
       {
         "name": "hermes.input.sha256",
-        "value": "f290024c6f8e80efaa40626a0d665115d7287391766d6c6354e4401f9924943b"
+        "value": "312e7e1f19eeb713c5217529e6bc71285b313cd4ddb64be9acd31c559789bcdf"
       },
       {
         "name": "hermes.android.variant",
@@ -11671,7 +11914,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:a21e64c6-8475-4f3a-a6f9-355fbb06a166",
+  "serialNumber": "urn:uuid:074b127f-b3ce-46a1-a431-95cf6546f61b",
   "specVersion": "1.6",
   "version": 1
 }

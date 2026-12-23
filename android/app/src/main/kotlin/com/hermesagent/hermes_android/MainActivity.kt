@@ -59,10 +59,13 @@ class MainActivity : FlutterFragmentActivity() {
     private var richNotificationsChannel: MethodChannel? = null
     private var newSessionLaunchChannel: MethodChannel? = null
     private var memoryChannel: MethodChannel? = null
+    private var localVisionChannel: MethodChannel? = null
     private var externalDataSyncChannel: MethodChannel? = null
     private var pcmStreamHandler: HermesPcmStreamHandler? = null
     private var fullDuplexCaptureHandler: HermesFullDuplexCaptureHandler? = null
     private var documentPreviewHandler: HermesDocumentPreviewHandler? = null
+    private var localVoiceClonePicker: HermesLocalVoiceClonePicker? = null
+    private var localVoiceClonePickerChannel: MethodChannel? = null
     private var pendingShare: Map<String, Any?>? = null
     private var pendingNewSessionLaunch: Map<String, Any?>? = null
     private var pendingExternalDataSyncStop = false
@@ -148,6 +151,49 @@ class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         AppLockAttempts.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        localVisionChannel?.setMethodCallHandler(null)
+        localVisionChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "hermes/local_vision",
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method != "open") {
+                    result.notImplemented()
+                } else if (call.arguments != null || !hasWindowFocus() || isFinishing) {
+                    result.error("unavailable", "Live Vision needs the foreground Tools screen.", null)
+                } else {
+                    try {
+                        val visionIntent = Intent(
+                            this,
+                            com.hermesagent.hermes_android.vision.VisionActivity::class.java,
+                        ).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        startActivity(visionIntent)
+                        result.success(null)
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        result.error("unavailable", "Live Vision could not open.", null)
+                    }
+                }
+            }
+        }
+        TransactionalTurnOutbox.attach(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "hermes/local_voice_clone",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getNoBackupRoot" -> result.success(
+                    File(applicationContext.noBackupFilesDir, "local-voice-clone").absolutePath,
+                )
+                else -> result.notImplemented()
+            }
+        }
+        detachLocalVoiceClonePicker()
+        val clonePicker = HermesLocalVoiceClonePicker(contentResolver, activityResultRegistry)
+        localVoiceClonePicker = clonePicker
+        localVoiceClonePickerChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            HermesLocalVoiceClonePicker.CHANNEL,
+        ).also { it.setMethodCallHandler(clonePicker) }
         documentPreviewHandler?.close()
         documentPreviewHandler = HermesDocumentPreviewHandler(applicationContext).also { handler ->
             MethodChannel(
@@ -209,6 +255,13 @@ class MainActivity : FlutterFragmentActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "getSdkInt" -> result.success(Build.VERSION.SDK_INT)
+                "getTtsDefaultRate" -> result.success(
+                    Settings.Secure.getInt(
+                        contentResolver,
+                        Settings.Secure.TTS_DEFAULT_RATE,
+                        100,
+                    ),
+                )
                 "getInstallerPackage" -> {
                     val installer =
                         try {
@@ -442,7 +495,22 @@ class MainActivity : FlutterFragmentActivity() {
             }
     }
 
+    private fun detachLocalVoiceClonePicker() {
+        localVoiceClonePicker?.close()
+        localVoiceClonePicker = null
+        localVoiceClonePickerChannel?.setMethodCallHandler(null)
+        localVoiceClonePickerChannel = null
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        localVisionChannel?.setMethodCallHandler(null)
+        localVisionChannel = null
+        detachLocalVoiceClonePicker()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun onDestroy() {
+        detachLocalVoiceClonePicker()
         richNotificationsChannel?.let { HermesRichNotifications.detach(it) }
         richNotificationsChannel = null
         if (externalDataSyncStopReceiverRegistered) {

@@ -6,6 +6,23 @@ bibliotecas que utiliza. **No eliminar estas atribuciones.**
 
 ---
 
+## hconsole Live Vision
+
+Live Vision uses AndroidX CameraX 1.5.3. Its `camera-core` AAR supplies
+`libimage_processing_util_jni.so`, `libsurface_util_jni.so`, and the
+`META-INF/androidx/camera/camera-core/LICENSE.txt` notice (Apache 2.0).
+
+The standalone Google AI Edge LiteRT 1.4.2 runtime is Apache 2.0. Its published
+AAR's license, including the bundled attributions, is copied unchanged to
+`android/app/src/main/assets/vision/LiteRT-LICENSE.txt`. The detection weights have separate
+[model provenance](ASSET_PROVENANCE.md#hconsole-live-vision).
+
+## Voice Studio starter
+
+Field Notes was generated with Jonathan Duddington's eSpeak, used only as an
+offline authoring tool. Its executable and voice data are not bundled. See
+[starter provenance and upstream output permission](ASSET_PROVENANCE.md#voice-studio-starter-reference).
+
 ## Proyecto base (upstream)
 
 Partes de este proyecto derivan de:

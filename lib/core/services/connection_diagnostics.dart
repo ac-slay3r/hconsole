@@ -291,6 +291,34 @@ class DiagnosticsReport {
   }
 }
 
+/// One check's authority for its captured Dashboard target. Revocation is
+/// sticky: editing back to the original URL does not restart a check.
+final class DashboardDiagnosticLease {
+  DashboardDiagnosticLease(this.target, {this.savedRevision});
+
+  final SavedConnection target;
+  final DashboardPoolRevision? savedRevision;
+  bool _revoked = false;
+
+  bool get isCurrent => !_revoked && savedRevision?.isCurrent != false;
+
+  void revoke() => _revoked = true;
+}
+
+// DashboardClient owns its auth client, but not the diagnostics transport.
+class _BorrowedDiagnosticsTransport extends http.BaseClient {
+  _BorrowedDiagnosticsTransport(this.inner, this.isCurrent);
+
+  final http.Client inner;
+  final bool Function() isCurrent;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!isCurrent()) throw http.ClientException('Dashboard check cancelled');
+    return inner.send(request);
+  }
+}
+
 class ConnectionDiagnostics {
   final http.Client _http;
   final bool mobileBridgeEnabled;
@@ -313,6 +341,7 @@ class ConnectionDiagnostics {
     Object? body,
     Set<int> okCodes = const {200},
     void Function(http.Response)? inspectResponse,
+    http.Client? transport,
   }) async {
     final sw = Stopwatch()..start();
     try {
@@ -323,7 +352,9 @@ class ConnectionDiagnostics {
         request.headers['Content-Type'] = 'application/json';
         request.body = jsonEncode(body);
       }
-      final streamed = await _http.send(request).timeout(_kTimeout);
+      final streamed = await (transport ?? _http)
+          .send(request)
+          .timeout(_kTimeout);
       final res = await http.Response.fromStream(streamed);
       inspectResponse?.call(res);
       sw.stop();
@@ -514,32 +545,66 @@ class ConnectionDiagnostics {
     SavedConnection conn,
     DashboardSecrets secrets, {
     String profile = '',
+    DashboardDiagnosticLease? lease,
   }) async {
-    final base = TransportPrivacy.requireAllowed(conn.effectiveDashboardUrl);
+    bool isCurrent() =>
+        lease == null || (identical(lease.target, conn) && lease.isCurrent);
+    if (!isCurrent()) return const [];
+    final base = TransportPrivacy.requireAllowed(
+      DashboardClient.baseForConnection(conn),
+    );
     final results = <ProbeResult>[];
+    final transport = _BorrowedDiagnosticsTransport(_http, isCurrent);
 
     // 1. /api/status — público; online + estado del gateway según el server.
-    final status = await _probe('status', 'GET', Uri.parse('$base/api/status'));
+    final status = await _probe(
+      'status',
+      'GET',
+      Uri.parse('$base/api/status'),
+      transport: transport,
+    );
+    if (!isCurrent()) return const [];
     results.add(status);
     if (!status.isOnline) return results;
 
-    // 2. Resolver auth. Con Basic Auth, _authHeaders() hace login por formulario
-    //    y devuelve una COOKIE de sesión (no un X-Hermes-Session-Token). Antes
-    //    solo se aceptaba el token → con Basic Auth daba SIEMPRE "auth inválida
-    //    · sin token de sesión", aunque el usuario/contraseña fueran correctos.
-    //    Ahora la auth es válida si hay CUALQUIER credencial (cookie de login,
-    //    token de sesión o Basic), y esas mismas cabeceras se usan para probar
-    //    los endpoints protegidos (así sus capacidades dejan de salir en "?").
     Map<String, String> headers = const {};
-    String? authError;
-    final client = DashboardClient.forConnection(conn, secrets: secrets);
+    ProbeResult? authFailure;
+    final client = DashboardClient.forConnection(
+      conn,
+      secrets: secrets,
+      httpClientOverride: transport,
+      hasAuthority: isCurrent,
+    );
     try {
       headers = await client.authHeadersForDiagnostics();
-    } catch (e) {
-      authError = e.toString().replaceFirst('Exception: ', '');
+    } on DashboardAuthException catch (e) {
+      authFailure = ProbeResult(
+        name: 'auth',
+        status: switch (e.code) {
+          DashboardAuthFailureCode.loginRequired => ProbeStatus.authRequired,
+          DashboardAuthFailureCode.invalidCredentials =>
+            ProbeStatus.authInvalid,
+          _ => ProbeStatus.httpError,
+        },
+        httpCode: e.statusCode,
+        detail: switch (e.code) {
+          DashboardAuthFailureCode.rateLimited =>
+            'Too many sign-in attempts. Try again later.',
+          DashboardAuthFailureCode.sessionCookieMissing =>
+            'Hermes did not return a session cookie.',
+          _ => 'Dashboard sign-in could not be verified.',
+        },
+      );
+    } catch (_) {
+      authFailure = const ProbeResult(
+        name: 'auth',
+        status: ProbeStatus.error,
+        detail: 'Dashboard sign-in could not be verified.',
+      );
     } finally {
       client.close();
     }
+    if (!isCurrent()) return const [];
 
     final hasAuth =
         headers.containsKey('Cookie') ||
@@ -547,42 +612,75 @@ class ConnectionDiagnostics {
         headers.containsKey('Authorization');
     if (!hasAuth) {
       results.add(
-        ProbeResult(
-          name: 'auth',
-          status: authError != null && authError.contains('login')
-              ? ProbeStatus.authRequired
-              : ProbeStatus.authInvalid,
-          detail: authError ?? 'Check the username and password',
-        ),
+        authFailure ??
+            const ProbeResult(
+              name: 'auth',
+              status: ProbeStatus.authRequired,
+              detail: 'Check the username and password',
+            ),
       );
       return results;
     }
-    results.add(const ProbeResult(name: 'auth', status: ProbeStatus.ok));
+    // A cookie or a successful response from an unrelated page is not proof
+    // of Dashboard access. Require the protected identity response first.
+    final auth = await _probe(
+      'auth',
+      'GET',
+      Uri.parse('$base/api/auth/me'),
+      headers: headers,
+      transport: transport,
+      inspectResponse: (response) {
+        if (response.statusCode != 200) return;
+        Object? identity;
+        try {
+          identity = jsonDecode(response.body);
+        } on FormatException {
+          // Do not copy the raw response body into diagnostics.
+        }
+        if (identity case {
+          'user_id': final String user,
+          'provider': final String provider,
+        } when user.trim().isNotEmpty && provider.trim().isNotEmpty) {
+          return;
+        }
+        throw const FormatException('Hermes did not confirm an identity');
+      },
+    );
+    if (!isCurrent()) return const [];
+    results.add(auth);
+    if (auth.status != ProbeStatus.ok) return results;
 
-    // 3. Endpoints de lectura confirmados en la auditoría.
-    for (final (name, path) in const [
-      ('skills', '/api/skills'),
-      ('cron', '/api/cron/jobs'),
-      ('memory', '/api/memory'),
-      ('models/providers', '/api/model/options'),
-      ('config', '/api/config'),
-      ('logs', '/api/logs'),
-    ]) {
-      final scopedPath =
-          name == 'skills' && profile.isNotEmpty && profile != 'default'
-          ? '$path?profile=${Uri.encodeQueryComponent(profile)}'
-          : path;
-      results.add(
-        await _probe(
-          name,
-          'GET',
-          Uri.parse('$base$scopedPath'),
-          headers: headers,
-        ),
-      );
+    // The active-profile read only reads the active marker and running home.
+    // Do not probe catalogs or profile-scoped routes: those can hydrate secret
+    // sources or persist credential-pool changes even on GET.
+    final activeProfile = await _probe(
+      'active profile',
+      'GET',
+      Uri.parse('$base/api/profiles/active'),
+      headers: headers,
+      transport: transport,
+      inspectResponse: (response) {
+        if (response.statusCode != 200) return;
+        Object? profile;
+        try {
+          profile = jsonDecode(response.body);
+        } on FormatException {
+          // Do not retain the response body in diagnostic output.
+        }
+        if (profile case {'active': String(), 'current': String()}) return;
+        throw const FormatException(
+          'Hermes did not confirm the active profile',
+        );
+      },
+    );
+    // This optional read may not exist on an older Dashboard. A verified
+    // identity remains valid, and the missing feature is not a failed login.
+    if (activeProfile.status != ProbeStatus.notFound &&
+        activeProfile.status != ProbeStatus.methodNotAllowed) {
+      results.add(activeProfile);
     }
 
-    return results;
+    return isCurrent() ? results : const [];
   }
 
   // ── Diagnóstico completo + matriz ─────────────────────────────────────
@@ -595,12 +693,20 @@ class ConnectionDiagnostics {
     bool includeLegacyBridge = false,
     String? bridgeUrl,
     String? bridgeToken,
+    DashboardDiagnosticLease? dashboardLease,
   }) async {
     final (gw, version, serverCaps) = await probeGateway(
       conn,
       profile: profile,
     );
-    final dash = await probeDashboard(conn, secrets, profile: profile);
+    final checkedDash = dashboardLease?.isCurrent == false
+        ? const <ProbeResult>[]
+        : await probeDashboard(
+            conn,
+            secrets,
+            profile: profile,
+            lease: dashboardLease,
+          );
     final bridge = includeLegacyBridge
         ? await probeBridge(
             conn,
@@ -608,6 +714,9 @@ class ConnectionDiagnostics {
             bridgeToken: bridgeToken,
           )
         : const <ProbeResult>[];
+    final dash = dashboardLease?.isCurrent == false
+        ? const <ProbeResult>[]
+        : checkedDash;
     final matrix = buildMatrix(gw, dash, version, serverCaps: serverCaps);
     return DiagnosticsReport(
       gateway: gw,
@@ -703,29 +812,16 @@ class ConnectionDiagnostics {
               : gwSessions.status == ProbeStatus.authInvalid
               ? CapState.no
               : CapState.unknown);
-    // Constructing auth headers (or obtaining a login cookie) does not prove
-    // that Dashboard accepts them on any protected read.
-    final protectedReads = dash.where(
-      (result) => result.name != 'status' && result.name != 'auth',
-    );
     final dashboardAuthValid = switch (dashAuth?.status) {
-      null => CapState.unknown,
-      ProbeStatus.ok
-          when protectedReads.any((r) => r.status == ProbeStatus.ok) =>
-        CapState.yes,
-      ProbeStatus.ok
-          when protectedReads.any((r) => r.status == ProbeStatus.authInvalid) =>
-        CapState.no,
-      ProbeStatus.ok => CapState.unknown,
-      _ => CapState.no,
+      ProbeStatus.ok => CapState.yes,
+      ProbeStatus.authInvalid || ProbeStatus.authRequired => CapState.no,
+      _ => CapState.unknown,
     };
 
     // Compatibilidad 0.16.x: sesiones, cron y modelos conservan la inferencia
     // histórica. Versiones nuevas declaran skills/plugins en capabilities.
     final sessionsRead = fromProbe(gwSessions);
     final cronRead = fromProbe(find(dash, 'cron'));
-    final modelsReadDash = fromProbe(find(dash, 'models/providers'));
-
     // Valores declarados por /v1/capabilities (prioridad sobre probes).
     final serverSourced = <String>[];
     CapState srv(String matrixField, CapState probed, bool? declared) {
@@ -824,8 +920,8 @@ class ConnectionDiagnostics {
         CapState.no,
         serverCaps?.feature('memory_write_api'),
       ),
-      modelsRead: _firstYes([modelsReadDash, fromProbe(find(gw, 'models'))]),
-      modelsWrite: modelsReadDash,
+      modelsRead: fromProbe(find(gw, 'models')),
+      modelsWrite: CapState.unknown,
       configRead: fromProbe(find(dash, 'config')),
       configWrite: srv(
         'configWrite',

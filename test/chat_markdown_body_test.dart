@@ -84,6 +84,24 @@ print("hola")
     expect(find.textContaining('**'), findsNothing);
   });
 
+  testWidgets('streaming keeps incomplete transport citations hidden', (
+    tester,
+  ) async {
+    for (final part in [
+      '\uE200',
+      '\uE200cite\uE202turn',
+      '\uE200cite\uE202turn0se',
+      '\uE200cite\uE202turn0search0\uE202turn',
+      '\uE200cite\uE202turn0search0\uE202turn1vi',
+      '\uE200cite\uE202turn0search0\uE202turn1view1\uE201',
+    ]) {
+      await tester.pumpWidget(
+        _host(ChatMarkdownBody(data: 'Evidence.$part', isStreaming: true)),
+      );
+      expect(find.text('Evidence.'), findsOneWidget, reason: part);
+    }
+  });
+
   testWidgets('ChatMarkdownBody delega los enlaces en onLinkTap', (
     tester,
   ) async {
@@ -105,5 +123,29 @@ print("hola")
   testWidgets('ChatMarkdownBody vacío no ocupa espacio', (tester) async {
     await tester.pumpWidget(_host(const ChatMarkdownBody(data: '   ')));
     expect(find.byType(ChatMarkdownBlock), findsNothing);
+  });
+
+  testWidgets('hides opaque citations in prose and tables, not code', (
+    tester,
+  ) async {
+    const marker = '\uE200cite\uE202turn179432view1\uE202turn748208view3\uE201';
+    String? tapped;
+    await tester.pumpWidget(
+      _host(
+        ChatMarkdownBody(
+          data:
+              'Verified.$marker\n\n| Source |\n| --- |\n'
+              '| [Evidence$marker](https://example.com/evidence) |\n\n'
+              '`literal $marker`',
+          selectable: false,
+          onLinkTap: (href) => tapped = href,
+        ),
+      ),
+    );
+    expect(find.text('Verified.'), findsOneWidget);
+    expect(find.text('Evidence'), findsOneWidget);
+    await tester.tap(find.text('Evidence'));
+    expect(tapped, 'https://example.com/evidence');
+    expect(_leafStyle(tester, 'literal $marker')?.fontFamily, 'monospace');
   });
 }

@@ -10,9 +10,8 @@
          Ningún audio arranca desde boot ni desde un receiver; una conversación
          nunca se restaura tras process death. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- Cámara: solo se abre por acción del usuario para escanear un QR de
-         emparejado o capturar una foto adjunta al chat. Nunca captura en
-         background. Justificación: docs/SECURITY_POLICY.md -->
+    <!-- Camera: explicit QR scanning, chat photo capture, or foreground-only
+         Live Vision. See docs/SECURITY_POLICY.md. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Cámara y micrófono son funciones opcionales (QR/adjuntos y dictado).
          Declararlos como hardware no obligatorio evita que Google Play excluya
@@ -116,6 +115,10 @@
                 <data android:mimeType="image/*"/>
             </intent-filter>
         </activity>
+        <activity
+            android:name=".vision.VisionActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.generated_file_provider"

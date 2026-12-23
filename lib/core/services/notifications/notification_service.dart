@@ -1180,6 +1180,7 @@ class NotificationService
     final t = NotifL10n.of(_prefs);
     if (surface == NotificationChatSurface.bot &&
         (sessionId?.isNotEmpty ?? false) &&
+        approvalChoices?.isEmpty != true &&
         _richEligible(sessionId)) {
       final posted = await _botChatRich.approval(
         t: t,

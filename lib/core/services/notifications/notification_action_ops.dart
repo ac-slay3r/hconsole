@@ -198,17 +198,18 @@ class GatewayNotificationActionOps implements NotificationActionOps {
       stored,
       profile: p.profile ?? '',
     )).runtimeSessionId;
-    final idempotent =
-        !client.usesSharedSessionAuthority && await _turnIdempotency(p.connId);
+    // The headless notification path has no durable chat-queue ownership.
+    // Let the action router rescue the reply as a draft rather than bypassing
+    // a different view's Shared FIFO or an unconfirmed predecessor.
+    if (client.usesSharedSessionAuthority) {
+      throw StateError('Open the chat to send this Shared Gateway reply');
+    }
+    final idempotent = await _turnIdempotency(p.connId);
     try {
       if (idempotent) {
         await client.submitPromptIdempotent(runtime, text, clientTurnId);
       } else {
-        final target = runtime;
-        await TuiGatewayClient.withSharedSubmissionIdentity(
-          clientTurnId,
-          () => client.submitPrompt(target, text),
-        );
+        await client.submitPrompt(runtime, text);
       }
     } catch (error) {
       if (isAmbiguousSubmitFailure(error)) throw AmbiguousDeliveryError(error);
