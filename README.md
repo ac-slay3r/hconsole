@@ -10,40 +10,87 @@ Pick up a conversation on your phone, answer an approval request, or check what 
 
 ## Screenshots
 
-Captured from hconsole on isolated Android emulators using fictional sessions, a synthetic voice, and illustrated objects. Select an image to see it at full size.
+These hconsole 0.1.54 screens use fictional sessions, a synthetic voice, and illustrated objects on isolated Android emulators. Select any screenshot to open it at full size.
 
 <table>
   <tr>
+    <th>Analytics overview</th>
     <th>Activity heatmap</th>
     <th>Session costs</th>
-    <th>Activity history</th>
   </tr>
   <tr>
+    <td><a href="docs/screenshots/0.1.54-4064/overview.png"><img src="docs/screenshots/0.1.54-4064/overview.png" width="250" alt="Session totals, input and output tokens, and daily session starts for the demo profile" /></a></td>
     <td><a href="docs/screenshots/0.1.54-4064/heatmap.png"><img src="docs/screenshots/0.1.54-4064/heatmap.png" width="250" alt="Session starts by weekday and four-hour interval, with a Thursday block selected" /></a></td>
     <td><a href="docs/screenshots/0.1.54-4064/costs.png"><img src="docs/screenshots/0.1.54-4064/costs.png" width="250" alt="Actual cost by start date and model, with a separate option for estimates" /></a></td>
-    <td><a href="docs/screenshots/0.1.54-4064/activity.png"><img src="docs/screenshots/0.1.54-4064/activity.png" width="250" alt="Recorded tool, subagent, and approval events for one conversation" /></a></td>
   </tr>
   <tr>
+    <td>Tap a bar to see which sessions started that day.</td>
     <td>Select a time block to inspect its sessions.</td>
     <td>Switch between reported costs and estimates.</td>
-    <td>Review a run before sharing its recorded events.</td>
   </tr>
   <tr>
+    <th>Activity history</th>
     <th>Starter voice</th>
     <th>Voice editor</th>
-    <th>Live Vision</th>
   </tr>
   <tr>
+    <td><a href="docs/screenshots/0.1.54-4064/activity.png"><img src="docs/screenshots/0.1.54-4064/activity.png" width="250" alt="Recorded tool, subagent, and approval events for one conversation" /></a></td>
     <td><a href="docs/screenshots/0.1.54-4064/starter.png"><img src="docs/screenshots/0.1.54-4064/starter.png" width="250" alt="Field Notes synthetic voice with Balanced, Measured, and Brisk variations" /></a></td>
     <td><a href="docs/screenshots/0.1.54-4064/waveform.png"><img src="docs/screenshots/0.1.54-4064/waveform.png" width="250" alt="Reference waveform with trim controls and optional level adjustment" /></a></td>
-    <td><a href="docs/screenshots/0.1.54-4064/vision-review.png"><img src="docs/screenshots/0.1.54-4064/vision-review.png" width="250" alt="Capture review with a cup and a bottle selected and an apple left unchecked" /></a></td>
   </tr>
   <tr>
+    <td>Review a run before sharing its recorded events.</td>
     <td>Try a voice without recording yourself.</td>
     <td>Trim a draft without changing the original.</td>
+  </tr>
+  <tr>
+    <th>Live Vision</th>
+    <th>Capture review</th>
+    <th>Saved crops</th>
+  </tr>
+  <tr>
+    <td><a href="docs/screenshots/0.1.54-4064/vision-start.png"><img src="docs/screenshots/0.1.54-4064/vision-start.png" width="250" alt="Live detection with the camera off and buttons for Start camera and Library" /></a></td>
+    <td><a href="docs/screenshots/0.1.54-4064/vision-review.png"><img src="docs/screenshots/0.1.54-4064/vision-review.png" width="250" alt="Capture review with a cup and a bottle selected and an apple left unchecked" /></a></td>
+    <td><a href="docs/screenshots/0.1.54-4064/vision-library.png"><img src="docs/screenshots/0.1.54-4064/vision-library.png" width="250" alt="Library with a mug, apple and bottle, and a prompt to acknowledge a previous change" /></a></td>
+  </tr>
+  <tr>
+    <td>Open the Library without turning on the camera.</td>
     <td>Adjust crops and choose which ones to keep.</td>
+    <td>Review saved crops before acknowledging a change.</td>
   </tr>
 </table>
+
+<details>
+<summary><strong>More screenshots: chat, Kanban, tools, terminal, scheduled tasks, and documents</strong></summary>
+
+These six examples come from the earlier **Hermes Console** demo (1.2.10, build 9008). They show the fictional Project Aurora workspace, not the current hconsole interface.
+
+<table>
+  <tr>
+    <th>Chat</th>
+    <th>Kanban</th>
+    <th>Tools</th>
+  </tr>
+  <tr>
+    <td><a href="docs/screenshots/1.2.10-9008/chat.png"><img src="docs/screenshots/1.2.10-9008/chat.png" width="250" alt="Project Aurora conversation with a launch status table and next steps" /></a></td>
+    <td><a href="docs/screenshots/1.2.10-9008/workspace.png"><img src="docs/screenshots/1.2.10-9008/workspace.png" width="250" alt="Project Aurora tasks grouped by Working now, Queued and Done" /></a></td>
+    <td><a href="docs/screenshots/1.2.10-9008/tools.png"><img src="docs/screenshots/1.2.10-9008/tools.png" width="250" alt="Searchable tools list with settings for instances, models, agents and skills" /></a></td>
+  </tr>
+  <tr>
+    <th>SSH terminal</th>
+    <th>Scheduled tasks</th>
+    <th>Documents</th>
+  </tr>
+  <tr>
+    <td><a href="docs/screenshots/1.2.10-9008/terminal.png"><img src="docs/screenshots/1.2.10-9008/terminal.png" width="250" alt="Git status, recent commits and a launch checklist in the demo terminal" /></a></td>
+    <td><a href="docs/screenshots/1.2.10-9008/automation.png"><img src="docs/screenshots/1.2.10-9008/automation.png" width="250" alt="Scheduled, paused and running jobs for Project Aurora" /></a></td>
+    <td><a href="docs/screenshots/1.2.10-9008/documents.png"><img src="docs/screenshots/1.2.10-9008/documents.png" width="250" alt="The one-page Aurora product brief open in the PDF viewer" /></a></td>
+  </tr>
+</table>
+
+</details>
+
+[About the screenshots and their sources](docs/screenshots/README.md)
 
 ## Updates through 0.1.54
 
