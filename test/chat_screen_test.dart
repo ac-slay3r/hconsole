@@ -11360,6 +11360,70 @@ void main() {
     );
   });
 
+  testWidgets(
+    'compact-wide-compact resize lays out chat without rebuilding it',
+    (tester) async {
+      const compact = Size(360, 800);
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = compact;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final probe = ChatPerformanceProbe();
+      await pumpChat(
+        tester,
+        performanceProbe: probe,
+        messages: List.generate(
+          30,
+          (index) => {
+            'id': 'fold-$index',
+            'role': index.isEven ? 'assistant' : 'user',
+            'content': 'Message $index',
+          },
+        ),
+      );
+      final composer = find.byType(TextField);
+      await tester.enterText(composer, 'Keep this draft');
+      await tester.pump(const Duration(milliseconds: 500));
+      final editor = tester.state<EditableTextState>(find.byType(EditableText));
+      final list = find.descendant(
+        of: find.byType(ChatScrollInteractionGuard),
+        matching: find.byType(ListView),
+      );
+      final controller = tester.widget<ListView>(list).controller!;
+      controller.jumpTo(160);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.getSize(list).width, compact.width);
+      // Capture the reader position after the jump-to-bottom overlay settles.
+      final offset = controller.offset;
+      expect(offset, greaterThan(0));
+      expect(find.text('Message 4').hitTestable(), findsOneWidget);
+      probe.reset();
+
+      for (final size in const [Size(980, 860), compact]) {
+        tester.view.physicalSize = size;
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(tester.getSize(list).width, size == compact ? 360 : 800);
+        expect(tester.widget<ListView>(list).controller, same(controller));
+        expect(controller.offset, closeTo(offset, 0.5));
+        expect(find.text('Message 4').hitTestable(), findsOneWidget);
+        expect(
+          tester.state<EditableTextState>(find.byType(EditableText)),
+          same(editor),
+        );
+        final field = tester.widget<TextField>(composer);
+        expect(field.controller!.text, 'Keep this draft');
+        expect(field.focusNode!.hasFocus, isTrue);
+        expect(tester.takeException(), isNull);
+      }
+      expect(probe.screenBuilds, 0);
+      expect(probe.renderProjectionBuilds, 0);
+      expect(probe.listEntryProjections, 0);
+    },
+  );
+
   testWidgets('release draft survives rotation and remains persisted', (
     tester,
   ) async {
@@ -14639,6 +14703,17 @@ void main() {
       // por State: cada ChatScreen nuevo —volver de la lista, reabrir— lo
       // recalculaba para TODO el historial dentro del frame que aplica la
       // página REST, aunque el contenido fuera idéntico.
+      // Real time also lets the root app resolve its companion directory.
+      const provider = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestWidgetsFlutterBinding.instance.defaultBinaryMessenger;
+      final root = Directory('.dart_tool/chat-compacted')
+        ..createSync(recursive: true);
+      messenger.setMockMethodCallHandler(
+        provider,
+        (_) async => root.absolute.path,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(provider, null));
       final page = largeCompactedSessionPage();
       expect(page, hasLength(500));
       expect(page.where((row) => row['compacted'] == 1), hasLength(450));
@@ -14687,6 +14762,15 @@ void main() {
         performanceProbe: probe,
         transcriptPageSizeForTesting: 500,
       );
+      // This large response is decoded on a real isolate. Pumping the fake
+      // clock alone cannot deliver its result. Yield with a bounded timeout,
+      // then verify the same first and second render plans as before.
+      for (var i = 0; i < 200 && !chat.messagesLoaded; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
       await tester.pump(const Duration(milliseconds: 400));
       expect(chat.messagesLoaded, isTrue);
       final firstOpenPlans = probe.assistantRenderPlanComputations;

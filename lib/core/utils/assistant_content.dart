@@ -152,14 +152,17 @@ class _HarmonyProjection {
 /// prefijos recortados, que desplazarían whitespace a la fila equivocada.
 class AssistantPublicProjection {
   final String text;
-  final List<int> _rawToPublicOffset;
+  // No table is needed when every source offset maps to itself.
+  final List<int>? _rawToPublicOffset;
 
   const AssistantPublicProjection._(this.text, this._rawToPublicOffset);
 
   int publicOffsetAtRawOffset(int rawOffset) {
+    final offsets = _rawToPublicOffset;
+    if (offsets == null) return rawOffset.clamp(0, text.length);
     if (rawOffset <= 0) return 0;
-    if (rawOffset >= _rawToPublicOffset.length) return text.length;
-    return _rawToPublicOffset[rawOffset];
+    if (rawOffset >= offsets.length) return text.length;
+    return offsets[rawOffset];
   }
 }
 
@@ -484,6 +487,18 @@ AssistantPublicProjection projectPublicAssistantText(
   String raw, {
   required bool streaming,
 }) {
+  // Comparisons and generics are common in code. Reuse the parser's own
+  // grammars; a partial streaming delimiter can only start at the last '<'.
+  if (!raw.contains('<')) return AssistantPublicProjection._(raw, null);
+  if (!_harmonyDelimiter.hasMatch(raw) &&
+      !_classicThinkDelimiter.hasMatch(raw)) {
+    if (!streaming) return AssistantPublicProjection._(raw, null);
+    final tail = raw.substring(raw.lastIndexOf('<'));
+    if (_trailingHarmonyTokenPrefixLength(tail) == 0 &&
+        _trailingClassicThinkPrefixLength(tail) == 0) {
+      return AssistantPublicProjection._(raw, null);
+    }
+  }
   final harmony = _projectHarmony(raw, streaming: streaming);
   final classic = _projectClassicThink(harmony.text, streaming: streaming);
   final composed = <int>[

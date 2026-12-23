@@ -135,18 +135,13 @@ SubagentTranscriptProjection projectSubagentsFromTranscript({
   SubagentActivityState? current,
   String? currentTurnAnchor,
 }) {
-  final chronological = messagesNewestFirst.reversed
-      .map(Map<String, dynamic>.from)
-      .toList(growable: false);
-  var startIndex = -1;
-  String? turnAnchor;
-  for (var index = 0; index < chronological.length; index += 1) {
-    final message = chronological[index];
-    if (!isRealUserTurn(message)) continue;
-    startIndex = index;
-    turnAnchor = _messageIdentity(message);
-  }
-  if (startIndex < 0 || turnAnchor == null) {
+  // The current turn ends at the first real user row in newest-first order.
+  // Never fall through to an older turn if that row lacks an identity.
+  final userIndex = messagesNewestFirst.indexWhere(isRealUserTurn);
+  final turnAnchor = userIndex < 0
+      ? null
+      : _messageIdentity(messagesNewestFirst[userIndex]);
+  if (turnAnchor == null) {
     return SubagentTranscriptProjection(turnAnchor: null, state: current);
   }
 
@@ -171,7 +166,9 @@ SubagentTranscriptProjection projectSubagentsFromTranscript({
   final delegateNamesByCallId = <String, String>{};
   var observed = false;
 
-  for (final message in chronological.skip(startIndex + 1)) {
+  // Replay only this turn, in the original event order.
+  for (var i = userIndex - 1; i >= 0; i--) {
+    final message = messagesNewestFirst[i];
     final role = (message['role'] ?? '').toString().trim().toLowerCase();
     if (role == 'assistant') {
       final toolCalls = _list(message['tool_calls']);

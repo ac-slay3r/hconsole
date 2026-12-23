@@ -7,6 +7,11 @@ import 'package:hermes_android/core/services/session_reconciler.dart';
 import 'package:hermes_android/core/services/subagent_activity_reducer.dart';
 import 'package:hermes_android/core/services/subagent_transcript_projection.dart';
 
+class _EarlierContent {
+  @override
+  String toString() => throw StateError('Read an earlier turn');
+}
+
 void main() {
   final scope = SubagentActivityScope(
     connectionId: 'conn-1',
@@ -15,6 +20,28 @@ void main() {
     runtimeSessionId: 'runtime-2',
     turnEpoch: 7,
   );
+
+  test('current activity ignores rows before the latest real turn', () {
+    final rows = <Map<String, dynamic>>[
+      {'role': 'assistant', 'content': 'OK'},
+      {'role': 'user', '_steer': true, 'content': 'edit'},
+      {'role': 'user', 'message_id': 'latest', 'content': 'Hello'},
+      {'role': 'user', 'message_id': 'earlier', 'content': _EarlierContent()},
+    ];
+    final projection = projectSubagentsFromTranscript(
+      messagesNewestFirst: rows,
+      scope: scope,
+    );
+    expect(projection.turnAnchor, 'canonical:latest');
+    rows[2].remove('message_id');
+    expect(
+      projectSubagentsFromTranscript(
+        messagesNewestFirst: rows,
+        scope: scope,
+      ).turnAnchor,
+      isNull,
+    );
+  });
 
   test('rehydrates dispatched delegate_task from the current durable turn', () {
     final messagesNewestFirst = <Map<String, dynamic>>[

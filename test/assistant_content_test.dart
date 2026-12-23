@@ -2,6 +2,59 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_android/core/utils/assistant_content.dart';
 
 void main() {
+  test(
+    'comparisons and generics avoid copying without leaking partial tags',
+    () {
+      final code = List.filled(64, 'if (i < n) List<T> x; 😀\n').join();
+      for (final streaming in [true, false]) {
+        final p = projectPublicAssistantText(code, streaming: streaming);
+        expect(identical(p.text, code), isTrue);
+        expect(p.publicOffsetAtRawOffset(code.length - 2), code.length - 2);
+        for (final marker in ['<THINKING>', '<｜ThInK|>']) {
+          expect(
+            projectPublicAssistantText(
+              '$code${marker}private',
+              streaming: streaming,
+            ).text,
+            code,
+          );
+        }
+      }
+      for (final tag in [
+        '<THINK>',
+        '</Thinking>',
+        '<｜CHANNEL|>',
+        '<|/think｜>',
+      ]) {
+        for (var end = 1; end < tag.length; end++) {
+          final raw = '$code${tag.substring(0, end)}';
+          final p = projectPublicAssistantText(raw, streaming: true);
+          expect(p.text, code);
+          expect(p.publicOffsetAtRawOffset(raw.length), code.length);
+          expect(projectPublicAssistantText(raw, streaming: false).text, raw);
+        }
+      }
+    },
+  );
+  test('plain replies reuse the source with exact UTF-16 offsets', () {
+    final raw = List.filled(32, ' A😀e\u0301\t｜\n').join();
+    for (final streaming in [true, false]) {
+      final projection = projectPublicAssistantText(raw, streaming: streaming);
+      expect(
+        identical(projection.text, raw),
+        isTrue,
+        reason: 'Do not copy an unmarked reply on each refresh',
+      );
+      for (var i = -1; i <= raw.length + 1; i++) {
+        expect(projection.publicOffsetAtRawOffset(i), i.clamp(0, raw.length));
+      }
+    }
+    expect(streamingPublicAssistantText(raw), raw.trim());
+    expect(finalizedPublicAssistantText(raw), raw);
+    expect(streamingPublicAssistantText('$raw<thi'), raw.trim());
+    expect(finalizedPublicAssistantText('$raw<think>hidden</think>!'), '$raw!');
+  });
+
   group('splitReasoning', () {
     test('sin etiquetas devuelve la respuesta intacta (cero cambios)', () {
       const input = 'Hola, esta es una respuesta normal con `código`.';

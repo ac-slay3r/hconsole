@@ -139,7 +139,6 @@ import '../utils/byte_bounded_lru_cache.dart';
 import '../utils/chat_turn.dart';
 import '../utils/markdown_clipboard.dart';
 import '../utils/web_citation_markdown.dart';
-import '../utils/responsive.dart';
 import '../utils/slash_commands.dart';
 import '../utils/assistant_content.dart';
 import '../utils/assistant_operational_artifacts.dart';
@@ -10760,6 +10759,9 @@ class _ChatScreenState extends State<ChatScreen>
     final colors = Theme.of(context).hermes;
     final str = Strings.of(context);
     final voiceSessionActive = kVoiceRuntimeEnabled && _voiceForThisSession;
+    // Narrow viewports already constrain both surfaces below this cap. Let
+    // layout handle folding without subscribing ChatScreen to MediaQuery size.
+    const surfaceConstraints = BoxConstraints(maxWidth: 800);
     final showVoiceSurface = kVoiceRuntimeEnabled && _voiceOverlayVisible;
     final connManager = context
         .findAncestorStateOfType<HermesAppState>()
@@ -10971,11 +10973,7 @@ class _ChatScreenState extends State<ChatScreen>
                 color: colors.background,
                 child: Center(
                   child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: Responsive.isTablet(context)
-                          ? 800
-                          : double.infinity,
-                    ),
+                    constraints: surfaceConstraints,
                     child: _voiceConversationSurface(),
                   ),
                 ),
@@ -10984,11 +10982,7 @@ class _ChatScreenState extends State<ChatScreen>
                 children: [
                   Center(
                     child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: Responsive.isTablet(context)
-                            ? 800
-                            : double.infinity,
-                      ),
+                      constraints: surfaceConstraints,
                       child: Column(
                         children: [
                           if (_chat.dashboardAuthNoticeVisible)

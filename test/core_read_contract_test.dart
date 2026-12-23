@@ -19,6 +19,81 @@ Map<String, dynamic> _sessionRow(String id, {String profile = 'research'}) => {
 };
 
 void main() {
+  test('large transcript decoding yields to the UI event queue', () async {
+    var yielded = false;
+    final text = 'élève 😀' * 70000;
+    final bytes = utf8.encode(
+      jsonEncode({
+        'session_id': 'resolved',
+        'messages': [
+          {'role': 'assistant', 'content': text},
+        ],
+        'pagination': {
+          'limit': 120,
+          'offset': 0,
+          'order': 'latest',
+          'returned': 1,
+        },
+      }),
+    );
+    final client = ApiClient(
+      baseUrl: 'http://127.0.0.1:8642',
+      apiKey: '',
+      connectionId: 'a',
+      httpClient: MockClient((request) async {
+        Future<void>.delayed(Duration.zero, () {
+          yielded = true;
+        });
+        return http.Response.bytes(
+          bytes,
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }),
+    );
+    addTearDown(client.close);
+    final page = await client.getMessagesPage('stored-chat');
+    expect(page.messages.single['content'], text);
+    expect(page.resolvedTipId, 'resolved');
+    expect(page.returned, 1);
+    expect(yielded, isTrue);
+  });
+
+  test(
+    'large history preserves legacy charset and rejects malformed JSON',
+    () async {
+      final content = 'é' * 530000;
+      final encoded = latin1.encode(
+        jsonEncode({
+          'data': [
+            {'role': 'user', 'content': content},
+          ],
+        }),
+      );
+      final client = ApiClient(
+        baseUrl: 'http://127.0.0.1:8642',
+        apiKey: '',
+        httpClient: MockClient(
+          (request) async => http.Response.bytes(
+            request.url.path.contains('/broken/')
+                ? encoded.sublist(0, encoded.length - 1)
+                : encoded,
+            200,
+            headers: {'content-type': 'text/plain; charset=iso-8859-1'},
+          ),
+        ),
+      );
+      addTearDown(client.close);
+      final page = await client.getMessagesPage('legacy');
+      expect(page.messages.single['content'], content);
+      expect(page.hasPagination, isFalse);
+      await expectLater(
+        client.getMessagesPage('broken'),
+        throwsFormatException,
+      );
+    },
+  );
+
   test(
     'Gateway sessions traverses has_more by raw window and deduplicates pins',
     () async {

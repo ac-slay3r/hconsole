@@ -20,6 +20,8 @@ void main() {
   Completer<void>? deleteStarted;
   Completer<void>? heldRead;
   Completer<void>? readStarted;
+  var writes = 0;
+  var failReads = false;
   var failWrites = false;
   var failDeletes = false;
 
@@ -33,6 +35,8 @@ void main() {
     deleteStarted = null;
     heldRead = null;
     readStarted = null;
+    writes = 0;
+    failReads = false;
     failWrites = false;
     failDeletes = false;
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
@@ -44,6 +48,7 @@ void main() {
             final key = args['key'] as String?;
             switch (call.method) {
               case 'write':
+                writes++;
                 if (failWrites) throw PlatformException(code: 'write-failed');
                 final writeGate = heldWrite;
                 heldWrite = null;
@@ -57,6 +62,7 @@ void main() {
                 secure[key!] = args['value'] as String;
                 return null;
               case 'read':
+                if (failReads) throw PlatformException(code: 'read-failed');
                 final value = secure[key];
                 final gate = heldRead;
                 heldRead = null;
@@ -154,6 +160,97 @@ void main() {
   );
 
   test(
+    'escaped Unicode keeps the maximal suffix at the exact envelope cap',
+    () async {
+      final rows = [
+        for (var i = 0; i < 12; i++)
+          {
+            'role': 'assistant',
+            'content': '😀漢"\\\n' * 610,
+            'message_id': '边界-$i',
+          },
+        {'role': 'assistant', 'content': '', 'message_id': 'last'},
+      ];
+      final emptyTail = jsonEncode({
+        'version': 1,
+        'saved_at_ms': DateTime.now().millisecondsSinceEpoch,
+        'messages': rows,
+      });
+      final remaining = 96 * 1024 - utf8.encode(emptyTail).length;
+      expect(remaining, inInclusiveRange(1, 4095));
+      rows.last['content'] = 'x' * remaining;
+      await ChatPreviewStore.save(scope, rows);
+      expect(utf8.encode(secure.values.single), hasLength(96 * 1024));
+      expect((await ChatPreviewStore.load(scope)).messages, rows);
+
+      rows.last['content'] = 'x' * (remaining + 1);
+      await ChatPreviewStore.save(scope, rows);
+      expect(
+        jsonDecode(secure.values.single)['messages'],
+        rows.skip(1).toList(),
+      );
+      expect(
+        (await ChatPreviewStore.load(scope)).messages,
+        rows.skip(1).toList(),
+      );
+    },
+  );
+
+  test('clipping at a UTF-16 boundary never splits a surrogate pair', () async {
+    final prefix = 'x' * 4095;
+    await ChatPreviewStore.save(scope, [
+      {...row(1), 'content': '$prefix😀tail'},
+      {...row(2), 'content': '${'x' * 4094}😀tail'},
+    ]);
+    final messages = (await ChatPreviewStore.load(scope)).messages;
+    expect(messages.first['content'], '$prefix…');
+    expect(messages.last['content'], '${'x' * 4094}😀…');
+  });
+
+  ChatPreviewScope other(int i) => ChatPreviewScope(
+    connectionId: scope.connectionId,
+    profile: scope.profile,
+    sessionId: 'other-$i',
+  );
+
+  final largeRows = [for (var i = 0; i < 23; i++) row(i, text: 'x' * 4096)];
+
+  Future<void> fillPreviewCache() async {
+    await ChatPreviewStore.save(scope, largeRows);
+    final oldest = ChatPreviewStore.debugKeyFor(scope);
+    final raw = secure[oldest]!;
+    secure[oldest] = jsonEncode({...jsonDecode(raw) as Map, 'saved_at_ms': 1});
+    // Other engines have filled the remaining space with valid previews.
+    for (var i = 1; i < 10; i++) {
+      secure[ChatPreviewStore.debugKeyFor(other(i))] = raw;
+    }
+  }
+
+  test('an unchanged save retries failed oldest-first eviction', () async {
+    await fillPreviewCache();
+    failDeletes = true;
+    await ChatPreviewStore.save(other(10), largeRows);
+    expect(secure, hasLength(11));
+    failDeletes = false;
+    await ChatPreviewStore.save(other(10), largeRows);
+    expect(secure, hasLength(10));
+    expect(secure.containsKey(ChatPreviewStore.debugKeyFor(scope)), isFalse);
+    expect(writes, 2);
+  });
+
+  test('eviction cannot cancel a queued first save after restart', () async {
+    await fillPreviewCache();
+    ChatPreviewStore.resetForTesting();
+    final filling = ChatPreviewStore.save(other(10), largeRows);
+    final pending = ChatPreviewStore.save(scope, [row(100)]);
+    await Future.wait([filling, pending]);
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-100',
+    );
+  });
+
+  test(
     'global bound evicts the oldest saved preview without touching the newest',
     () async {
       final largeText = List<String>.filled(4096, 'x').join();
@@ -199,6 +296,118 @@ void main() {
       expect(saved.messages.single['display_kind'], 'process_complete');
     },
   );
+
+  test(
+    'only skips an exact persisted projection, ignoring save time',
+    () async {
+      final key = ChatPreviewStore.debugKeyFor(scope);
+      await ChatPreviewStore.save(scope, [row(1), row(2), row(1, text: 'new')]);
+      final original = secure[key]!;
+      final envelope = jsonDecode(original) as Map<String, dynamic>;
+      expect(envelope.keys, ['version', 'saved_at_ms', 'messages']);
+      expect(envelope['saved_at_ms'], isA<int>());
+      expect((envelope['messages'] as List).map((r) => r['content']), [
+        'new 1',
+        'message 2',
+      ]);
+      // Another engine saved identical rows at a different time.
+      final persisted = jsonEncode({...envelope, 'saved_at_ms': 1234567890123});
+      secure[key] = persisted;
+      final rows = [row(1, text: 'new'), row(2)..remove('attachment')];
+      await ChatPreviewStore.save(scope, rows);
+      expect(writes, 1);
+      expect(secure[key], persisted);
+
+      rows.last['display_kind'] = 'process_complete';
+      await ChatPreviewStore.save(scope, rows);
+      expect(writes, 2);
+      final updated = secure[key]!;
+      expect(updated, contains('process_complete'));
+      // A stale in-memory match cannot hide external replacement or removal.
+      secure[key] = original;
+      await ChatPreviewStore.save(scope, rows);
+      expect(secure[key], contains('process_complete'));
+      secure.remove(key);
+      await ChatPreviewStore.save(scope, rows);
+      expect(secure[key], contains('process_complete'));
+      expect(writes, 4);
+    },
+  );
+
+  test('a failed comparison still writes and failed writes retry', () async {
+    await ChatPreviewStore.save(scope, [row(1)]);
+    failReads = true;
+    await ChatPreviewStore.save(scope, [row(2)]);
+    failReads = false;
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-2',
+    );
+    failWrites = true;
+    await ChatPreviewStore.save(scope, [row(3)]);
+    failWrites = false;
+    await ChatPreviewStore.save(scope, [row(3)]);
+    expect(writes, 4);
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-3',
+    );
+    await ChatPreviewStore.save(scope, [row(3)]);
+    expect(writes, 4);
+  });
+
+  test('cleanup during a comparison prevents a stale write', () async {
+    await ChatPreviewStore.save(scope, [row(1)]);
+    final snapshot = await ChatPreviewStore.load(scope);
+    final release = heldRead = Completer<void>();
+    readStarted = Completer<void>();
+    final pending = ChatPreviewStore.save(scope, [row(2)]);
+    await readStarted!.future;
+    final cleanup = ChatPreviewStore.deleteForSession(scope.sessionId);
+    expect(ChatPreviewStore.isCurrent(scope, snapshot), isFalse);
+    release.complete();
+    await Future.wait([pending, cleanup]);
+    expect(writes, 1);
+    expect(secure, isEmpty);
+    await ChatPreviewStore.save(scope, [row(1)]);
+    expect(writes, 2);
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-1',
+    );
+  });
+
+  test('a lazy older projection cannot supersede a newer save', () async {
+    late Future<void> newer;
+    Iterable<Map<String, dynamic>> older() sync* {
+      newer = ChatPreviewStore.save(scope, [row(2)]);
+      yield row(1);
+    }
+
+    await ChatPreviewStore.save(scope, older());
+    await newer;
+    expect(writes, 1);
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-2',
+    );
+  });
+
+  test('an unencodable preview does not poison the next save', () async {
+    await ChatPreviewStore.save(scope, [row(1)]);
+    await ChatPreviewStore.save(scope, [
+      {...row(2), 'timestamp': double.nan},
+    ]);
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-1',
+    );
+    await ChatPreviewStore.save(scope, [row(2)]);
+    expect(
+      (await ChatPreviewStore.load(scope)).messages.single['message_id'],
+      'm-2',
+    );
+  });
 
   test(
     'oversized text is clipped and a storage failure stays non-fatal',

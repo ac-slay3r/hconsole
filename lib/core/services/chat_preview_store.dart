@@ -47,8 +47,9 @@ final class ChatPreviewStore {
   static final Map<String, int> _profileGenerations = <String, int>{};
   static final Map<String, int> _connectionGenerations = <String, int>{};
   static final Map<String, int> _sessionGenerations = <String, int>{};
-  static final Map<String, int> _revisions = <String, int>{};
-  static final Map<String, int> _completedRevisions = <String, int>{};
+  // Only live saves protect a key from eviction, including the first save
+  // after restart. Failed operations must not pin a key indefinitely.
+  static final _pendingSaves = <String, Object>{};
   static Future<void> _tail = Future<void>.value();
   static bool _tailIdle = true;
   static final ValueNotifier<int> _retirementEvents = ValueNotifier<int>(0);
@@ -94,12 +95,6 @@ final class ChatPreviewStore {
     ({int scope, int profile, int connection, int session}) admission,
   ) => _sameAdmission(_admission(scope), admission);
 
-  static int _nextRevision(String key) {
-    final revision = (_revisions[key] ?? 0) + 1;
-    _revisions[key] = revision;
-    return revision;
-  }
-
   /// Serializes reads, writes, enumeration, cleanup and eviction. A completed
   /// tail is recreated by the next caller so its continuation belongs to that
   /// caller's zone; active native work is never reset. Failed operations leave
@@ -143,9 +138,12 @@ final class ChatPreviewStore {
         content.trim().isEmpty) {
       return null;
     }
-    final clipped = content.length <= _maxTextCodeUnits
-        ? content
-        : '${content.substring(0, _maxTextCodeUnits)}…';
+    var clipped = content;
+    if (content.length > _maxTextCodeUnits) {
+      var end = _maxTextCodeUnits;
+      if (content.codeUnitAt(end - 1) & 0xfc00 == 0xd800) end--;
+      clipped = '${content.substring(0, end)}…';
+    }
     final displayKind = row['display_kind']?.toString();
     return <String, dynamic>{
       'role': role,
@@ -164,36 +162,34 @@ final class ChatPreviewStore {
     };
   }
 
-  static List<Map<String, dynamic>> _bound(Iterable<Object?> rows) {
+  static List<Map<String, dynamic>> _bound(
+    Iterable<Object?> rows, {
+    // Empty JSON array on load; complete empty envelope on save.
+    int initialBytes = 2,
+  }) {
     final byIdentity = <String, Map<String, dynamic>>{};
     for (final raw in rows) {
       final row = _sanitize(raw);
-      if (row != null) byIdentity[_identity(row)] = row;
+      if (row == null) continue;
+      final identity = _identity(row);
+      if (identity.isNotEmpty) byIdentity[identity] = row;
     }
-    var result = byIdentity.values.toList(growable: true);
-    if (result.length > _maxMessages) {
-      result = result.sublist(result.length - _maxMessages);
+    // Replacing an identity keeps its original chronological slot. Count the
+    // newest contiguous suffix once, including escaping, UTF-8 and separators.
+    final result = byIdentity.values.toList(growable: false);
+    var start = result.length;
+    var bytes = initialBytes;
+    while (start > 0 && result.length - start < _maxMessages) {
+      final rowBytes = utf8.encode(jsonEncode(result[start - 1])).length;
+      bytes += rowBytes + (start == result.length ? 0 : 1);
+      if (bytes > _maxSessionBytes) break;
+      start--;
     }
-    while (result.isNotEmpty &&
-        utf8.encode(jsonEncode(result)).length > _maxSessionBytes) {
-      result.removeAt(0);
-    }
-    return List<Map<String, dynamic>>.unmodifiable(result);
+    return List<Map<String, dynamic>>.unmodifiable(result.skip(start));
   }
 
-  static String _encodeBounded(Iterable<Map<String, dynamic>> rows) {
-    final messages = _bound(rows).toList(growable: true);
-    String encode() => jsonEncode(<String, dynamic>{
-      'version': 1,
-      'saved_at_ms': DateTime.now().millisecondsSinceEpoch,
-      'messages': messages,
-    });
-    while (messages.isNotEmpty &&
-        utf8.encode(encode()).length > _maxSessionBytes) {
-      messages.removeAt(0);
-    }
-    return encode();
-  }
+  static String _encode(int savedAt, List<Map<String, dynamic>> messages) =>
+      jsonEncode({'version': 1, 'saved_at_ms': savedAt, 'messages': messages});
 
   static Future<ChatPreviewSnapshot> load(ChatPreviewScope scope) {
     final admission = _admission(scope);
@@ -226,34 +222,59 @@ final class ChatPreviewStore {
     return admission != null && _stillAdmitted(scope, admission);
   }
 
+  // Only the save time may differ. Match the complete canonical envelope, not
+  // a sanitized read (which could hide extra fields or an obsolete prefix).
+  static Future<bool> _alreadyStored(
+    String key,
+    List<Map<String, dynamic>> messages,
+  ) async {
+    try {
+      final raw = await _storage.read(key: key);
+      if (raw == null) return false;
+      final savedAt = _savedAt(raw);
+      return savedAt > 0 &&
+          raw == _encode(savedAt, messages) &&
+          utf8.encode(raw).length <= _maxSessionBytes;
+    } catch (_) {
+      // A failed comparison is not evidence that the write is unnecessary.
+      return false;
+    }
+  }
+
   static Future<void> save(
     ChatPreviewScope scope,
     Iterable<Map<String, dynamic>> chronologicalRows,
-  ) {
+  ) async {
     final key = debugKeyFor(scope);
     final admission = _admission(scope);
-    final revision = _nextRevision(key);
-    final rows = chronologicalRows.toList(growable: false);
-    final boundedRows = _bound(rows);
-    final encoded = _encodeBounded(boundedRows);
-    return _enqueue(() async {
-      if (!_stillAdmitted(scope, admission) || _revisions[key] != revision) {
-        return;
-      }
-      try {
+    final revision = Object();
+    _pendingSaves[key] = revision;
+    bool current() =>
+        _pendingSaves[key] == revision && _stillAdmitted(scope, admission);
+    try {
+      final savedAt = DateTime.now().millisecondsSinceEpoch;
+      final boundedRows = _bound(
+        chronologicalRows,
+        initialBytes: utf8.encode(_encode(savedAt, const [])).length,
+      );
+      await _enqueue(() async {
+        if (!current()) return;
         if (boundedRows.isEmpty) {
           await _storage.delete(key: key);
-        } else {
-          await _storage.write(key: key, value: encoded);
-          _completedRevisions[key] = revision;
-          if (_stillAdmitted(scope, admission) && _revisions[key] == revision) {
-            await _evictOldestUntilBoundInternal(key);
-          }
+          return;
         }
-      } catch (_) {
-        // Storage availability must not affect canonical chat.
-      }
-    });
+        final unchanged = await _alreadyStored(key, boundedRows);
+        if (!current()) return;
+        if (!unchanged) {
+          await _storage.write(key: key, value: _encode(savedAt, boundedRows));
+        }
+        if (current()) await _evictOldestUntilBoundInternal(key);
+      });
+    } catch (_) {
+      // Preview encoding and storage failures must not affect canonical chat.
+    } finally {
+      if (_pendingSaves[key] == revision) _pendingSaves.remove(key);
+    }
   }
 
   /// Runs inside [_enqueue]; it must not enqueue nested operations.
@@ -264,17 +285,17 @@ final class ChatPreviewStore {
     var bytes = all.entries
         .where((entry) => entry.key.startsWith(_prefix))
         .fold<int>(0, (sum, entry) => sum + utf8.encode(entry.value).length);
-    final keys = all.keys.where((key) => key.startsWith(_prefix)).toList()
-      ..sort((a, b) => _savedAt(all[a]!).compareTo(_savedAt(all[b]!)));
-    for (final key in keys) {
+    if (bytes <= _maxGlobalBytes) return;
+    final candidates = [
+      for (final entry in all.entries)
+        if (entry.key.startsWith(_prefix) && entry.key != protectedKey)
+          (key: entry.key, savedAt: _savedAt(entry.value)),
+    ]..sort((a, b) => a.savedAt.compareTo(b.savedAt));
+    for (final candidate in candidates) {
       if (bytes <= _maxGlobalBytes) return;
-      final revision = _revisions[key] ?? 0;
-      if (key == protectedKey ||
-          (_completedRevisions[key] ?? revision) != revision) {
-        continue;
-      }
+      final key = candidate.key;
+      if (_pendingSaves.containsKey(key)) continue;
       bytes -= utf8.encode(all[key]!).length;
-      _nextRevision(key);
       await _storage.delete(key: key);
     }
   }
@@ -293,7 +314,6 @@ final class ChatPreviewStore {
   static Future<void> clear(ChatPreviewScope scope) {
     _invalidate(scope);
     _notifyRetirement();
-    _nextRevision(debugKeyFor(scope));
     return _enqueue(() => _deleteScopeInternal(scope));
   }
 
@@ -330,10 +350,9 @@ final class ChatPreviewStore {
         final scope = _scopeFromKey(key);
         if (scope != null && matches(scope)) {
           // The matching admission generation was advanced before this cleanup
-          // entered the FIFO. Do not advance this key's revision here: a valid
+          // entered the FIFO. Do not invalidate a pending save here: a valid
           // save admitted after that barrier is queued behind this physical
           // delete and must survive it.
-          _completedRevisions.remove(key);
           await _storage.delete(key: key);
         }
       }
@@ -377,8 +396,7 @@ final class ChatPreviewStore {
     _profileGenerations.clear();
     _connectionGenerations.clear();
     _sessionGenerations.clear();
-    _revisions.clear();
-    _completedRevisions.clear();
+    _pendingSaves.clear();
     _tail = Future<void>.value();
     _tailIdle = true;
   }

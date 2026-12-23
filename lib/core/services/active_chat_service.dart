@@ -1390,16 +1390,28 @@ bool _desktopSnapshotTranscriptIsComplete(DesktopSessionSnapshot snapshot) {
   return expectedCount == null || snapshot.messages.length == expectedCount;
 }
 
+// A duplicate in either namespace makes the page ambiguous, even when
+// the other coordinate differs. Callers stop on the first collision.
+final class _SeenTranscriptCoordinates {
+  final _messageIds = <String>{};
+  final _rowIds = <int>{};
+
+  bool add(TranscriptMessageIdentity identity) {
+    final messageId = identity.messageId;
+    final rowId = identity.rowId;
+    return (messageId == null || _messageIds.add(messageId)) &&
+        (rowId == null || _rowIds.add(rowId));
+  }
+}
+
 bool _desktopSnapshotIdentitiesAreUnambiguous(
   Iterable<DesktopSessionMessage> messages,
 ) {
-  final seen = <TranscriptMessageIdentity>[];
+  final seen = _SeenTranscriptCoordinates();
   for (final message in messages) {
     if (!message.identityAliasesConsistent) return false;
     final identity = _desktopSnapshotTranscriptIdentity(message);
-    if (identity == null) continue;
-    if (seen.any(identity.sharesExactCoordinate)) return false;
-    seen.add(identity);
+    if (identity != null && !seen.add(identity)) return false;
   }
   return true;
 }
@@ -1653,13 +1665,10 @@ bool _hasDurableTranscriptIdentity(Map<String, dynamic> message) =>
     _transcriptMessageIdentity(message) != null;
 
 bool _allTranscriptRowsHaveDurableIds(Iterable<Map<String, dynamic>> messages) {
-  final seen = <TranscriptMessageIdentity>[];
+  final seen = _SeenTranscriptCoordinates();
   for (final message in messages) {
     final identity = _transcriptMessageIdentity(message);
-    if (identity == null || seen.any(identity.sharesExactCoordinate)) {
-      return false;
-    }
-    seen.add(identity);
+    if (identity == null || !seen.add(identity)) return false;
   }
   return true;
 }
@@ -1667,13 +1676,11 @@ bool _allTranscriptRowsHaveDurableIds(Iterable<Map<String, dynamic>> messages) {
 bool _transcriptRowsHaveUnambiguousIdentityEvidence(
   Iterable<Map<String, dynamic>> messages,
 ) {
-  final seen = <TranscriptMessageIdentity>[];
+  final seen = _SeenTranscriptCoordinates();
   for (final message in messages) {
     if (!transcriptIdentityAliasesAreConsistent(message)) return false;
     final identity = _transcriptMessageIdentity(message);
-    if (identity == null) continue;
-    if (seen.any(identity.sharesExactCoordinate)) return false;
-    seen.add(identity);
+    if (identity != null && !seen.add(identity)) return false;
   }
   return true;
 }
@@ -1823,19 +1830,18 @@ Set<int> _liveUserProjectionIndexesRepresentedByRefreshedTail(
 }
 
 int? _durableTranscriptCoverageCount(Iterable<Map<String, dynamic>> messages) {
-  final identities = <TranscriptMessageIdentity>[];
+  final seen = _SeenTranscriptCoordinates();
+  var count = 0;
   for (final message in messages) {
     if (_isLiveTranscriptProjection(message)) continue;
     final identity = _transcriptMessageIdentity(message);
     // Una fila durable sin identidad sigue ocupando una posición real del
     // transcript, pero no se puede comparar de forma segura con messageCount.
     // Ignorarla haría que 2 filas visibles pareciesen coincidir con count=1.
-    if (identity == null || identities.any(identity.sharesExactCoordinate)) {
-      return null;
-    }
-    identities.add(identity);
+    if (identity == null || !seen.add(identity)) return null;
+    count++;
   }
-  return identities.length;
+  return count;
 }
 
 /// Antepone una página de mensajes ANTERIORES a la lista viva (newest-first:
@@ -9518,13 +9524,6 @@ class ActiveChat {
         viewerAuthorized() &&
         (stillCurrentRead?.call() ?? true);
     _ensureLocalAssistantErrorIdentities();
-    final previousMessagesNewestFirst = List<Map<String, dynamic>>.unmodifiable(
-      _messages.map(
-        (message) => Map<String, dynamic>.unmodifiable(
-          Map<String, dynamic>.from(message),
-        ),
-      ),
-    );
     final bridgeOwnedLiveUser =
         _usingDesktopGateway && isStreaming && !_runTerminal;
     final loadTerminalFences = _terminalReconciliationFences(_messages);
@@ -9624,6 +9623,13 @@ class ActiveChat {
         lifecycleGateway != null &&
         (_attachDesktopRuntimeOnLoad ||
             _allowUnownedDesktopSnapshotForTesting)) {
+      // Only lifecycle reconciliation needs a frozen pre-resume transcript.
+      final previousMessagesNewestFirst =
+          List<Map<String, dynamic>>.unmodifiable(
+            _messages.map(
+              (message) => Map<String, dynamic>.unmodifiable(message),
+            ),
+          );
       _listenToDesktopGateway(gateway);
       final dashboardAuthAttempt = ++_dashboardAuthAttemptEpoch;
 
@@ -10973,6 +10979,7 @@ class ActiveChat {
         return;
       }
       for (final row in projection.confirmedRows) {
+        if (nextUnconfirmed.isEmpty) break;
         final identity = _transcriptMessageIdentity(row);
         if (identity == null) continue;
         final visibleIdentity = _uniqueTranscriptIdentityMatch(
@@ -10983,13 +10990,12 @@ class ActiveChat {
           _removeMatchingIdentities(nextUnconfirmed, visibleIdentity);
         }
       }
-      final refreshedIdentities = _transcriptIdentities(
-        projection.refreshedNewestFirst,
-      );
       if (!projection.retainsExistingRows) {
         nextUnconfirmed = <TranscriptMessageIdentity>[];
-      } else {
-        for (final identity in refreshedIdentities) {
+      } else if (nextUnconfirmed.isNotEmpty) {
+        for (final identity in _transcriptIdentities(
+          projection.refreshedNewestFirst,
+        )) {
           _removeMatchingIdentities(nextUnconfirmed, identity);
         }
       }

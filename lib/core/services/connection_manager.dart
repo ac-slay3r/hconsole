@@ -1928,7 +1928,39 @@ class ApiClient {
         _ => CoreReadErrorKind.temporarilyUnavailable,
       }, statusCode: res.statusCode);
     }
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    // Avoid isolate startup for a normal short page. For a large transcript,
+    // move decoding and page construction off the UI isolate. Never send
+    // the client's request, authorization headers or connection to the worker.
+    if (res.bodyBytes.length >= 512 * 1024) {
+      return compute(_decodeLargePage, (
+        res.bodyBytes,
+        res.headers['content-type'],
+        sessionId,
+        boundedLimit,
+        offset,
+      ), debugLabel: 'chat history');
+    }
+    return _parsePage(res.body, sessionId, boundedLimit, offset);
+  }
+
+  static SessionMessagesPage _decodeLargePage(
+    (Uint8List, String?, String, int, int) input,
+  ) {
+    final (bytes, type, sessionId, limit, offset) = input;
+    // Preserve package:http's charset handling, including legacy responses.
+    final response = http.Response.bytes(bytes, 200, headers: {
+      'content-type': ?type,
+    });
+    return _parsePage(response.body, sessionId, limit, offset);
+  }
+
+  static SessionMessagesPage _parsePage(
+    String body,
+    String sessionId,
+    int boundedLimit,
+    int offset,
+  ) {
+    final data = jsonDecode(body) as Map<String, dynamic>;
     final resolved = data['session_id'];
     final rawMessages = data.containsKey('messages')
         ? data['messages']

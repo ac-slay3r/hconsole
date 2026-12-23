@@ -515,8 +515,531 @@ List<Map<String, dynamic>> _generatedImageRefs(Map<String, dynamic> message) {
       .toList(growable: false);
 }
 
+// Exercise the shipping page policy, not the fixed page size in _chat.
+ActiveChat _productionChat(http.Client client, {_DeferrableGateway? gateway}) =>
+    ActiveChat(
+      compressionRestoreStore: testCompressionRestoreStore(),
+      connection: _connection('production-window'),
+      desktopGateway: gateway,
+      allowUnownedDesktopSnapshotForTesting: gateway != null,
+      sessionId: 'stored-chat',
+      sessionTitle: 'Long chat',
+      notifications: null,
+      onTerminal: () {},
+      api: ApiClient(
+        baseUrl: 'http://127.0.0.1:8642',
+        apiKey: 'test-key',
+        httpClient: client,
+      ),
+    );
+
+void _expectProductionPages(_TranscriptServer server, List<String> offsets) {
+  expect(server.requests.map((uri) => uri.queryParameters['offset']), offsets);
+  expect(
+    server.requests.map((uri) => uri.queryParameters['limit']),
+    everyElement('500'),
+  );
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'production REST service attach uses 500 on open, refresh and scrollback',
+    () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(742));
+      final service = ActiveChatService(
+        compressionRestoreStore: testCompressionRestoreStore(),
+      );
+      addTearDown(service.dispose);
+      final chat = service.attach(
+        connection: _connection('attached-window'),
+        sessionId: 'stored-chat',
+        sessionTitle: 'Long chat',
+        api: ApiClient(
+          baseUrl: 'http://127.0.0.1:8642',
+          apiKey: 'test-key',
+          httpClient: server.client(),
+        ),
+      );
+      await chat.loadMessages(expectedMessageCount: 742);
+      expect(server.requests.single.queryParameters['limit'], '500');
+      expect(chat.messages.last['id'], 243);
+      expect(chat.earlierMessagesNextOffsetForTesting, 500);
+      await chat.loadMessages(passiveOnly: true);
+      expect(await chat.loadEarlierMessages(), isTrue);
+      _expectProductionPages(server, ['0', '0', '500']);
+      expect(chat.messages, hasLength(742));
+      expect(chat.hasEarlierMessages, isFalse);
+    },
+  );
+
+  test('production REST lifecycle open and refresh use 500', () async {
+    final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(742));
+    final gateway = _DeferrableGateway()
+      ..snapshot = const DesktopSessionSnapshot(
+        runtimeSessionId: 'runtime-paged',
+        storedSessionId: 'stored-chat',
+        created: false,
+        messagesProvided: false,
+        messageCount: 742,
+      );
+    final chat = _productionChat(server.client(), gateway: gateway);
+    addTearDown(chat.dispose);
+    await chat.loadMessages(expectedMessageCount: 742);
+    expect(gateway.resumeExistingCalls, 1);
+    expect(chat.messages, hasLength(500));
+    expect(chat.messages.any((row) => row['id'] == 623), isTrue);
+    server.rows[622]['display_kind'] = 'hidden';
+    await chat.loadMessages(passiveOnly: true);
+    expect(chat.messages.any((row) => row['id'] == 623), isFalse);
+    expect(gateway.resumeExistingCalls, 1);
+    _expectProductionPages(server, ['0', '0']);
+  });
+
+  for (final change in ['hidden', 'deleted', 'deleted with an append']) {
+    test('production REST open then refresh: ID 623 $change', () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(742));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      await chat.loadMessages(expectedMessageCount: 742);
+      expect(server.requests.single.queryParameters['limit'], '500');
+      expect(chat.messages, hasLength(500));
+      expect(
+        chat.messages.singleWhere((row) => row['id'] == 623)['content'],
+        'msg 623',
+      );
+      if (change == 'hidden') {
+        server.rows[622]['display_kind'] = 'hidden';
+      } else {
+        server.rows.removeAt(622);
+        if (change == 'deleted with an append') {
+          server.rows.addAll(_rows(1, from: 743));
+        }
+      }
+      var publications = 0;
+      await chat.loadMessages(
+        passiveOnly: true,
+        expectedMessageCount: server.rows.length,
+        onMessagesPublished: () => publications++,
+      );
+      expect(publications, 1);
+      _expectProductionPages(server, ['0', '0']);
+      expect(chat.earlierMessagesNextOffsetForTesting, 500);
+      expect(chat.hasEarlierMessages, isTrue);
+      final refreshedIds = server.rows.reversed
+          .take(500)
+          .where((row) => row['display_kind'] != 'hidden')
+          .map((row) => row['id'])
+          .toList();
+      expect(
+        chat.messages.take(refreshedIds.length).map((row) => row['id']),
+        refreshedIds,
+      );
+      if (change == 'deleted') {
+        // A deletion alone shifts the oldest ID from 243 to 242. The original
+        // graft can retain 623 beyond the refreshed page until backfill.
+        expect(await chat.loadEarlierMessages(), isTrue);
+        _expectProductionPages(server, ['0', '0', '500']);
+        expect(chat.hasEarlierMessages, isFalse);
+      }
+      expect(chat.messages.any((row) => row['id'] == 623), isFalse);
+      expect(chat.messages.any((row) => row['content'] == 'msg 623'), isFalse);
+    });
+  }
+
+  test(
+    'production REST revalidates edits and deletions in a short page',
+    () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(300));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      await chat.loadMessages(expectedMessageCount: 300);
+      expect(server.requests.single.queryParameters['limit'], '500');
+      expect(chat.messages, hasLength(300));
+      expect(chat.hasEarlierMessages, isFalse);
+      server.rows[149]['content'] = 'edited 150';
+      expect(await chat.reconcileAfterResume(), isTrue);
+      expect(
+        chat.messages.singleWhere((row) => row['id'] == 150)['content'],
+        'edited 150',
+      );
+      expect(server.requests.last.queryParameters['limit'], '500');
+      server.rows.removeAt(149);
+      await chat.loadMessages(expectedMessageCount: 300);
+      expect(
+        chat.messages.map((row) => row['id']),
+        server.rows.reversed.map((row) => row['id']),
+      );
+      expect(chat.earlierMessagesNextOffsetForTesting, 299);
+      expect(chat.hasEarlierMessages, isFalse);
+      expect(server.requests.last.queryParameters['limit'], '500');
+    },
+  );
+
+  test(
+    'production REST passive first read and hidden seed use full pages',
+    () async {
+      for (final passive in [true, false]) {
+        final server = _TranscriptServer(paginate: true)
+          ..rows.addAll(_rows(300));
+        final chat = _productionChat(server.client());
+        addTearDown(chat.dispose);
+        if (!passive) {
+          chat.internalMessagesForTesting.add({
+            ..._rows(1).single,
+            'display_kind': 'hidden',
+          });
+          expect(chat.messages, isEmpty);
+        }
+        await chat.loadMessages(
+          expectedMessageCount: 300,
+          passiveOnly: passive,
+        );
+        expect(server.requests.single.queryParameters['limit'], '500');
+        expect(chat.messages, hasLength(300));
+      }
+    },
+  );
+
+  for (final count in [300, 742]) {
+    test(
+      'production REST successful resume always signals hydration ($count)',
+      () async {
+        final server = _TranscriptServer(paginate: true)
+          ..rows.addAll(_rows(count));
+        final chat = _productionChat(server.client());
+        addTearDown(chat.dispose);
+        await chat.loadMessages(expectedMessageCount: count);
+        expect(server.requests.single.queryParameters['limit'], '500');
+        expect(chat.hasEarlierMessages, count > 500);
+        server.healthy = false;
+        await expectLater(
+          chat.loadMessages(expectedMessageCount: count),
+          throwsA(isA<CoreReadException>()),
+        );
+        server.healthy = true;
+        server.requests.clear();
+        final events = <ActiveChatEvent>[];
+        final subscription = chat.changes.listen(events.add);
+        addTearDown(subscription.cancel);
+
+        expect(await chat.reconcileAfterResume(), isFalse);
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          events.where((e) => e == ActiveChatEvent.messagesHydrated),
+          hasLength(1),
+        );
+        expect(server.requests.single.queryParameters['limit'], '500');
+        server.rows.last['content'] = 'changed';
+        expect(await chat.reconcileAfterResume(), isTrue);
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          events.where((e) => e == ActiveChatEvent.messagesHydrated),
+          hasLength(2),
+        );
+        expect(server.requests, hasLength(2));
+      },
+    );
+  }
+
+  test(
+    'production REST ambiguous tail still requires authoritative repair',
+    () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(300));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      await chat.loadMessages(expectedMessageCount: 300);
+      server.rows.last['row_id'] = 299;
+      await chat.loadMessages(passiveOnly: true);
+      expect(chat.needsTranscriptTailHydrationForTesting, isTrue);
+      expect(chat.coreReadLineageComplete, isFalse);
+      expect(chat.earlierMessagesNextOffsetForTesting, 0);
+      server.rows.last.remove('row_id');
+      expect(await chat.loadEarlierMessages(), isTrue);
+      expect(server.requests.last.queryParameters['offset'], '0');
+      expect(server.requests.last.queryParameters['limit'], '500');
+      expect(chat.hasEarlierMessages, isFalse);
+      expect(chat.messages, hasLength(300));
+    },
+  );
+
+  test(
+    'production REST preserves full reads for unknown and short sessions',
+    () async {
+      for (final count in <int?>[null, 499]) {
+        final server = _TranscriptServer(paginate: true)
+          ..rows.addAll(_rows(499));
+        final chat = _productionChat(server.client());
+        addTearDown(chat.dispose);
+        await chat.loadMessages(expectedMessageCount: count);
+        expect(server.requests.single.queryParameters['limit'], '500');
+        expect(chat.messages, hasLength(499));
+        expect(chat.hasEarlierMessages, isFalse);
+      }
+    },
+  );
+
+  test(
+    'production REST tool-only tail backfills to visible conversation',
+    () async {
+      final server = _TranscriptServer(paginate: true)
+        ..rows.addAll([
+          ..._rows(622),
+          for (final tool in _rows(500, from: 623)) {...tool, 'role': 'tool'},
+        ]);
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      final backfill = chat.changes.firstWhere(
+        (event) => event == ActiveChatEvent.earlierMessagesLoaded,
+      );
+      int? firstOffset;
+      await chat.loadMessages(
+        expectedMessageCount: server.rows.length,
+        onMessagesPublished: () =>
+            firstOffset = chat.earlierMessagesNextOffsetForTesting,
+      );
+      expect(firstOffset, 500);
+      await backfill.timeout(const Duration(seconds: 3));
+      expect(chat.messages.any((row) => row['content'] == 'msg 622'), isTrue);
+      expect(chat.earlierMessagesNextOffsetForTesting, 1000);
+      expect(chat.hasEarlierMessages, isTrue);
+
+      _expectProductionPages(server, ['0', '500']);
+      expect(await chat.loadEarlierMessages(), isTrue);
+      _expectProductionPages(server, ['0', '500', '1000']);
+      expect(chat.messages.last['id'], 1);
+    },
+  );
+
+  test(
+    'identical passive pages still publish so failed previews can retry',
+    () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(300));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      await chat.loadMessages(expectedMessageCount: 300);
+      var publications = 0;
+      Future<void> refresh() => chat.loadMessages(
+        passiveOnly: true,
+        expectedMessageCount: 300,
+        onMessagesPublished: () => publications++,
+      );
+      expect(chat.messages, hasLength(300));
+      expect(chat.hasEarlierMessages, isFalse);
+      final previous = chat.messages;
+      final revision = chat.transcriptCoverageRevisionForTesting;
+      await refresh();
+      expect(publications, 1);
+      expect(chat.messages, equals(previous));
+      expect(chat.transcriptCoverageRevisionForTesting, greaterThan(revision));
+      expect(
+        server.requests.map((request) => request.queryParameters['limit']),
+        ['500', '500'],
+      );
+      server.rows[149]['content'] = 'replacement';
+      await refresh();
+      expect(publications, 2);
+      expect(
+        chat.messages.singleWhere((row) => row['id'] == 150)['content'],
+        'replacement',
+      );
+    },
+  );
+
+  test(
+    'production REST passive coverage changes publish identical bubbles',
+    () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(500));
+      server.rows[498]['display_kind'] = 'hidden';
+      server.rows[499]['display_kind'] = 'hidden';
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      // Removing hidden rows closes the cursor without changing bubbles.
+      await chat.loadMessages(expectedMessageCount: 500);
+      expect(chat.hasEarlierMessages, isTrue);
+      final previous = chat.messages;
+      expect(previous, hasLength(498));
+      server.rows.removeRange(498, 500);
+      var publications = 0;
+      Future<void> refresh() => chat.loadMessages(
+        passiveOnly: true,
+        onMessagesPublished: () => publications++,
+      );
+      await refresh();
+      expect(chat.hasEarlierMessages, isFalse);
+      expect(chat.earlierMessagesNextOffsetForTesting, 498);
+      expect(chat.messages, previous);
+      expect(publications, 1);
+      server.rows.add({
+        ..._rows(1, from: 501).single,
+        'display_kind': 'hidden',
+      });
+      await refresh();
+      expect(chat.messages, previous);
+      expect(chat.earlierMessagesNextOffsetForTesting, 499);
+      expect(chat.hasEarlierMessages, isFalse);
+      expect(publications, 2);
+    },
+  );
+
+  test('production REST passive metadata-only changes publish', () async {
+    final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(4));
+    server.rows.first.addAll({
+      'display_kind': 'async_delegation_complete',
+      'display_metadata': {'task_count': 1},
+    });
+    final chat = _productionChat(server.client());
+    addTearDown(chat.dispose);
+    await chat.loadMessages(expectedMessageCount: 4);
+    server.rows.first['display_metadata'] = {'task_count': 2};
+    var publications = 0;
+    await chat.loadMessages(
+      passiveOnly: true,
+      onMessagesPublished: () => publications++,
+    );
+    expect(publications, 1);
+    expect(
+      chat.internalMessagesForTesting.last['display_metadata'],
+      containsPair('task_count', 2),
+    );
+    // The graft carries forward durable metadata omitted by REST. That
+    // fallback is not an exact match of the incoming page.
+    server.rows.first.remove('display_metadata');
+    await chat.loadMessages(
+      passiveOnly: true,
+      onMessagesPublished: () => publications++,
+    );
+    expect(publications, 2);
+    expect(
+      chat.internalMessagesForTesting.last['display_metadata'],
+      containsPair('task_count', 2),
+    );
+  });
+
+  test('production REST repair publishes even with identical rows', () async {
+    final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(4));
+    final chat = _productionChat(server.client());
+    addTearDown(chat.dispose);
+    await chat.loadMessages(expectedMessageCount: 4);
+    final previous = chat.messages;
+    server.rows.clear();
+    await expectLater(
+      chat.loadMessages(expectedMessageCount: 4),
+      throwsStateError,
+    );
+    expect(chat.needsTranscriptTailHydrationForTesting, isTrue);
+    server.rows.addAll(_rows(4));
+    var publications = 0;
+    await chat.loadMessages(
+      passiveOnly: true,
+      onMessagesPublished: () => publications++,
+    );
+    expect(publications, 1);
+    expect(chat.messages, previous);
+    expect(chat.needsTranscriptTailHydrationForTesting, isFalse);
+    expect(chat.transcriptCoverageHasParseGapForTesting, isFalse);
+    expect(server.requests.last.queryParameters['limit'], '500');
+  });
+
+  test(
+    'unchanged paged refresh republishes without losing scrollback',
+    () async {
+      final server = _TranscriptServer(paginate: true)
+        ..rows.addAll(_rows(1122));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      var publications = 0;
+      await chat.loadMessages(
+        expectedMessageCount: server.rows.length,
+        onMessagesPublished: () => publications++,
+      );
+      expect(await chat.loadEarlierMessages(), isTrue);
+      final previous = chat.messages;
+      final revision = chat.transcriptCoverageRevisionForTesting;
+      await chat.loadMessages(
+        passiveOnly: true,
+        onMessagesPublished: () => publications++,
+      );
+      expect(server.requests.last.queryParameters['limit'], '500');
+      expect(server.requests.last.queryParameters['offset'], '0');
+      expect(chat.transcriptCoverageRevisionForTesting, greaterThan(revision));
+      expect(chat.earlierMessagesNextOffsetForTesting, 1000);
+      expect(publications, 2);
+      expect(chat.messages, equals(previous));
+
+      server.rows.last['content'] = 'new 1122';
+      await chat.loadMessages(
+        passiveOnly: true,
+        onMessagesPublished: () => publications++,
+      );
+      expect(publications, 3);
+      expect(chat.messages.first['content'], 'new 1122');
+    },
+  );
+
+  test(
+    'production REST refresh sees edits and appends without losing scrollback',
+    () async {
+      final server = _TranscriptServer(paginate: true)
+        ..rows.addAll(_rows(1122));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+      await chat.loadMessages(expectedMessageCount: server.rows.length);
+      expect(await chat.loadEarlierMessages(), isTrue);
+      server.requests.clear();
+
+      server.rows.last['content'] = 'edit1122';
+      expect(await chat.reconcileAfterResume(), isTrue);
+      expect(server.requests.single.queryParameters['limit'], '500');
+      expect(chat.messages.first['content'], 'edit1122');
+      expect(chat.earlierMessagesNextOffsetForTesting, 1000);
+      expect(chat.messages.last['id'], 123);
+
+      server.rows.addAll(_rows(2, from: 1123));
+      var publications = 0;
+      await chat.loadMessages(
+        passiveOnly: true,
+        onMessagesPublished: () => publications++,
+      );
+      expect(publications, 1);
+      expect(server.requests.last.queryParameters['limit'], '500');
+      expect(chat.messages.first['id'], 1124);
+      expect(chat.messages.last['id'], 123);
+      expect(chat.hasEarlierMessages, isTrue);
+      for (var i = 0; i < 3 && chat.hasEarlierMessages; i++) {
+        await chat.loadEarlierMessages();
+      }
+      expect(chat.hasEarlierMessages, isFalse);
+      expect(
+        chat.messages.map((row) => row['id']),
+        server.rows.reversed.map((row) => row['id']),
+      );
+    },
+  );
+
+  test(
+    'production REST opens 500 rows and pages through older history',
+    () async {
+      final server = _TranscriptServer(paginate: true)..rows.addAll(_rows(742));
+      final chat = _productionChat(server.client());
+      addTearDown(chat.dispose);
+
+      await chat.loadMessages(expectedMessageCount: 742);
+      expect(server.requests.single.queryParameters['limit'], '500');
+      expect(chat.messages, hasLength(500));
+      expect(chat.messages.last['id'], 243);
+      expect(chat.hasEarlierMessages, isTrue);
+      expect(chat.earlierMessagesNextOffsetForTesting, 500);
+      expect(await chat.loadEarlierMessages(), isTrue);
+      expect(chat.hasEarlierMessages, isFalse);
+      expect(
+        chat.messages.map((row) => row['id']),
+        server.rows.reversed.map((row) => row['id']),
+      );
+      _expectProductionPages(server, ['0', '500']);
+    },
+  );
 
   test(
     'native history keeps a REST-401 profile visible with recovery open',
@@ -698,7 +1221,11 @@ void main() {
       await server.waitForRequests(1);
       expect(server.requests[0].url.queryParameters['offset'], '0');
       server.completePage(0, invisibleTail);
-      for (var attempt = 0; attempt < 100 && server.requests.length < 2; attempt++) {
+      for (
+        var attempt = 0;
+        attempt < 100 && server.requests.length < 2;
+        attempt++
+      ) {
         await Future<void>.delayed(Duration.zero);
       }
 
@@ -727,12 +1254,14 @@ void main() {
           'content': 'Older native answer',
         },
       ]);
-      for (var attempt = 0;
-          attempt < 100 &&
-              !chat.messages.any(
-                (row) => row['message_id'] == 'older-native-user',
-              );
-          attempt++) {
+      for (
+        var attempt = 0;
+        attempt < 100 &&
+            !chat.messages.any(
+              (row) => row['message_id'] == 'older-native-user',
+            );
+        attempt++
+      ) {
         await Future<void>.delayed(Duration.zero);
       }
 
@@ -770,9 +1299,11 @@ void main() {
         addTearDown(chat.dispose);
 
         await chat.loadMessages(expectedMessageCount: 4);
-        for (var attempt = 0;
-            attempt < 100 && server.requests.isEmpty;
-            attempt++) {
+        for (
+          var attempt = 0;
+          attempt < 100 && server.requests.isEmpty;
+          attempt++
+        ) {
           await Future<void>.delayed(Duration.zero);
         }
 
@@ -807,10 +1338,11 @@ void main() {
     addTearDown(chat.dispose);
 
     await chat.loadMessages(expectedMessageCount: 120);
-    for (var attempt = 0;
-        attempt < 100 &&
-            (server.requests.length < 2 || chat.hasEarlierMessages);
-        attempt++) {
+    for (
+      var attempt = 0;
+      attempt < 100 && (server.requests.length < 2 || chat.hasEarlierMessages);
+      attempt++
+    ) {
       await Future<void>.delayed(Duration.zero);
     }
 
@@ -856,11 +1388,14 @@ void main() {
     addTearDown(delegate.close);
 
     await chat.loadMessages(expectedMessageCount: 120);
-    for (var attempt = 0;
-        attempt < 100 &&
-            (!failedLookahead || server.requests.length < 2 ||
-                chat.hasEarlierMessages);
-        attempt++) {
+    for (
+      var attempt = 0;
+      attempt < 100 &&
+          (!failedLookahead ||
+              server.requests.length < 2 ||
+              chat.hasEarlierMessages);
+      attempt++
+    ) {
       await Future<void>.delayed(Duration.zero);
     }
 
@@ -936,9 +1471,11 @@ void main() {
       await chat.loadMessages(expectedMessageCount: 40);
       expect(chat.messages, hasLength(40));
       expect(chat.hasEarlierMessages, isTrue);
-      for (var attempt = 0;
-          attempt < 100 && chat.messages.length < 120;
-          attempt++) {
+      for (
+        var attempt = 0;
+        attempt < 100 && chat.messages.length < 120;
+        attempt++
+      ) {
         await Future<void>.delayed(Duration.zero);
       }
       expect(chat.messages, hasLength(120));
