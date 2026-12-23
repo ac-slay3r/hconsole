@@ -761,17 +761,21 @@ class _CronScreenState extends State<CronScreen> with WidgetsBindingObserver {
             ),
         ],
       ),
-      body: _wrapWithDock(_buildBody()),
+      body: _wrapWithDock(
+        ListenableBuilder(
+          listenable: DockPreferencesController.instance.listenable,
+          builder: (context, _) => _buildBody(
+            MediaQuery.paddingOf(context).bottom + (_showsCreateFab ? 96 : 16),
+          ),
+        ),
+      ),
       // Con el dock activo y presente, su "+" contextual reemplaza a este FAB.
       // Con el interruptor global "Usar dock flotante" apagado, el FAB debe
       // reaparecer o la única forma de crear un cron job desaparecería.
       floatingActionButton: ListenableBuilder(
         listenable: DockPreferencesController.instance.listenable,
         builder: (context, _) {
-          final dockActive =
-              widget.connManager != null &&
-              DockPreferencesController.instance.value.useDock;
-          if (dockActive || _mutationsDisabled) return const SizedBox.shrink();
+          if (!_showsCreateFab) return const SizedBox.shrink();
           return FloatingActionButton(
             tooltip: s.crnAddNew,
             onPressed: _loading ? null : () => _showEditor(),
@@ -781,6 +785,11 @@ class _CronScreenState extends State<CronScreen> with WidgetsBindingObserver {
       ),
     );
   }
+
+  bool get _showsCreateFab =>
+      !_mutationsDisabled &&
+      (widget.connManager == null ||
+          !DockPreferencesController.instance.value.useDock);
 
   Widget _wrapWithDock(Widget body) {
     final connManager = widget.connManager;
@@ -831,7 +840,7 @@ class _CronScreenState extends State<CronScreen> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildBody() {
+  Widget _buildBody(double bottomPadding) {
     final s = Strings.of(context);
     if (_loading && _jobs.isEmpty) return const Center(child: TuiLoader());
 
@@ -871,7 +880,7 @@ class _CronScreenState extends State<CronScreen> with WidgetsBindingObserver {
           HermesSpace.pageH,
           HermesSpace.pageTop,
           HermesSpace.pageH,
-          96 + MediaQuery.paddingOf(context).bottom,
+          bottomPadding,
         ),
         children: [
           _scopeHeader(),

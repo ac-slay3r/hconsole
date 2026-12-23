@@ -70,18 +70,76 @@ Future<({CapabilityMatrix matrix, List<http.Request> requests})> _run(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('Gateway DNS failure has an English detail and a typed status', () async {
-    final diagnostics = ConnectionDiagnostics(
-      httpClient: MockClient((request) async {
-        throw const SocketException('Failed host lookup');
-      }),
+  for (final (loginCode, identityCode, body, expected) in const [
+    (404, 200, '{}', CapState.unknown),
+    (302, 200, '{}', CapState.unknown),
+    (401, 200, '{}', CapState.no),
+    (429, 200, '{}', CapState.unknown),
+    (200, 404, '{}', CapState.unknown),
+    (200, 401, '{}', CapState.no),
+    (200, 200, '<html>unrelated service</html>', CapState.unknown),
+  ]) {
+    test(
+      'Dashboard verifies identity without fallback ($loginCode/$identityCode/$body)',
+      () async {
+        final paths = <String>[];
+        final diagnostics = ConnectionDiagnostics(
+          httpClient: MockClient((r) async {
+            expect(r.followRedirects, isFalse);
+            paths.add(r.url.path);
+            return switch (r.url.path) {
+              '/Hermes/api/status' => http.Response('{}', 200),
+              '/Hermes/auth/password-login' => http.Response(
+                '{}',
+                loginCode,
+                headers: {
+                  'location': '/Different/',
+                  'set-cookie':
+                      'hermes_session_at_0123456789abcdef=fixture; Path=/; HttpOnly',
+                },
+              ),
+              '/Hermes/api/auth/me' => http.Response(body, identityCode),
+              _ => throw StateError('Unexpected diagnostics path'),
+            };
+          }),
+        );
+        addTearDown(diagnostics.close);
+        final probes = await diagnostics.probeDashboard(
+          _connection.copyWith(
+            dashboardUrl: 'https://dashboard.example.invalid/Hermes',
+            dashboardAuthMode: AuthMode.basicAuth,
+          ),
+          const DashboardSecrets(username: 'fixture', password: 'fixture'),
+        );
+        expect(paths, [
+          '/Hermes/api/status',
+          '/Hermes/auth/password-login',
+          if (loginCode == 200) '/Hermes/api/auth/me',
+        ]);
+        expect(
+          diagnostics.buildMatrix([], probes, null).dashboardAuthValid,
+          expected,
+        );
+        expect(probes.last.detail, isNot(contains('unrelated service')));
+      },
     );
-    addTearDown(diagnostics.close);
+  }
 
-    final (probes, _, _) = await diagnostics.probeGateway(_connection);
-    expect(probes.single.status, ProbeStatus.dnsError);
-    expect(probes.single.detail, 'Could not resolve the host');
-  });
+  test(
+    'Gateway DNS failure has an English detail and a typed status',
+    () async {
+      final diagnostics = ConnectionDiagnostics(
+        httpClient: MockClient((request) async {
+          throw const SocketException('Failed host lookup');
+        }),
+      );
+      addTearDown(diagnostics.close);
+
+      final (probes, _, _) = await diagnostics.probeGateway(_connection);
+      expect(probes.single.status, ProbeStatus.dnsError);
+      expect(probes.single.detail, 'Could not resolve the host');
+    },
+  );
 
   test(
     'authenticated Dashboard skills beats a false Gateway toggle flag',
@@ -94,14 +152,19 @@ void main() {
   );
 
   test(
-    'named Dashboard profile scopes only skills; default stays unscoped',
+    'Dashboard check uses only status, protected identity and active profile reads',
     () async {
       for (final profile in ['ops-2_alpha', 'default', '']) {
         final requests = <http.Request>[];
         final diagnostics = ConnectionDiagnostics(
           httpClient: MockClient((request) async {
             requests.add(request);
-            return http.Response('{}', 200);
+            return http.Response(switch (request.url.path) {
+              '/api/auth/me' => '{"user_id":"fixture","provider":"basic"}',
+              '/api/profiles/active' =>
+                '{"active":"default","current":"default"}',
+              _ => '{}',
+            }, 200);
           }),
         );
         await diagnostics.probeDashboard(
@@ -110,17 +173,15 @@ void main() {
           profile: profile,
         );
         diagnostics.close();
-        final skills = requests.singleWhere((r) => r.url.path == '/api/skills');
-        expect(
-          skills.url.queryParameters['profile'],
-          profile == 'ops-2_alpha' ? profile : null,
-        );
-        expect(
-          requests
-              .where((r) => r.url.path != '/api/skills')
-              .every((r) => r.url.query.isEmpty),
-          isTrue,
-        );
+        expect(requests.map((r) => (r.method, r.url.path)), [
+          ('GET', '/api/status'),
+          ('GET', '/api/auth/me'),
+          ('GET', '/api/profiles/active'),
+        ]);
+        expect(requests.every((r) => !r.followRedirects), isTrue);
+        expect(requests[0].headers['X-Hermes-Session-Token'], isNull);
+        expect(requests[1].headers['X-Hermes-Session-Token'], 'session');
+        expect(requests.every((r) => r.url.query.isEmpty), isTrue);
       }
     },
   );

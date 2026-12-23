@@ -54,6 +54,47 @@ Widget localizedFailureHost(Locale locale, List<Object> errors) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('Dashboard accepts and reuses gateway-scoped login cookies', () async {
+    DashboardClient.resetSharedPasswordSessionsForTesting();
+    const suffix = '1c08589e41a344fd';
+    var loginRequests = 0;
+    DashboardClient newClient() => DashboardClient(
+      host: '127.0.0.1',
+      port: 9119,
+      basicUser: 'admin',
+      basicPass: 'secret',
+      httpClientOverride: MockClient((request) async {
+        expect(request.url.path, '/auth/password-login');
+        loginRequests++;
+        return http.Response(
+          '{}',
+          200,
+          headers: {
+            'set-cookie':
+                'hermes_session_at_$suffix=access; Path=/; HttpOnly, '
+                'hermes_session_rt_$suffix=refresh; Path=/; HttpOnly, '
+                'hermes_session_provider_$suffix=basic; Path=/; HttpOnly, '
+                'hermes_webapp_signin_$suffix=binding; Path=/; HttpOnly',
+          },
+        );
+      }),
+    );
+    final first = newClient();
+    final second = newClient();
+    addTearDown(first.close);
+    addTearDown(second.close);
+    final headers = await first.authHeadersForDiagnostics();
+    expect(
+      headers['Cookie'],
+      'hermes_session_at_$suffix=access; '
+      'hermes_session_rt_$suffix=refresh; '
+      'hermes_session_provider_$suffix=basic; '
+      'hermes_webapp_signin_$suffix=binding',
+    );
+    expect(await second.authHeadersForDiagnostics(), headers);
+    expect(loginRequests, 1);
+  });
+
   group('Dashboard WebSocket ticket fallback', () {
     test('falls back to a legacy token only for 404 and 405', () async {
       for (final status in const [404, 405]) {

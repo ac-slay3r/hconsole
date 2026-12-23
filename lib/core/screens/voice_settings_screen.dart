@@ -10,6 +10,7 @@ import '../../main.dart';
 import '../config/flavor.dart';
 import '../widgets/hermes_notice.dart';
 import 'instance_edit_screen.dart';
+import 'local_voice_profiles_screen.dart';
 import '../services/connection_manager.dart';
 import '../services/voice/conversation/native_voice.dart';
 import '../services/voice/hermes_speech_stream.dart';
@@ -29,6 +30,7 @@ import '../widgets/general_dock_shell.dart';
 import '../widgets/hermes_ui.dart';
 import '../widgets/hermes_app_bar.dart';
 import '../widgets/hermes_premium_ui.dart';
+import '../widgets/reply_playback_speed_control.dart';
 import '../widgets/server_voice_control_surface.dart';
 import '../widgets/voice_disclosure_dialog.dart';
 
@@ -1712,6 +1714,27 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
     );
   }
 
+  Widget _myVoices(Strings s, VoiceService voice) => HermesNavRow(
+    key: const ValueKey('voice_my_voices'),
+    icon: Icons.record_voice_over_outlined,
+    title: s.localCloneMyVoices,
+    subtitle: s.myVoicesSettingsHelp,
+    onTap: () {
+      if (ModalRoute.isCurrentOf(context) != true) return;
+      unawaited(
+        Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => LocalVoiceProfilesScreen(
+              studio: voice.localVoiceProfiles,
+              cloneController: voice.localVoiceClone,
+              replyVoice: voice,
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
   String _liveSttEngineName(Strings s) => switch (_s.sttEngine) {
     SttEngineKind.hermesServer => s.voiceModeServerTitle,
     SttEngineKind.server => s.voiceServerLabel,
@@ -3012,6 +3035,12 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                                 disabled: const {},
                                 onChanged: _selectTtsChoice,
                               ),
+                              if (_voice case final voice?)
+                                ReplyPlaybackSpeedControl(
+                                  speed: voice.replyPlaybackSpeed,
+                                  onChanged: voice.setReplyPlaybackSpeed,
+                                  asSettingsRow: true,
+                                ),
                               if (_s.ttsEngine == TtsEngineKind.onnx) ...[
                                 _disclaimer(colors, s.voiceNeuralDisclaimer),
                                 _onnxVoiceManager(colors, s),
@@ -3061,6 +3090,7 @@ class _VoiceSettingsScreenState extends State<VoiceSettingsScreen> {
                               _readingAdvancedSection(colors, s),
                             ],
                           ),
+                          if (_voice case final voice?) _myVoices(s, voice),
                         ],
                       ],
                     ),

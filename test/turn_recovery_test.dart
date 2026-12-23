@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -447,6 +448,18 @@ void main() {
       desktopGateway: gateway,
     );
     addTearDown(chat.dispose);
+    final tempDir = await Directory.systemTemp.createTemp('turn-recovery-');
+    addTearDown(() => tempDir.delete(recursive: true));
+    // A one-page PDF; queue admission requires a readable, nonempty file.
+    const pdf =
+        '%PDF-1.4\n'
+        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n'
+        '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n'
+        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >>\nendobj\n'
+        'xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n'
+        '0000000058 00000 n\r\n0000000115 00000 n\r\n'
+        'trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n184\n%%EOF\n';
+    final attachment = await File('${tempDir.path}/a.pdf').writeAsString(pdf);
     final complete = PreparedTurn(
       connectionId: 'conn-test',
       sessionId: 'session-test',
@@ -456,14 +469,14 @@ void main() {
       text: 'revisa',
       fullText: 'revisa\n⟦adjunto⟧\nprivado',
       desktopText: 'revisa\n@file:.hermes/a.pdf',
-      attachments: const [
+      attachments: [
         AttachmentDraft(
           localId: 'a',
           type: AttachmentType.document,
           name: 'a.pdf',
           mimeType: 'application/pdf',
-          sizeBytes: 1,
-          localPath: '/private/a.pdf',
+          sizeBytes: pdf.length,
+          localPath: attachment.path,
         ),
       ],
       model: 'modelo-cola',

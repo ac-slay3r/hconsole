@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hermes_android/core/screens/instance_edit_screen.dart';
 import 'package:hermes_android/core/services/connection_diagnostics.dart';
 import 'package:hermes_android/core/services/connection_manager.dart';
+import 'package:hermes_android/core/services/pairing_save_journal.dart';
 import 'package:hermes_android/core/theme/app_theme.dart';
 import 'package:hermes_android/l10n/app_localizations.dart';
 
@@ -26,6 +27,7 @@ class _FakeDiagnostics extends ConnectionDiagnostics {
     bool includeLegacyBridge = false,
     String? bridgeUrl,
     String? bridgeToken,
+    DashboardDiagnosticLease? dashboardLease,
   }) async {
     runCalls++;
     return report;
@@ -37,12 +39,18 @@ class _FakeDiagnostics extends ConnectionDiagnostics {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  final secureStore = <String, String>{};
 
   setUp(() {
+    secureStore.clear();
     TestWidgetsFlutterBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
-          (call) async => call.method == 'readAll' ? <String, String>{} : null,
+          (call) async => switch (call.method) {
+            'readAll' => Map<String, String>.of(secureStore),
+            'read' => secureStore[(call.arguments as Map)['key']],
+            _ => null,
+          },
         );
   });
 
@@ -95,6 +103,15 @@ void main() {
   );
 
   Future<ConnectionManager> managerWith(SavedConnection connection) async {
+    const username = 'fixture-owner';
+    const password = 'fixture-password';
+    secureStore['dash_user_${connection.id}'] = username;
+    secureStore['dash_pass_${connection.id}'] = password;
+    secureStore['dash_scopev1_${connection.id}'] = dashboardCredentialScope(
+      connection,
+      username: username,
+      password: password,
+    )!;
     SharedPreferences.setMockInitialValues({
       'saved_connections': [jsonEncode(connection.toMap())],
     });

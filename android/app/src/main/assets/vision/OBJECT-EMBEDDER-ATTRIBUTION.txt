@@ -1,0 +1,21 @@
+MobileNetV3 Small image embedder attribution
+
+Bundled file: object_embedder.tflite (4,117,670 bytes; exact, unmodified upstream bytes)
+Publisher and embedded metadata author: Google MediaPipe / MediaPipe
+Release: mobilenet_v3_small/float32/1; embedded ModelMetadata version: 1
+License: Apache License, Version 2.0 (see LICENSE-APACHE-2.0.txt)
+SHA-256: bbbb4c51a55a53905af1daec995ca1aae355046f8839bb8c9f5ce9271394bc40
+
+Official model catalog:
+https://developers.google.com/edge/mediapipe/solutions/vision/image_embedder
+Exact Google Cloud Storage generation (1682480013737984):
+https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite?generation=1682480013737984
+The catalog download, generation-pinned download, and LiteRT Community copy are byte-identical.
+LiteRT Community model card declares Apache-2.0 at this pinned revision:
+https://huggingface.co/litert-community/MediaPipe-ImageEmbedder-MobileNet-V3-Small/tree/45a8f4237a3175e9d580be1e267b10681f323813
+The downloaded TFLite metadata also declares MediaPipe as author and Apache 2.0 as the license.
+The upstream file begins with a directly loadable TFLite FlatBuffer and includes
+its original appended metadata-associated labels.txt; the app never uses the labels.
+
+Embedded tensor metadata: an RGB image, NormalizationOptions mean [0.0], std [255.0].
+Graph tensors: float32 [1,224,224,3] input; float32 [1,1024] feature-vector output.

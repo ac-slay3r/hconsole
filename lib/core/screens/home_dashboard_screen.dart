@@ -1896,11 +1896,13 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen>
         checking: _checking,
         onSectionReturn: _reload,
       ),
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          Positioned.fill(
-            child: () {
+      body: Dock(
+        body: SafeArea(
+          top: false,
+          left: false,
+          right: false,
+          child: Builder(
+            builder: (context) {
               final active = _active;
               if (_connections.isEmpty || active == null) {
                 return _EmptyHomeState(onAdd: _showAddDialog);
@@ -1918,16 +1920,6 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen>
                   active.kind != InstanceKind.localhost &&
                   !_healthOk &&
                   !_checking;
-              // El dock flotante (`Dock`) se pinta como overlay
-              // (Positioned) ENCIMA de esta lista, no reserva espacio por sí
-              // mismo. Sin este margen extra, el último item de recientes
-              // quedaba tapado/cortado por el dock (confirmado por captura
-              // real del dispositivo). Reserva: alto del dock (48) + su
-              // separación del borde (12) + el lift máximo de la profundidad
-              // "Flotante" (6) + el inset seguro inferior del sistema +
-              // un margen de aire adicional para que no quede pegado.
-              final dockBottomClearance =
-                  48 + 12 + 6 + MediaQuery.paddingOf(context).bottom + 16;
               final showChat =
                   !kLocalAgentEnabled ||
                   !isLocalAndOffline ||
@@ -2034,12 +2026,7 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen>
                       onRefresh: _refreshStatus,
                       child: ListView(
                         physics: const AlwaysScrollableScrollPhysics(),
-                        padding: EdgeInsets.fromLTRB(
-                          20,
-                          14,
-                          20,
-                          dockBottomClearance,
-                        ),
+                        padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
                         children: [
                           if (_recentSessions.isNotEmpty) ...[
                             Padding(
@@ -2106,74 +2093,66 @@ class _HomeDashboardScreenState extends State<HomeDashboardScreen>
                 ],
               );
               return content;
-            }(),
-          ),
-          Dock(
-            profileId: DockProfileId.general,
-            showBackContext: dockShowsBack(context),
-            onBack: () => Navigator.of(context).maybePop(),
-            actions: {
-              // Este dock YA vive en Inicio: "Inicio" se pinta como sección
-              // activa y sin acción propia, en vez de navegar a sí mismo.
-              DockItemId.home: const DockItemAction(selected: true),
-              DockItemId.create: DockItemAction(
-                onTap: _active == null ? null : _newChat,
-              ),
-              DockItemId.bots: DockItemAction(
-                onTap: _active == null
-                    ? null
-                    : () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => MissionControlScreen(
-                            connection: _active!,
-                            connManager: widget.connManager,
-                          ),
-                        ),
-                      ).then((_) => _refreshStatus()),
-              ),
-              DockItemId.settings: DockItemAction(
-                onTap: _active == null
-                    ? null
-                    : () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => SettingsScreen(
-                            connection: _active!,
-                            connManager: widget.connManager,
-                          ),
-                        ),
-                      ).then((_) => _reload()),
-              ),
-              // Accesos directos opcionales (ocultos de fábrica en el
-              // catálogo); mismas pantallas/criterios que ya usa HermesDrawer.
-              DockItemId.cron: DockItemAction(
-                onTap: _active == null
-                    ? null
-                    : () => openDockCron(context, _active!, widget.connManager),
-              ),
-              DockItemId.tasks: DockItemAction(
-                onTap: _active == null
-                    ? null
-                    : () =>
-                          openDockTasks(context, _active!, widget.connManager),
-              ),
-              DockItemId.sessions: DockItemAction(
-                onTap: _active == null
-                    ? null
-                    : () => openDockSessions(
-                        context,
-                        _active!,
-                        widget.connManager,
-                      ),
-              ),
-              DockItemId.tools: DockItemAction(
-                onTap: () =>
-                    openDockTools(context, _active, widget.connManager),
-              ),
             },
           ),
-        ],
+        ),
+        profileId: DockProfileId.general,
+        showBackContext: dockShowsBack(context),
+        onBack: () => Navigator.of(context).maybePop(),
+        actions: {
+          // Este dock YA vive en Inicio: "Inicio" se pinta como sección
+          // activa y sin acción propia, en vez de navegar a sí mismo.
+          DockItemId.home: const DockItemAction(selected: true),
+          DockItemId.create: DockItemAction(
+            onTap: _active == null ? null : _newChat,
+          ),
+          DockItemId.bots: DockItemAction(
+            onTap: _active == null
+                ? null
+                : () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => MissionControlScreen(
+                        connection: _active!,
+                        connManager: widget.connManager,
+                      ),
+                    ),
+                  ).then((_) => _refreshStatus()),
+          ),
+          DockItemId.settings: DockItemAction(
+            onTap: _active == null
+                ? null
+                : () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => SettingsScreen(
+                        connection: _active!,
+                        connManager: widget.connManager,
+                      ),
+                    ),
+                  ).then((_) => _reload()),
+          ),
+          // Accesos directos opcionales (ocultos de fábrica en el
+          // catálogo); mismas pantallas/criterios que ya usa HermesDrawer.
+          DockItemId.cron: DockItemAction(
+            onTap: _active == null
+                ? null
+                : () => openDockCron(context, _active!, widget.connManager),
+          ),
+          DockItemId.tasks: DockItemAction(
+            onTap: _active == null
+                ? null
+                : () => openDockTasks(context, _active!, widget.connManager),
+          ),
+          DockItemId.sessions: DockItemAction(
+            onTap: _active == null
+                ? null
+                : () => openDockSessions(context, _active!, widget.connManager),
+          ),
+          DockItemId.tools: DockItemAction(
+            onTap: () => openDockTools(context, _active, widget.connManager),
+          ),
+        },
       ),
     );
   }

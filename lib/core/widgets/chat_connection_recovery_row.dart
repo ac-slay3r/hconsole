@@ -33,6 +33,7 @@ class ChatConnectionRecoveryRow extends StatefulWidget {
     required this.offlineLabel,
     required this.reconnectingLabel,
     required this.recoveredLabel,
+    this.showStatusRow = true,
     this.activeGrace = chatConnectionActiveGrace,
     this.idleGrace = chatConnectionIdleGrace,
     this.healthyHysteresis = chatConnectionHealthyHysteresis,
@@ -50,6 +51,7 @@ class ChatConnectionRecoveryRow extends StatefulWidget {
   final String offlineLabel;
   final String reconnectingLabel;
   final String recoveredLabel;
+  final bool showStatusRow;
   final Duration activeGrace;
   final Duration idleGrace;
   final Duration healthyHysteresis;
@@ -158,6 +160,8 @@ class _ChatConnectionRecoveryRowState extends State<ChatConnectionRecoveryRow> {
 
   @override
   Widget build(BuildContext context) {
+    // The recovery notice can be kept without a persistent status row.
+    if (!widget.showStatusRow) return const SizedBox.shrink();
     if (!_visible || widget.authRequired) {
       return const SizedBox.shrink(
         key: ValueKey('chat-connection-recovery-hidden'),

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -53,6 +54,8 @@ class _PairingDiagnostics extends ConnectionDiagnostics {
   bool gatewayReady;
   bool dashboardReady;
   int gatewayChecks = 0;
+  final dashboardAttempts = <DashboardSecrets>[];
+  final dashboardTargets = <String>[];
 
   @override
   Future<(List<ProbeResult>, String?, ServerCapabilities?)> probeGateway(
@@ -79,14 +82,18 @@ class _PairingDiagnostics extends ConnectionDiagnostics {
     SavedConnection conn,
     DashboardSecrets secrets, {
     String profile = '',
-  }) async => [
-    const ProbeResult(name: 'status', status: ProbeStatus.ok),
-    const ProbeResult(name: 'auth', status: ProbeStatus.ok),
-    ProbeResult(
-      name: 'config',
-      status: dashboardReady ? ProbeStatus.ok : ProbeStatus.authInvalid,
-    ),
-  ];
+    DashboardDiagnosticLease? lease,
+  }) async {
+    dashboardAttempts.add(secrets);
+    dashboardTargets.add(conn.effectiveDashboardUrl);
+    return [
+      const ProbeResult(name: 'status', status: ProbeStatus.ok),
+      ProbeResult(
+        name: 'auth',
+        status: dashboardReady ? ProbeStatus.ok : ProbeStatus.authInvalid,
+      ),
+    ];
+  }
 }
 
 void main() {
@@ -617,6 +624,476 @@ void main() {
       expect(secrets.password, 'new-test-pass');
     },
   );
+
+  testWidgets('editing a Dashboard mount does not reuse its saved password', (
+    tester,
+  ) async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    addTearDown(manager.dispose);
+    final saved = SavedConnection(
+      id: 'editor-admin-scope',
+      label: 'Lab',
+      host: 'example.invalid',
+      port: 443,
+      useHttps: true,
+      apiKey: 'fixture-chat-key',
+      dashboardUrl: 'https://example.invalid/Original',
+      dashboardAuthMode: AuthMode.basicAuth,
+    );
+    await manager.savePairing(
+      PairingSave(
+        connection: saved,
+        activate: false,
+        dashboardUsername: 'fixture-owner',
+        dashboardPassword: 'fixture-password',
+      ),
+    );
+    final diagnostics = _PairingDiagnostics(dashboardReady: true);
+    await pumpEditor(
+      tester,
+      manager,
+      initial: saved,
+      diagnostics: diagnostics,
+      locale: const Locale('en'),
+    );
+    await tester.pumpAndSettle();
+    final endpoint = find.widgetWithText(
+      TextField,
+      'Dashboard/Admin URL (optional)',
+    );
+    await tester.ensureVisible(endpoint);
+    await tester.enterText(endpoint, 'https://example.invalid/Other');
+    await tester.tap(find.text('Check connection'));
+    await tester.pumpAndSettle();
+    expect(diagnostics.dashboardAttempts, isEmpty);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await revealAndTapSave(tester);
+    expect(manager.getConnections().single.dashboardUrl, saved.dashboardUrl);
+    expect(
+      find.text(
+        'Re-enter your Hermes sign-in to save a different administration URL.',
+      ),
+      findsOneWidget,
+    );
+    final credentials = find.text('User · Password');
+    await tester.ensureVisible(credentials);
+    await tester.tap(credentials.hitTestable());
+    await tester.pumpAndSettle();
+    final user = find.widgetWithText(TextField, 'User');
+    expect(tester.widget<TextField>(user).controller!.text, 'fixture-owner');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password (empty = no change)'),
+      'fixture-new-password',
+    );
+    final secureBefore = Map<String, String>.of(secureStore);
+    await revealAndTapSave(tester);
+    expect(manager.getConnections().single.dashboardUrl, saved.dashboardUrl);
+    expect(secureStore, secureBefore);
+
+    await tester.enterText(user, '');
+    await tester.enterText(user, 'fixture-owner');
+    await revealAndTapSave(tester);
+    final moved = manager.getConnections().single;
+    expect(moved.dashboardUrl, 'https://example.invalid/Other');
+    expect(
+      (await manager.getDashboardSecrets(
+        moved.id,
+        boundTo: moved,
+      )).hasBasicAuth,
+      isTrue,
+    );
+  });
+
+  for (final scenario in [
+    'draft edit',
+    'saved mount edit',
+    'saved rotation',
+    'login in flight',
+  ]) {
+    testWidgets('full check revokes Dashboard credential on $scenario', (
+      tester,
+    ) async {
+      final manager = await ConnectionManager.create(
+        await SharedPreferences.getInstance(),
+      );
+      addTearDown(manager.dispose);
+      final saved = SavedConnection(
+        id: 'diagnostic-lease-$scenario',
+        label: 'Lab',
+        host: 'gateway.example.invalid',
+        port: 443,
+        useHttps: true,
+        apiKey: 'fixture-chat-key',
+        dashboardUrl: 'https://admin.example.invalid/Hermes',
+        dashboardAuthMode: AuthMode.basicAuth,
+      );
+      await manager.savePairing(
+        PairingSave(
+          connection: saved,
+          dashboardUsername: 'fixture-owner',
+          dashboardPassword: 'fixture-password',
+          activate: true,
+        ),
+      );
+      final held = Completer<http.Response>();
+      final requests = <http.Request>[];
+      final diagnostics = ConnectionDiagnostics(
+        httpClient: MockClient((request) async {
+          requests.add(request);
+          return switch (request.url.path) {
+            '/health' when scenario != 'login in flight' && !held.isCompleted =>
+              held.future,
+            '/Hermes/auth/password-login' when !held.isCompleted => held.future,
+            '/v1/capabilities' => http.Response(
+              '{"object":"hermes.api_server.capabilities","features":{"chat_completions":true},"endpoints":{}}',
+              200,
+            ),
+            '/Hermes/api/auth/me' => http.Response(
+              '{"user_id":"fixture","provider":"basic"}',
+              200,
+            ),
+            _ => http.Response('{}', 200),
+          };
+        }),
+      );
+      await pumpEditor(
+        tester,
+        manager,
+        initial: saved,
+        diagnostics: diagnostics,
+        locale: const Locale('en'),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Check connection').hitTestable());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final inLogin = scenario == 'login in flight';
+      final lastPath = inLogin ? '/Hermes/auth/password-login' : '/health';
+      expect(requests.last.url.path, lastPath);
+      if (scenario == 'saved rotation' || inLogin) {
+        await manager.setDashboardSecrets(
+          saved.id,
+          password: 'fixture-rotated',
+        );
+      } else if (scenario == 'saved mount edit') {
+        await manager.upsertConnection(
+          saved.copyWith(dashboardUrl: 'https://admin.example.invalid/Other'),
+        );
+      } else {
+        await tester.pageBack();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        final endpoint = find.widgetWithText(
+          TextField,
+          'Dashboard/Admin URL (optional)',
+        );
+        await tester.ensureVisible(endpoint);
+        await tester.enterText(endpoint, 'https://admin.example.invalid/Other');
+        // Returning to the same URL must not revive the old authorization.
+        await tester.enterText(endpoint, saved.dashboardUrl!);
+      }
+      held.complete(
+        http.Response(
+          '{}',
+          200,
+          headers: {
+            if (inLogin)
+              'set-cookie':
+                  'hermes_session_at=fixture-session; Path=/; HttpOnly',
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        requests
+            .where((r) => r.url.host == 'admin.example.invalid')
+            .map((r) => r.url.path),
+        inLogin
+            ? ['/Hermes/api/status', '/Hermes/auth/password-login']
+            : isEmpty,
+      );
+      expect(
+        requests.any(
+          (r) =>
+              r.url.path == '/api/sessions' &&
+              r.headers['Authorization'] == 'Bearer fixture-chat-key',
+        ),
+        isTrue,
+      );
+      expect(manager.getConnections().single.apiKey, 'fixture-chat-key');
+      expect(manager.activeConnectionId.value, saved.id);
+      if (scenario != 'draft edit') {
+        expect(find.text('GATEWAY'), findsOneWidget);
+        expect(find.text('AVAILABLE'), findsOneWidget);
+        expect(find.text('Not tested yet'), findsOneWidget);
+        expect(find.textContaining('Dashboard check stopped'), findsOneWidget);
+      }
+    });
+  }
+
+  testWidgets('diagnostics reject credentials after saved mount moved elsewhere', (
+    tester,
+  ) async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    addTearDown(manager.dispose);
+    final saved = SavedConnection(
+      id: 'moved-admin-mount',
+      label: 'Lab',
+      host: 'example.invalid',
+      port: 443,
+      useHttps: true,
+      apiKey: 'fixture-chat-key',
+      dashboardUrl: 'https://example.invalid/Original',
+      dashboardAuthMode: AuthMode.basicAuth,
+    );
+    await manager.savePairing(
+      PairingSave(
+        connection: saved,
+        activate: true,
+        dashboardUsername: 'fixture-owner',
+        dashboardPassword: 'fixture-password',
+      ),
+    );
+    final moved = saved.copyWith(dashboardUrl: 'https://example.invalid/Other');
+    await manager.upsertConnection(moved);
+    final secureBeforeCheck = Map<String, String>.of(secureStore);
+    final diagnostics = _PairingDiagnostics(dashboardReady: true);
+    await pumpEditor(
+      tester,
+      manager,
+      initial: manager.getConnections().single,
+      diagnostics: diagnostics,
+      locale: const Locale('en'),
+    );
+    await tester.pumpAndSettle();
+    final check = find.text('Check connection');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+
+    expect(diagnostics.dashboardAttempts, isEmpty);
+    expect(diagnostics.gatewayChecks, 1);
+    expect(
+      find.text(
+        'Re-enter your Hermes username and password to check this administration URL.',
+      ),
+      findsOneWidget,
+    );
+    expect(manager.getConnections().single.dashboardUrl, moved.dashboardUrl);
+    expect(manager.getConnections().single.apiKey, 'fixture-chat-key');
+    expect(manager.activeConnectionId.value, saved.id);
+    expect(secureStore, secureBeforeCheck);
+
+    await tester.tap(find.text('Technical details').hitTestable());
+    await tester.pumpAndSettle();
+    final dashboardCheck = find.byKey(
+      const ValueKey('diagnostics-run-dashboard'),
+    );
+    await tester.ensureVisible(dashboardCheck);
+    await tester.tap(dashboardCheck.hitTestable());
+    await tester.pumpAndSettle();
+    expect(diagnostics.dashboardAttempts, isEmpty);
+    expect(diagnostics.gatewayChecks, 1);
+
+    // Re-enter the current sign-in without changing any saved credential.
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    final credentials = find.text('User · Password');
+    await tester.ensureVisible(credentials);
+    await tester.tap(credentials.hitTestable());
+    await tester.pumpAndSettle();
+    final username = find.widgetWithText(TextField, 'User');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password (empty = no change)'),
+      'fixture-password',
+    );
+    await revealAndTapSave(tester);
+    expect(
+      find.text(
+        'Re-enter your Hermes sign-in to save a different administration URL.',
+      ),
+      findsOneWidget,
+    );
+    expect(secureStore, secureBeforeCheck);
+    await tester.enterText(username, '');
+    await tester.enterText(username, 'fixture-owner');
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password (empty = no change)'),
+      'fixture-password',
+    );
+    await tester.ensureVisible(check);
+    await tester.tap(check.hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('diagnostics-run-all')).hitTestable(),
+    );
+    await tester.pumpAndSettle();
+    expect(diagnostics.dashboardTargets, [moved.dashboardUrl]);
+    expect(diagnostics.dashboardAttempts.single.hasBasicAuth, isTrue);
+    expect(secureStore, secureBeforeCheck);
+  });
+
+  testWidgets('diagnostics reuse the exact bound Dashboard credential', (
+    tester,
+  ) async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    addTearDown(manager.dispose);
+    final saved = SavedConnection(
+      id: 'exact-admin-mount',
+      label: 'Lab',
+      host: 'example.invalid',
+      port: 443,
+      useHttps: true,
+      apiKey: 'fixture-chat-key',
+      dashboardUrl: 'https://example.invalid/Original',
+      dashboardAuthMode: AuthMode.basicAuth,
+    );
+    await manager.savePairing(
+      PairingSave(
+        connection: saved,
+        activate: true,
+        dashboardUsername: 'fixture-owner',
+        dashboardPassword: 'fixture-password',
+        dashboardToken: 'unused-test-token',
+      ),
+    );
+    final secureBeforeCheck = Map<String, String>.of(secureStore);
+    final requests = <http.Request>[];
+    final diagnostics = ConnectionDiagnostics(
+      httpClient: MockClient((r) async {
+        requests.add(r);
+        return switch (r.url.path) {
+          '/Original/auth/password-login' => http.Response(
+            '{}',
+            200,
+            headers: {
+              'set-cookie':
+                  'hermes_session_at_0123456789abcdef=fixture-session; Path=/; HttpOnly',
+            },
+          ),
+          '/Original/api/auth/me' => http.Response(
+            '{"user_id":"fixture","provider":"basic"}',
+            200,
+          ),
+          '/Original/api/profiles/active' => http.Response(
+            '{"active":"default","current":"default"}',
+            200,
+          ),
+          '/v1/capabilities' => http.Response(
+            '{"object":"hermes.api_server.capabilities","features":{"chat_completions":true}}',
+            200,
+          ),
+          _ => http.Response('{}', 200),
+        };
+      }),
+    );
+    await pumpEditor(
+      tester,
+      manager,
+      initial: manager.getConnections().single,
+      diagnostics: diagnostics,
+      locale: const Locale('en'),
+    );
+    await tester.pumpAndSettle();
+    expect(requests, isEmpty);
+    final check = find.text('Check connection');
+    await tester.ensureVisible(check);
+    await tester.tap(check.hitTestable());
+    await tester.pumpAndSettle();
+
+    final admin = requests
+        .where((r) => r.url.path.startsWith('/Original/'))
+        .toList();
+    expect(admin.map((r) => (r.method, r.url.path)), [
+      ('GET', '/Original/api/status'),
+      ('POST', '/Original/auth/password-login'),
+      ('GET', '/Original/api/auth/me'),
+      ('GET', '/Original/api/profiles/active'),
+    ]);
+    expect(
+      admin.every((r) => r.url.host == 'example.invalid' && !r.followRedirects),
+      isTrue,
+    );
+    expect(jsonDecode(admin[1].body), {
+      'provider': 'basic',
+      'username': 'fixture-owner',
+      'password': 'fixture-password',
+    });
+    expect(
+      admin[2].headers['Cookie'],
+      'hermes_session_at_0123456789abcdef=fixture-session',
+    );
+    expect(
+      admin.every((r) => !r.headers.containsKey('X-Hermes-Session-Token')),
+      isTrue,
+    );
+    expect(manager.loadCapabilities(saved.id).dashboardAuthValid, CapState.yes);
+    expect(manager.loadCapabilities(saved.id).gatewayAuthValid, CapState.yes);
+    expect(manager.loadCapabilities(saved.id).chatSupported, CapState.yes);
+    expect(manager.loadCapabilities(saved.id).modelsWrite, CapState.unknown);
+    expect(secureStore, secureBeforeCheck);
+  });
+
+  test('scopev1 binds the stored Dashboard credential and auth mode', () async {
+    final manager = await ConnectionManager.create(
+      await SharedPreferences.getInstance(),
+    );
+    addTearDown(manager.dispose);
+    final saved = SavedConnection(
+      id: 'admin-credential-binding',
+      label: 'Lab',
+      host: 'example.invalid',
+      port: 443,
+      useHttps: true,
+      apiKey: 'fixture-chat-key',
+      dashboardUrl: 'https://example.invalid/Admin',
+      dashboardAuthMode: AuthMode.basicAuth,
+    );
+    await manager.upsertConnection(saved);
+    await manager.setDashboardSecrets(
+      saved.id,
+      username: 'fixture-owner',
+      password: 'fixture-password',
+    );
+    Future<bool> authorized(SavedConnection target) async =>
+        (await manager.getDashboardSecrets(
+          target.id,
+          boundTo: target,
+        )).hasBasicAuth;
+
+    expect(await authorized(saved), isFalse); // Legacy: no scopev1.
+    await manager.savePairing(
+      PairingSave(
+        connection: saved,
+        activate: false,
+        dashboardUsername: 'fixture-owner',
+        dashboardPassword: 'fixture-password',
+      ),
+    );
+    expect(await authorized(saved), isTrue);
+
+    final modeChanged = saved.copyWith(
+      dashboardAuthMode: AuthMode.cookieSession,
+    );
+    await manager.upsertConnection(modeChanged);
+    expect(await authorized(modeChanged), isFalse);
+    expect(await authorized(saved), isFalse);
+    await manager.upsertConnection(saved);
+    await manager.setDashboardSecrets(saved.id, password: 'fixture-rotated');
+    expect(await authorized(saved), isFalse);
+    expect(
+      (await manager.getDashboardSecrets(saved.id)).password,
+      'fixture-rotated',
+    );
+  });
 
   testWidgets('wizard pairing saves Dashboard Basic Auth in secure storage', (
     tester,

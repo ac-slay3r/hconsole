@@ -109,7 +109,7 @@ void main() {
 
       for (final preference in ['es', 'system', 'en', null]) {
         SharedPreferences.setMockInitialValues({
-          if (preference != null) 'app_locale': preference,
+          'app_locale': ?preference,
         });
         final copy = NotifL10n.of(await SharedPreferences.getInstance());
         expect(copy.chApprovals, 'Approvals', reason: 'app_locale=$preference');

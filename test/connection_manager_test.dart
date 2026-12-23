@@ -2549,6 +2549,56 @@ void main() {
   group('DashboardClient password-login (cookie session)', () {
     setUp(DashboardClient.resetSharedPasswordSessionsForTesting);
 
+    for (final status in [404, 307]) {
+      test(
+        'editor diagnostics stay at the selected login after HTTP $status',
+        () async {
+          final requests = <String>[];
+          final client = DashboardClient.forConnection(
+            SavedConnection(
+              id: 'diagnostics-no-discovery',
+              label: 'Lab',
+              host: 'example.invalid',
+              port: 443,
+              useHttps: true,
+              apiKey: '',
+              dashboardUrl: 'https://example.invalid/Admin',
+              dashboardAuthMode: AuthMode.basicAuth,
+            ),
+            secrets: const DashboardSecrets(
+              username: 'fixture-owner',
+              password: 'fixture-password',
+            ),
+            httpClientOverride: MockClient((request) async {
+              requests.add('${request.method} ${request.url.path}');
+              if (request.url.path == '/Admin/auth/password-login') {
+                return http.Response(
+                  '',
+                  status,
+                  headers: {'location': '/Other/auth/password-login'},
+                );
+              }
+              return request.method == 'POST'
+                  ? http.Response('', 404)
+                  : http.Response(
+                      'window.__HERMES_SESSION_TOKEN__="fixture";',
+                      200,
+                    );
+            }),
+          );
+          addTearDown(client.close);
+
+          // Handle the login failure so the assertions can also verify the wire.
+          final headers = await client.authHeadersForDiagnostics().then(
+            (headers) => headers,
+            onError: (Object _) => <String, String>{},
+          );
+          expect(requests, ['POST /Admin/auth/password-login']);
+          expect(headers, isEmpty);
+        },
+      );
+    }
+
     test(
       'logs in via /auth/password-login and uses the session cookie',
       () async {

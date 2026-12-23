@@ -3,6 +3,38 @@
 All notable public changes are documented here. Internal QA/profile artifacts
 are not releases.
 
+## hconsole 0.1.24 (4028) — private test candidate
+
+- Save follow-ups on this device while a previous message's delivery is unconfirmed.
+- Recover saved Hermes Gateway receipts after reconnecting or reopening, without resending uncertain messages.
+
+## hconsole 0.1.23 (4027) — private test candidate
+
+- Fix the first send in a new chat connected to the Hermes Gateway Webapp.
+
+## hconsole 0.1.22 (4026) — private test candidate
+
+- Recognize Hermes Webapp session cookies so Dashboard verification works after password sign-in.
+
+## hconsole 0.1.21 (4025) — private test candidate
+
+- Remove the persistent reconnect banner from chat. Keep send-retry feedback,
+  the Dashboard sign-in warning, and the brief recovery notice.
+- Finish Dashboard event replay before concurrent callers proceed. Resume REST
+  activity for the original run without resending the prompt, and surface
+  unrecoverable activity gaps separately from turn status.
+- Show public assistant updates, tool outcomes, and delegated activity when
+  supplied by Hermes.
+- Open or share recorded Activity History using a Dashboard connection authorized
+  for the exact session and profile. REST-only connections retain live activity
+  but do not grant session-history access. History is not retroactive or complete.
+
+## hconsole 0.1.20 (4024) — private test candidate
+
+- Clear the chat connection warning after two seconds of healthy connectivity,
+  even while chat updates are repainting the screen.
+- This does not change socket reconnect behavior or live activity reporting.
+
 ## Daeroh 0.1.19 (4023) — private source candidate
 
 - Keep queued messages when leaving Chat and returning while a reply is still

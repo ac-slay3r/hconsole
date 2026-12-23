@@ -172,7 +172,8 @@ class ConnectionManager {
         }
         await _dashboardAccessTail;
         if (expectedRevision != null &&
-            connectionRevisionFor(save.connection.id).value != expectedRevision) {
+            connectionRevisionFor(save.connection.id).value !=
+                expectedRevision) {
           throw StateError('Connection changed before pairing was saved');
         }
         try {
@@ -972,6 +973,17 @@ class ConnectionManager {
 
   // ── Secretos del Dashboard (Keystore) ──────────────────────────────────
 
+  /// Wait for any in-progress saved-pairing mutation before taking the
+  /// snapshot that will own this administration screen.
+  Future<SavedConnection?> currentConnectionForAdministration(String id) async {
+    SavedConnection? current;
+    await _mutateGateway(() async {
+      _requirePairingIdle();
+      current = getConnections().where((c) => c.id == id).singleOrNull;
+    });
+    return current;
+  }
+
   Map<String, SavedConnection> _dashboardPoolSavedConnections() {
     final connections = <String, SavedConnection>{};
     for (final row in prefs.getStringList(_key) ?? const <String>[]) {
@@ -998,22 +1010,61 @@ class ConnectionManager {
     };
   }
 
-  Future<DashboardSecrets> getDashboardSecrets(String connId) {
+  /// When [boundTo] is provided, return only the credential proven to belong
+  /// to that exact saved Dashboard target. Legacy or stale secrets stay in
+  /// storage but cannot authorize an editor diagnostic.
+  Future<DashboardSecrets> getDashboardSecrets(
+    String connId, {
+    SavedConnection? boundTo,
+  }) {
     // Serialize reads too: a login must not observe a new username paired
     // with the old password while a save is between secure-storage writes.
     final reading = _dashboardAccessTail.then((_) async {
       if (connId == pendingPairingId) throw StateError('Pairing save pending');
-      return DashboardSecrets(
+      if (boundTo != null && !_matchesSavedDashboardTarget(connId, boundTo)) {
+        return const DashboardSecrets();
+      }
+      final stored = DashboardSecrets(
         sessionToken: await _secure.readDashboardSecret(connId, 'token'),
         username: await _secure.readDashboardSecret(connId, 'user'),
         password: await _secure.readDashboardSecret(connId, 'pass'),
       );
+      if (boundTo == null) return stored;
+
+      final expected = dashboardCredentialScope(
+        boundTo,
+        token: stored.sessionToken,
+        username: stored.username,
+        password: stored.password,
+      );
+      if (expected == null ||
+          await _secure.readDashboardSecret(connId, 'scopev1') != expected ||
+          !_matchesSavedDashboardTarget(connId, boundTo)) {
+        return const DashboardSecrets();
+      }
+      return boundTo.dashboardAuthMode == AuthMode.sessionToken
+          ? DashboardSecrets(sessionToken: stored.sessionToken)
+          : DashboardSecrets(
+              username: stored.username,
+              password: stored.password,
+            );
     });
     _dashboardAccessTail = reading.then<void>(
       (_) {},
       onError: (Object _, StackTrace _) {},
     );
     return reading;
+  }
+
+  bool _matchesSavedDashboardTarget(String connId, SavedConnection target) {
+    if (_pairingBusy || connId == pendingPairingId || target.id != connId) {
+      return false;
+    }
+    final saved = getConnections().where((c) => c.id == connId).singleOrNull;
+    return saved != null &&
+        saved.dashboardUrl?.trim() == target.dashboardUrl?.trim() &&
+        saved.dashboardAuthMode == target.dashboardAuthMode &&
+        saved.effectiveDashboardUrl == target.effectiveDashboardUrl;
   }
 
   Future<void> _dashboardAccessTail = Future<void>.value();
@@ -1031,7 +1082,8 @@ class ConnectionManager {
       if (password != null && password.isNotEmpty) 'pass': password,
     };
     if (edits.isEmpty) return Future<void>.value();
-    if (connId == pendingPairingId || (_pairingBusy && _pendingPairing == null)) {
+    if (connId == pendingPairingId ||
+        (_pairingBusy && _pendingPairing == null)) {
       return Future<void>.error(StateError('Pairing save pending'));
     }
     // Fence pending authenticated writes synchronously, before queueing any
@@ -2362,19 +2414,28 @@ class ApiClient {
   Future<void> streamRunEvents(
     String runId, {
     String? profile,
+    int? lastEventId,
+    Future<void>? abortTrigger,
     required void Function(Map<String, dynamic> event) onEvent,
     required void Function() onDone,
     required void Function(String error) onError,
     Duration? idleTimeout = const Duration(seconds: 90),
   }) async {
+    final finished = Completer<void>();
     try {
-      final request = http.Request(
+      final request = http.AbortableRequest(
         'GET',
         Uri.parse(
           '$baseUrl/${profileEndpoint('v1/runs/${Uri.encodeComponent(runId)}/events', profile: profile)}',
         ),
+        abortTrigger: abortTrigger == null
+            ? finished.future
+            : Future.any([finished.future, abortTrigger]),
       );
       request.headers.addAll(_headers);
+      if (lastEventId != null) {
+        request.headers['Last-Event-ID'] = lastEventId.toString();
+      }
       final response = await _http.send(request).timeout(_requestTimeout);
       if (response.statusCode != 200) {
         onError('HTTP ${response.statusCode}');
@@ -2415,6 +2476,8 @@ class ApiClient {
       onDone();
     } catch (e) {
       onError(e.toString());
+    } finally {
+      finished.complete();
     }
   }
 
@@ -2844,7 +2907,7 @@ class _DashboardSharedPasswordSession {
   int loginFailures = 0;
 }
 
-typedef _DashboardPoolScope = ({String base, AuthMode authMode});
+typedef _DashboardPoolScope = ({String base, AuthMode authMode, bool readOnly});
 
 class _DashboardPoolState extends ChangeNotifier {
   static final _states = <String, _DashboardPoolState>{};
@@ -2858,6 +2921,7 @@ class _DashboardPoolState extends ChangeNotifier {
       return (
         base: DashboardClient.baseForConnection(connection),
         authMode: connection.dashboardAuthMode,
+        readOnly: connection.readOnly,
       );
     } on ArgumentError {
       return null;
@@ -2947,6 +3011,9 @@ class DashboardClient {
   final String? _connectionId;
   final DashboardPoolRevision? _poolRevision;
   final AuthMode? _authMode;
+  final bool _requirePairedCredential;
+  final bool Function()? _hasAuthority;
+  final Map<String, _DashboardSharedPasswordSession>? _isolatedPasswordSessions;
   final DateTime Function() _now;
   String? _manualToken;
   String? _basicUser;
@@ -3043,6 +3110,9 @@ class DashboardClient {
     DateTime Function()? nowOverride,
     DashboardPoolRevision? poolRevision,
     AuthMode? authMode,
+    bool allowRedirects = true,
+    bool requirePairedCredential = false,
+    bool Function()? hasAuthority,
   }) : _baseUrl = TransportPrivacy.requireAllowed(baseUrl),
        _manualToken = manualToken,
        _connectionId = connectionId,
@@ -3050,6 +3120,9 @@ class DashboardClient {
        _basicPass = basicPass,
        _poolRevision = poolRevision,
        _authMode = authMode,
+       _requirePairedCredential = requirePairedCredential,
+       _hasAuthority = hasAuthority,
+       _isolatedPasswordSessions = hasAuthority == null ? null : {},
        _http = PrivateHttpClient(
          poolRevision == null
              ? httpClientOverride ?? http.Client()
@@ -3057,6 +3130,7 @@ class DashboardClient {
                  httpClientOverride ?? http.Client(),
                  poolRevision,
                ),
+         allowRedirects: allowRedirects,
        ),
        _now = nowOverride ?? DateTime.now;
 
@@ -3067,6 +3141,8 @@ class DashboardClient {
     SavedConnection conn, {
     http.Client? httpClientOverride,
     DashboardPoolRevision? poolRevision,
+    bool allowRedirects = true,
+    bool requirePairedCredential = false,
   }) {
     final client = DashboardClient._(
       baseForConnection(conn),
@@ -3074,6 +3150,8 @@ class DashboardClient {
       httpClientOverride: httpClientOverride,
       poolRevision: poolRevision,
       authMode: conn.dashboardAuthMode,
+      allowRedirects: allowRedirects,
+      requirePairedCredential: requirePairedCredential,
     );
     if (conn.dashboardAuthMode == AuthMode.sessionToken ||
         conn.dashboardAuthMode == AuthMode.basicAuth ||
@@ -3094,9 +3172,43 @@ class DashboardClient {
           self._requireOpen();
           self._basicPass = await secure.readDashboardSecret(conn.id, 'pass');
         }
+        if (requirePairedCredential) {
+          self._requireOpen();
+          final scope = await secure.readDashboardSecret(conn.id, 'scopev1');
+          self._requireOpen();
+          final expected = dashboardCredentialScope(
+            conn,
+            token: self._manualToken,
+            username: self._basicUser,
+            password: self._basicPass,
+          );
+          if (scope == null || scope != expected) {
+            throw const DashboardAuthException(
+              DashboardAuthFailureCode.loginRequired,
+            );
+          }
+        }
       };
     }
     return client;
+  }
+
+  /// Do not guess an admin endpoint from the chat connection or follow a
+  /// redirect to another mount. Use only this saved pairing's Dashboard.
+  factory DashboardClient.pairedAdministration(
+    SavedConnection connection, {
+    http.Client? httpClientOverride,
+  }) {
+    if (connection.dashboardUrl?.trim().isNotEmpty != true) {
+      throw StateError('No saved administration endpoint');
+    }
+    return DashboardClient.lazy(
+      connection,
+      httpClientOverride: httpClientOverride,
+      poolRevision: DashboardPoolRevision.capture(connection),
+      allowRedirects: false,
+      requirePairedCredential: true,
+    );
   }
 
   Future<void> _ensureSecrets() async {
@@ -3119,12 +3231,13 @@ class DashboardClient {
     _requireOpen();
   }
 
-  /// Construye el cliente desde la configuración de la instancia,
-  /// respetando dashboardUrl explícita y el modo de auth elegido.
+  /// Diagnostics use only the credential supplied for the draft target. Do not
+  /// fall back to scraping a page token or using legacy Basic authentication.
   factory DashboardClient.forConnection(
     SavedConnection conn, {
     DashboardSecrets? secrets,
     http.Client? httpClientOverride,
+    bool Function()? hasAuthority,
   }) {
     return DashboardClient._(
       baseForConnection(conn),
@@ -3139,6 +3252,9 @@ class DashboardClient {
           ? secrets?.password
           : null,
       httpClientOverride: httpClientOverride,
+      allowRedirects: false,
+      requirePairedCredential: true,
+      hasAuthority: hasAuthority,
     );
   }
 
@@ -3169,6 +3285,11 @@ class DashboardClient {
     _requireOpen();
     final manual = _manualToken;
     if (manual != null && manual.isNotEmpty) return manual;
+    if (_requirePairedCredential) {
+      throw const DashboardAuthException(
+        DashboardAuthFailureCode.loginRequired,
+      );
+    }
     if (_token != null) return _token!;
     final basic = _basicAuthHeader;
     final res = await _http
@@ -3234,13 +3355,16 @@ class DashboardClient {
       .convert(
         utf8.encode(
           '$_baseUrl\u0000${_poolRevision == null ? '' : _authMode?.storageKey}\u0000'
+          '$_requirePairedCredential\u0000'
           '${_basicUser ?? ''}\u0000${_basicPass ?? ''}',
         ),
       )
       .toString();
 
   Map<String, _DashboardSharedPasswordSession> get _passwordSessions =>
-      _poolRevision?._passwordSessions ?? _sharedPasswordSessions;
+      _isolatedPasswordSessions ??
+      _poolRevision?._passwordSessions ??
+      _sharedPasswordSessions;
 
   _DashboardSharedPasswordSession get _sharedPasswordSession =>
       _passwordSessions.putIfAbsent(
@@ -3255,11 +3379,27 @@ class DashboardClient {
             .map((entry) => '${entry.key}=${entry.value}')
             .join('; ');
 
+  // The gateway Webapp scopes cookies with a 16-digit gateway ID. Standalone
+  // Dashboards use the same names without a suffix.
+  static const _cookiePrefix = r'(?:__Host-|__Secure-)?';
+  static const _gatewayCookieSuffix = r'(?:_[0-9a-f]{16})?';
+  static final _accessCookieName = RegExp(
+    '^${_cookiePrefix}hermes_session_at$_gatewayCookieSuffix\$',
+  );
+  static final _refreshCookieName = RegExp(
+    '^${_cookiePrefix}hermes_session_rt$_gatewayCookieSuffix\$',
+  );
+  static final _loginSetCookie = RegExp(
+    '(?:^|,\\s*)($_cookiePrefix'
+    '(?:hermes_session_(?:at|rt|pkce|provider)|hermes_webapp_signin)'
+    '$_gatewayCookieSuffix)=([^;,\\s]*)',
+  );
+
   static bool _hasSessionCredential(Map<String, String> cookies) =>
       cookies.keys.any(
         (name) =>
-            name.endsWith('hermes_session_at') ||
-            name.endsWith('hermes_session_rt'),
+            _accessCookieName.hasMatch(name) ||
+            _refreshCookieName.hasMatch(name),
       );
 
   /// Lee cookies rotadas sin dejar que una respuesta tardía de una sesión vieja
@@ -3268,11 +3408,8 @@ class DashboardClient {
     final raw = res.headers['set-cookie'];
     if (raw == null || raw.isEmpty) return;
     final updated = Map<String, String>.from(_cookies);
-    final re = RegExp(
-      r'((?:__Host-|__Secure-)?hermes_session_(?:at|rt|pkce|provider))=([^;,\s]*)',
-    );
     var changed = false;
-    for (final match in re.allMatches(raw)) {
+    for (final match in _loginSetCookie.allMatches(raw)) {
       changed = true;
       final name = match.group(1)!;
       final value = match.group(2)!;
@@ -3344,6 +3481,7 @@ class DashboardClient {
           }),
         )
         .timeout(_kTimeout);
+    if (_hasAuthority != null) _requireOpen();
     if (res.statusCode == 404) {
       _passwordLoginUnsupported = true;
       throw Exception('password-login unsupported');
@@ -3368,7 +3506,7 @@ class DashboardClient {
       );
     }
     _ingestSetCookie(res);
-    if (!_cookies.keys.any((k) => k.endsWith('hermes_session_at'))) {
+    if (!_cookies.keys.any(_accessCookieName.hasMatch)) {
       throw DashboardAuthException(
         DashboardAuthFailureCode.sessionCookieMissing,
         statusCode: res.statusCode,
@@ -3475,7 +3613,7 @@ class DashboardClient {
       } on Exception {
         // 404 → endpoint ausente: caemos al camino heredado abajo. Otros
         // errores (401/429/red) se propagan al reintentar la petición.
-        if (!_passwordLoginUnsupported) rethrow;
+        if (!_passwordLoginUnsupported || _requirePairedCredential) rethrow;
       }
     }
     final token = await _getToken();
@@ -3627,6 +3765,36 @@ class DashboardClient {
     }
   }
 
+  /// The journal RPC uses the ticket's profile. A caller using ordinary
+  /// Dashboard credentials must prove its socket's profile separately.
+  Future<DashboardWebSocketAuth?> activityHistoryWebSocketAuth(
+    String profile,
+  ) async {
+    if (profile.isEmpty || profile != profile.trim()) {
+      throw const FormatException('Invalid activity history profile');
+    }
+    validateCronProfile(profile);
+    final query = Uri(
+      queryParameters: {'socket': 'gateway', 'profile': profile},
+    ).query;
+    try {
+      final result = await apiPost('webapp/socket-ticket?$query');
+      final ticket = result['ticket'];
+      if (ticket is! String || ticket.trim().isEmpty) {
+        throw const FormatException('Invalid activity history ticket');
+      }
+      final basic = _basicAuthHeader;
+      return DashboardWebSocketAuth(
+        queryName: 'ticket',
+        credential: ticket,
+        headers: {'Authorization': ?basic},
+      );
+    } on DashboardHttpException catch (error) {
+      if (const {404, 405, 501}.contains(error.statusCode)) return null;
+      throw StateError('Activity history ticket unavailable');
+    }
+  }
+
   Map<String, dynamic> _decodeMapResponse(http.Response res) {
     final trimmed = res.body.trim();
     if (trimmed.isEmpty) return <String, dynamic>{};
@@ -3638,12 +3806,25 @@ class DashboardClient {
   Future<Map<String, dynamic>> apiGet(
     String endpoint, {
     bool retried = false,
+    bool Function()? canDispatch,
   }) async {
+    void requireTarget() {
+      if (canDispatch?.call() == false) {
+        throw StateError('Dashboard read was cancelled');
+      }
+    }
+
+    requireTarget();
     final headers = await _authHeaders();
     _requireOpen();
+    requireTarget();
     final res = await _http
         .get(Uri.parse('$_baseUrl/api/$endpoint'), headers: headers)
         .timeout(_kTimeout);
+    if (canDispatch != null) {
+      _requireOpen();
+      requireTarget();
+    }
     _ingestSetCookie(res, sentCookie: headers['Cookie']);
     if (res.statusCode == 401) {
       final nextRetried = _unauthorizedRetry(
@@ -3651,7 +3832,7 @@ class DashboardClient {
         retried: retried,
       );
       if (nextRetried != null) {
-        return apiGet(endpoint, retried: nextRetried);
+        return apiGet(endpoint, retried: nextRetried, canDispatch: canDispatch);
       }
     }
     if (res.statusCode != 200) {
@@ -3694,8 +3875,10 @@ class DashboardClient {
     Map<String, dynamic>? body,
     bool retried = false,
     Duration timeout = _kTimeout,
+    String? ifMatch,
   }) async {
     final headers = await _authHeaders();
+    if (ifMatch != null) headers['If-Match'] = ifMatch;
     final res = await _http
         .post(
           Uri.parse('$_baseUrl/api/$endpoint'),
@@ -3707,7 +3890,7 @@ class DashboardClient {
     if (res.statusCode == 401) {
       final nextRetried = _unauthorizedRetry(
         sentCookie: headers['Cookie'],
-        retried: retried,
+        retried: retried || ifMatch != null,
       );
       if (nextRetried != null) {
         return apiPost(
@@ -3724,6 +3907,104 @@ class DashboardClient {
     return _decodeMapResponse(res);
   }
 
+  /// Stage native image bytes with the paired Dashboard. Never redirect an
+  /// authenticated upload or retry it after the staging attempt is revoked.
+  Future<Map<String, dynamic>> stageChatImage({
+    required String filename,
+    required String mime,
+    required List<int> bytes,
+    String? profile,
+    required bool Function() canDispatch,
+  }) async {
+    void ensureCurrent() {
+      _requireOpen();
+      if (!canDispatch()) throw StateError('Image upload was cancelled');
+    }
+
+    ensureCurrent();
+    final uri = Uri.parse(
+      '$_baseUrl/api/chat/image-upload',
+    ).replace(queryParameters: profile == null ? null : {'profile': profile});
+    final body = jsonEncode({
+      'filename': filename,
+      'data_url': 'data:$mime;base64,${base64Encode(bytes)}',
+    });
+    var retried = false;
+    while (true) {
+      ensureCurrent();
+      final headers = await _authHeaders();
+      final request = http.Request('POST', uri)
+        ..followRedirects = false
+        ..headers.addAll(headers)
+        ..body = body;
+      ensureCurrent();
+      const timeout = Duration(seconds: 45);
+      final response = await _http.send(request).timeout(timeout);
+      if (!hasCurrentAuthority || !canDispatch()) {
+        await _cancelResponseStream(response.stream);
+        ensureCurrent();
+      }
+      final cookie = headers['Cookie'];
+      _ingestSetCookie(
+        http.Response('', response.statusCode, headers: response.headers),
+        sentCookie: cookie,
+      );
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        await _cancelResponseStream(response.stream);
+        ensureCurrent();
+        if (response.statusCode == 401 &&
+            _unauthorizedRetry(sentCookie: cookie, retried: retried) != null) {
+          retried = true;
+          continue;
+        }
+        throw DashboardHttpException(response.statusCode);
+      }
+      final responseBytes = await _readResponseStream(
+        response.stream,
+        maxBytes: 256 * 1024,
+      ).timeout(timeout);
+      ensureCurrent();
+      return _decodeMapResponse(
+        http.Response.bytes(
+          responseBytes,
+          response.statusCode,
+          headers: response.headers,
+        ),
+      );
+    }
+  }
+
+  Future<Map<String, String>> stageChatDocument({
+    required String filePath,
+    required String filename,
+    String? profile,
+    required bool Function() canDispatch,
+  }) async {
+    if (!canDispatch()) throw StateError('Document upload was cancelled');
+    if (await File(filePath).length() > 16 * 1024 * 1024) {
+      throw StateError('Documents are limited to 16 MiB');
+    }
+    final response = await apiPostMultipartFile(
+      'chat/file-upload',
+      fieldName: 'file',
+      filePath: filePath,
+      filename: filename,
+      query: {'profile': ?profile},
+      canDispatch: canDispatch,
+    );
+    final staged = response['staged_upload'];
+    const keys = ['install_id', 'profile_home', 'path'];
+    if (response['ok'] != true ||
+        staged is! Map ||
+        keys.any(
+          (key) =>
+              staged[key] is! String || (staged[key] as String).trim().isEmpty,
+        )) {
+      throw const FormatException('Hermes did not return a document receipt');
+    }
+    return {for (final key in keys) key: staged[key] as String};
+  }
+
   /// Envía un único fichero mediante multipart conservando exactamente la
   /// misma autenticación, cookies rotatorias y reintento 401 que el resto del
   /// Dashboard. El caller decide y valida el límite de dominio antes de red.
@@ -3733,14 +4014,27 @@ class DashboardClient {
     required String filePath,
     required String filename,
     Map<String, String> fields = const {},
+    Map<String, String> query = const {},
+    bool Function()? canDispatch,
     bool retried = false,
     Duration timeout = const Duration(minutes: 2),
   }) async {
+    void ensureCurrent() {
+      _requireOpen();
+      if (canDispatch?.call() == false) {
+        throw StateError('Document upload was cancelled');
+      }
+    }
+
+    ensureCurrent();
     final authHeaders = await _authHeaders();
+    ensureCurrent();
+    final uri = Uri.parse('$_baseUrl/api/$endpoint');
     final request = http.MultipartRequest(
       'POST',
-      Uri.parse('$_baseUrl/api/$endpoint'),
+      query.isEmpty ? uri : uri.replace(queryParameters: query),
     );
+    if (canDispatch != null) request.followRedirects = false;
     request.headers.addAll({
       for (final entry in authHeaders.entries)
         if (entry.key.toLowerCase() != 'content-type') entry.key: entry.value,
@@ -3753,7 +4047,12 @@ class DashboardClient {
         filename: filename,
       ),
     );
+    ensureCurrent();
     final streamed = await _http.send(request).timeout(timeout);
+    if (canDispatch?.call() == false) {
+      await _cancelResponseStream(streamed.stream);
+      ensureCurrent();
+    }
     final responseMetadata = http.Response(
       '',
       streamed.statusCode,
@@ -3773,6 +4072,8 @@ class DashboardClient {
           filePath: filePath,
           filename: filename,
           fields: fields,
+          query: query,
+          canDispatch: canDispatch,
           retried: nextRetried,
           timeout: timeout,
         );
@@ -4864,8 +5165,13 @@ class DashboardClient {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
+  bool get hasCurrentAuthority =>
+      !_closed &&
+      _poolRevision?.isCurrent != false &&
+      _hasAuthority?.call() != false;
+
   void _requireOpen() {
-    if (_closed || _poolRevision?.isCurrent == false) {
+    if (!hasCurrentAuthority) {
       throw http.ClientException('Dashboard client is closed');
     }
   }

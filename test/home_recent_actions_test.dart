@@ -275,6 +275,13 @@ void main() {
       );
       expect((recentTile as dynamic).session.profile, 'canonical-owner');
 
+      final recentList = find.ancestor(
+        of: find.text('Visible legacy row'),
+        matching: find.byType(ListView),
+      );
+      final dockBar = find.byKey(const ValueKey('general-mode-floating-dock'));
+      expect(tester.getRect(recentList).bottom, tester.getRect(dockBar).top);
+
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);

@@ -17,6 +17,10 @@ if (hasReleaseKeystore) {
 android {
    namespace = "com.hermesagent.hermes_android"
    compileSdk = 36
+   androidResources {
+       // Avoid decompressing the bundled Vision model at camera startup.
+       noCompress += "tflite"
+   }
 
    // APK SDK dependency metadata is encrypted with fresh randomness by AGP,
    // preventing byte-identical signed direct builds. Keep it in Play AABs while
@@ -118,6 +122,12 @@ dependencies {
    // it here exposes the one-shot expiry API to the app without adding a new
    // binary, version or periodic background component.
    implementation("androidx.work:work-runtime-ktx:2.11.2")
+   implementation("androidx.camera:camera-camera2:1.5.3")
+   implementation("androidx.camera:camera-lifecycle:1.5.3")
+   implementation("androidx.camera:camera-view:1.5.3")
+   // The 1.4 interpreter line bundles its CPU runtime without the Play Asset
+   // Delivery dependencies in the 2.3 API. Vision needs neither service.
+   implementation("com.google.ai.edge.litert:litert:1.4.2")
 }
 
 val validateReleaseSigning by tasks.registering {

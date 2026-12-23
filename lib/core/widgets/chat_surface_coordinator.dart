@@ -20,15 +20,12 @@ class ChatSurfaceCoordinator extends ChangeNotifier {
 
   ChatSurfaceCoordinator({required this.routeOwner});
 
-  static const double dockExtent = 48;
   static const double dockGap = 10;
   static const double contentGap = 12;
 
   // The Scaffold body is already resized for the IME. The safe-area inset is
   // still physical body padding and must be cleared exactly once.
   double get bottomInset => safeBottom + dockGap;
-  double get scrollReservation =>
-      dockExtent + dockGap + contentGap + safeBottom;
   bool get dockVisible => routeActive && lifecycle == AppLifecycleState.resumed;
 
   void updateViewport({

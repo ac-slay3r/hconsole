@@ -138,6 +138,25 @@ class SbomGeneratorTest(unittest.TestCase):
                     ],
                 )
 
+    def test_source_and_packaged_inventories_record_the_starter_wave(self):
+        path = "assets/voice_starters/field_notes.wav"
+        entries = {entry["path"]: entry for entry in self.sbom.source_assets()}
+        self.assertIn(path, entries)
+        source = entries[path]
+        self.assertEqual(source["kind"], "asset")
+        self.assertEqual(source["license"], "GPL-3.0-only")
+        self.assertEqual(source["licenseEvidence"], "ASSET_PROVENANCE.md")
+
+        artifact = self.directory / "fixture.apk"
+        packaged_path = "assets/flutter_assets/" + path
+        with zipfile.ZipFile(artifact, "w") as archive:
+            archive.write(ROOT / path, packaged_path)
+        (packaged,) = self.sbom.artifact_entries(artifact)
+        self.assertEqual(packaged["path"], packaged_path)
+        for field in ("kind", "sha256", "size", "license", "licenseEvidence"):
+            with self.subTest(field=field):
+                self.assertEqual(packaged[field], source[field])
+
     def test_artifact_archive_inventory_hashes_aar_and_jar_entries(self):
         artifact = self.directory / "release.aab"
         with zipfile.ZipFile(artifact, "w") as archive:
@@ -154,7 +173,15 @@ class SbomGeneratorTest(unittest.TestCase):
         self.assertTrue(all(entry["sha256"] for entry in entries))
         self.assertTrue(all(entry["kind"] == "native-binary" for entry in entries))
 
-    def test_checked_in_source_sboms_cover_all_153_gradle_coordinates(self):
+    def test_checked_in_source_sboms_cover_reviewed_gradle_and_vision_dependencies(self):
+        vision = {
+            "pkg:maven/androidx.camera/camera-camera2@1.5.3",
+            "pkg:maven/androidx.camera/camera-core@1.5.3",
+            "pkg:maven/androidx.camera/camera-lifecycle@1.5.3",
+            "pkg:maven/androidx.camera/camera-view@1.5.3",
+            "pkg:maven/com.google.ai.edge.litert/litert@1.4.2",
+            "pkg:maven/com.google.ai.edge.litert/litert-api@1.4.2",
+        }
         coordinate_sets = []
         for variant in ("playRelease", "fullRelease"):
             bom = json.loads((ROOT / f"sbom/{variant}.cdx.json").read_text())
@@ -163,13 +190,19 @@ class SbomGeneratorTest(unittest.TestCase):
                 for component in bom["components"]
                 if component.get("purl", "").startswith("pkg:maven/")
             ]
-            self.assertEqual(len(components), 153, variant)
-            self.assertEqual(len({component["bom-ref"] for component in components}), 153)
+            coordinates = {component["bom-ref"] for component in components}
+            self.assertEqual(len(components), 162, variant)
+            self.assertEqual(len(coordinates), len(components), variant)
+            self.assertLessEqual(vision, coordinates, variant)
+            self.assertFalse(
+                any(ref.startswith("pkg:maven/com.google.android.play/") for ref in coordinates),
+                variant,
+            )
             for component in components:
                 self.assertNotIn("hashes", component)
                 self.assertNotIn("hermes.gradle.binary", properties(component))
                 self.assertNotIn("hermes.gradle.pom", properties(component))
-            coordinate_sets.append({component["bom-ref"] for component in components})
+            coordinate_sets.append(coordinates)
         self.assertEqual(coordinate_sets[0], coordinate_sets[1])
 
     def test_journeyapps_catalog_evidence_points_to_copying(self):

@@ -183,8 +183,10 @@ final class ActivitySnapshot {
     this.tasksActive,
     this.turnStartedAt,
     this.headline,
+    this.turnActivityInterrupted = false,
     this.waitingForUser = false,
     this.noActivityHint = false,
+    this.turnActivityGap = false,
     this.current,
     this.done = const [],
     this.tasks,
@@ -211,11 +213,15 @@ final class ActivitySnapshot {
   /// Titular del pipeline (conectando / pensando / respondiendo…) cuando no hay
   /// un paso concreto en curso.
   final String? headline;
+
+  /// The transport cannot confirm that the last observed step is still live.
+  final bool turnActivityInterrupted;
   final bool waitingForUser;
 
   /// Cinco minutos sin actividad del runtime: la acción cede su sitio a
   /// «Sigo trabajando».
   final bool noActivityHint;
+  final bool turnActivityGap;
 
   /// Paso en curso, con su detalle.
   final ActivityStep? current;
@@ -280,8 +286,10 @@ final class ActivitySnapshot {
           tasksActive == other.tasksActive &&
           turnStartedAt == other.turnStartedAt &&
           headline == other.headline &&
+          turnActivityInterrupted == other.turnActivityInterrupted &&
           waitingForUser == other.waitingForUser &&
           noActivityHint == other.noActivityHint &&
+          turnActivityGap == other.turnActivityGap &&
           _stepEquals(current, other.current) &&
           _listEqualsBy(done, other.done, _stepEquals) &&
           _taskListEquals(tasks, other.tasks) &&
@@ -301,8 +309,10 @@ final class ActivitySnapshot {
     tasksActive,
     turnStartedAt,
     headline,
+    turnActivityInterrupted,
     waitingForUser,
     noActivityHint,
+    turnActivityGap,
     _stepHash(current),
     _listHashBy(done, _stepHash),
     _taskListHash(tasks),
@@ -322,8 +332,10 @@ final class ActivitySnapshot {
     tasksActive: value,
     turnStartedAt: turnStartedAt,
     headline: headline,
+    turnActivityInterrupted: turnActivityInterrupted,
     waitingForUser: waitingForUser,
     noActivityHint: noActivityHint,
+    turnActivityGap: turnActivityGap,
     current: current,
     done: done,
     tasks: tasks,
@@ -342,6 +354,7 @@ final class ActivitySnapshot {
     bool? turnActive,
     DateTime? turnStartedAt,
     String? headline,
+    bool? turnActivityInterrupted,
     bool? waitingForUser,
     bool? noActivityHint,
     ActivityStep? current,
@@ -352,8 +365,11 @@ final class ActivitySnapshot {
     tasksActive: tasksActive,
     turnStartedAt: turnStartedAt ?? this.turnStartedAt,
     headline: headline ?? this.headline,
+    turnActivityInterrupted:
+        turnActivityInterrupted ?? this.turnActivityInterrupted,
     waitingForUser: waitingForUser ?? this.waitingForUser,
     noActivityHint: noActivityHint ?? this.noActivityHint,
+    turnActivityGap: turnActivityGap,
     current: current ?? this.current,
     done: done ?? this.done,
     tasks: tasks ?? this.tasks,

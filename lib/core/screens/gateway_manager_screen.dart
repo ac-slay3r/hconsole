@@ -23,6 +23,7 @@ import '../widgets/status_pill.dart';
 import 'instance_edit_screen.dart';
 import 'local_instance_control_screen.dart';
 import 'onboarding/welcome_mode_screen.dart';
+import 'paired_server_admin_screen.dart';
 import '../widgets/hermes_app_bar.dart';
 import '../design/hermes_design.dart'
     show HermesDialogAction, HermesDialogActionStyle, showHermesDialog;
@@ -274,6 +275,19 @@ class _GatewayManagerScreenState extends State<GatewayManagerScreen> {
     }
   }
 
+  void _openServerControls(String id) {
+    unawaited(
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => PairedServerAdminScreen(
+            connectionId: id,
+            connManager: widget.connManager,
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _showAddDialog() async {
     // Offer both remote and on-device modes, even if remote instances exist.
     await Navigator.push<void>(
@@ -365,6 +379,7 @@ class _GatewayManagerScreenState extends State<GatewayManagerScreen> {
             onEdit: () => _showEditDialog(conn),
             onDelete: () => _deleteConnection(conn),
             onRecheck: () => _checkSingle(conn),
+            onAdmin: () => _openServerControls(conn.id),
           );
         },
       ),
@@ -384,6 +399,7 @@ class _InstanceCard extends StatelessWidget {
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final VoidCallback onRecheck;
+  final VoidCallback onAdmin;
 
   const _InstanceCard({
     required this.connection,
@@ -395,6 +411,7 @@ class _InstanceCard extends StatelessWidget {
     required this.onEdit,
     required this.onDelete,
     required this.onRecheck,
+    required this.onAdmin,
   });
 
   static IconData _iconForKind(InstanceKind kind) => switch (kind) {
@@ -559,6 +576,7 @@ class _InstanceCard extends StatelessWidget {
                 onToggleDefault: onToggleDefault,
                 onTest: onRecheck,
                 onDelete: onDelete,
+                onAdmin: onAdmin,
                 isActive: isActive,
                 isDefault: isDefault,
               ),
@@ -619,6 +637,7 @@ class _CardMenu extends StatelessWidget {
   final VoidCallback onToggleDefault;
   final VoidCallback onTest;
   final VoidCallback onDelete;
+  final VoidCallback onAdmin;
   final bool isActive;
   final bool isDefault;
 
@@ -627,6 +646,7 @@ class _CardMenu extends StatelessWidget {
     required this.onToggleDefault,
     required this.onTest,
     required this.onDelete,
+    required this.onAdmin,
     required this.isActive,
     required this.isDefault,
   });
@@ -645,11 +665,23 @@ class _CardMenu extends StatelessWidget {
             onToggleDefault();
           case _MenuAction.test:
             onTest();
+          case _MenuAction.admin:
+            onAdmin();
           case _MenuAction.delete:
             onDelete();
         }
       },
       itemBuilder: (_) => [
+        const PopupMenuItem(
+          value: _MenuAction.admin,
+          child: Row(
+            children: [
+              Icon(Icons.settings_outlined, size: 18),
+              SizedBox(width: 10),
+              Text('Server controls'),
+            ],
+          ),
+        ),
         if (!isActive)
           PopupMenuItem(
             value: _MenuAction.select,
@@ -711,7 +743,7 @@ class _CardMenu extends StatelessWidget {
   }
 }
 
-enum _MenuAction { select, toggleDefault, test, delete }
+enum _MenuAction { select, toggleDefault, test, admin, delete }
 
 // ─── Empty state ──────────────────────────────────────────────────────────────
 

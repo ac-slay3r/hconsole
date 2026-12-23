@@ -48,7 +48,7 @@ class SecureStorage {
 
   Future<void> deleteDashboardSecrets(String connectionId) async {
     await Future.wait<void>([
-      for (final f in const ['token', 'user', 'pass'])
+      for (final f in const ['token', 'user', 'pass', 'scopev1'])
         _storage.delete(key: _dashKey(connectionId, f)),
     ], eagerError: false);
   }

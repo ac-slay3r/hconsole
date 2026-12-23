@@ -135,6 +135,15 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
   late final TextEditingController _dashUserCtrl;
   late final TextEditingController _dashPassCtrl;
   bool _dashUserEdited = false;
+  bool _dashUserEnteredForMount = false;
+  bool _dashPasswordEnteredForMount = false;
+  DashboardDiagnosticLease? _dashboardCheck;
+
+  bool get _hasExplicitDashboardSignIn =>
+      _dashUserEnteredForMount &&
+      _dashPasswordEnteredForMount &&
+      _dashUserCtrl.text.trim().isNotEmpty &&
+      _dashPassCtrl.text.isNotEmpty;
 
   // Diagnóstico
   ConnectionDiagnostics? _diag;
@@ -212,6 +221,26 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
     _dashTokenCtrl = TextEditingController();
     _dashUserCtrl = TextEditingController();
     _dashPassCtrl = TextEditingController();
+    // Track text changes, not selection moves. Programmatic edits (such as a
+    // pairing import) must invalidate an in-flight check too.
+    for (final controller in [
+      _dashboardUrlCtrl,
+      _dashUserCtrl,
+      _dashPassCtrl,
+      _dashTokenCtrl,
+    ]) {
+      var previous = controller.text;
+      controller.addListener(() {
+        if (controller.text == previous) return;
+        previous = controller.text;
+        _dashboardCheck?.revoke();
+        _pairingEvidence = null;
+        if (controller == _dashboardUrlCtrl) {
+          _dashUserEnteredForMount = false;
+          _dashPasswordEnteredForMount = false;
+        }
+      });
+    }
     if (init != null) {
       _detectedMatrix = widget.connManager.loadCapabilities(init.id);
       if (widget.legacyBridgeForTesting) {
@@ -223,6 +252,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
           .then((s) {
             if (!mounted) return;
             if ((s.username?.isNotEmpty ?? false) &&
+                !_dashUserEdited &&
                 _dashUserCtrl.text.isEmpty) {
               _dashUserCtrl.text = s.username!;
             }
@@ -295,6 +325,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
 
   @override
   void dispose() {
+    _dashboardCheck?.revoke();
     _diag?.close();
     for (final c in [
       _nameCtrl,
@@ -394,6 +425,10 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       if (link.dashboardUsername != null && link.dashboardPassword != null) {
         _dashUserCtrl.text = link.dashboardUsername!;
         _dashPassCtrl.text = link.dashboardPassword!;
+        _dashUserEdited = true;
+        // A whole pairing explicitly supplies both the target and sign-in.
+        _dashUserEnteredForMount = link.dashboardUrl?.isNotEmpty == true;
+        _dashPasswordEnteredForMount = _dashUserEnteredForMount;
       }
       _kind = InstanceKind.vps;
       _kindManuallySet = true;
@@ -599,6 +634,9 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       _dashAuthMode = AuthMode.basicAuth;
       _dashUserCtrl.text = result.username;
       _dashPassCtrl.text = result.password;
+      _dashUserEdited = true;
+      _dashUserEnteredForMount = true;
+      _dashPasswordEnteredForMount = true;
       // Solo presentación: los campos viven detrás de un disclosure, así que
       // se abre para que la contraseña recién fijada siga a la vista.
       _dashCredsExpanded = true;
@@ -685,6 +723,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
           _dashAuthMode = AuthMode.basicAuth;
           _dashUserCtrl.text = finalUser;
           _dashPassCtrl.text = pass;
+          _dashUserEdited = true;
           // Solo presentación (no toca el flujo): abre el disclosure de
           // credenciales para que la contraseña generada siga VISIBLE en el
           // campo, como cuando los campos estaban al nivel superior.
@@ -698,6 +737,8 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
                 ? pub
                 : (host.isEmpty ? '' : '$scheme://$host:9119');
           }
+          _dashUserEnteredForMount = true;
+          _dashPasswordEnteredForMount = true;
         });
         HermesNotice.of(context).showSnackBar(
           SnackBar(
@@ -797,15 +838,9 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
 
   // ── Construcción del modelo desde el formulario ───────────────────────
 
-  /// Conexión efímera con el estado actual del formulario (para probar
-  /// sin guardar). Usa los secretos del Keystore cuando el campo está vacío.
-  Future<(SavedConnection, DashboardSecrets, DashboardSecrets)>
-  _draftConnection() async {
+  /// Snapshot the draft target before reading any Dashboard credentials.
+  SavedConnection _draftConnection() {
     final id = _draftId;
-    final stored = widget.initial == null
-        ? const DashboardSecrets()
-        : await widget.connManager.getDashboardSecrets(id);
-    if (!mounted) throw StateError('Instance editor closed');
     final normalized = SavedConnection.normalizeHostAndPort(
       _gatewayUrlCtrl.text.trim(),
       8642,
@@ -820,21 +855,8 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
               ?.apiKey ??
           '';
     }
-    final secrets = DashboardSecrets(
-      sessionToken: _dashTokenCtrl.text.trim().isNotEmpty
-          ? _dashTokenCtrl.text.trim()
-          : stored.sessionToken,
-      username:
-          (_isNew || _dashUserEdited || _dashPassCtrl.text.isNotEmpty) &&
-              _dashUserCtrl.text.trim().isNotEmpty
-          ? _dashUserCtrl.text.trim()
-          : stored.username,
-      password: _dashPassCtrl.text.isNotEmpty
-          ? _dashPassCtrl.text
-          : stored.password,
-    );
     final dashUrl = _dashboardUrlCtrl.text.trim();
-    final conn = SavedConnection(
+    return SavedConnection(
       id: id,
       label: _nameCtrl.text.trim().isEmpty
           ? normalized.host
@@ -857,7 +879,32 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       localChatMode: _localChatMode,
       kind: _kindManuallySet ? _kind : inferInstanceKind(normalized.host),
     );
-    return (conn, secrets, stored);
+  }
+
+  DashboardSecrets _dashboardSecretsForSave(DashboardSecrets fallback) =>
+      DashboardSecrets(
+        sessionToken: _dashTokenCtrl.text.trim().isNotEmpty
+            ? _dashTokenCtrl.text.trim()
+            : fallback.sessionToken,
+        username:
+            (_isNew || _dashUserEdited || _dashPassCtrl.text.isNotEmpty) &&
+                _dashUserCtrl.text.trim().isNotEmpty
+            ? _dashUserCtrl.text.trim()
+            : fallback.username,
+        password: _dashPassCtrl.text.isNotEmpty
+            ? _dashPassCtrl.text
+            : fallback.password,
+      );
+
+  bool _sameDashboardMount(SavedConnection a, SavedConnection b) {
+    try {
+      return DashboardClient.baseForConnection(a) ==
+          DashboardClient.baseForConnection(b);
+    } on FormatException {
+      return false;
+    } on ArgumentError {
+      return false;
+    }
   }
 
   _PairingIdentity _pairingIdentity(
@@ -940,14 +987,69 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       _probing = true;
       _diagnosticError = null;
     });
+    const dashboardCancelled =
+        'Dashboard check stopped because the URL or sign-in changed. Check again.';
+    DashboardDiagnosticLease? lease;
+    Listenable? savedChanges;
     try {
-      final (conn, secrets, storedSecrets) = await _draftConnection();
+      final manager = widget.connManager;
+      final conn = _draftConnection();
+      final dashboardEdited = _dashUserEdited || _dashPassCtrl.text.isNotEmpty;
       final credentialsOverridden =
-          _gatewayTokenCtrl.text.trim().isNotEmpty ||
-          _dashTokenCtrl.text.trim().isNotEmpty ||
-          _dashPassCtrl.text.isNotEmpty ||
-          (_dashUserCtrl.text.trim().isNotEmpty &&
-              _dashUserCtrl.text.trim() != (storedSecrets.username ?? ''));
+          _gatewayTokenCtrl.text.trim().isNotEmpty || dashboardEdited;
+      var secrets = const DashboardSecrets();
+      String? dashboardError;
+      if (dashboard) {
+        if (conn.dashboardUrl == null) {
+          dashboardError =
+              'Enter an administration URL to check Dashboard access.';
+        } else {
+          // Capture before reading secure storage or awaiting Gateway.
+          try {
+            final saved = _isNew
+                ? null
+                : manager
+                      .getConnections()
+                      .where((c) => c.id == conn.id)
+                      .singleOrNull;
+            if (!_isNew && saved == null) throw StateError('Instance removed');
+            lease = DashboardDiagnosticLease(
+              conn,
+              savedRevision: saved == null
+                  ? null
+                  : DashboardPoolRevision.capture(saved),
+            );
+            _dashboardCheck = lease;
+            if (saved != null) {
+              savedChanges = manager.connectionWillChangeFor(conn.id);
+              savedChanges.addListener(lease.revoke);
+            }
+            if (_isNew || dashboardEdited) {
+              if (_hasExplicitDashboardSignIn) {
+                secrets = DashboardSecrets(
+                  username: _dashUserCtrl.text.trim(),
+                  password: _dashPassCtrl.text,
+                );
+              }
+            } else {
+              secrets = await manager.getDashboardSecrets(
+                conn.id,
+                boundTo: conn,
+              );
+            }
+          } on StateError {
+            lease?.revoke();
+            dashboardError = dashboardCancelled;
+          }
+          if (lease?.isCurrent == false) {
+            dashboardError = dashboardCancelled;
+          } else if (dashboardError == null && !secrets.hasBasicAuth) {
+            dashboardError =
+                'Re-enter your Hermes username and password to check this administration URL.';
+          }
+        }
+      }
+      if (!mounted) return _diagnosticsSnapshot;
       _diag ??= ConnectionDiagnostics(
         mobileBridgeEnabled: widget.legacyBridgeForTesting,
       );
@@ -957,12 +1059,13 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       final probeIdentity = _pairingIdentity(conn, secrets, activeProfile);
 
       // A full check builds the capability matrix and suggestions.
-      if (gateway && dashboard) {
+      if (gateway && dashboard && dashboardError == null) {
         final report = await _diag!.run(
           s,
           conn,
           secrets,
           profile: activeProfile,
+          dashboardLease: lease,
           includeLegacyBridge: widget.legacyBridgeForTesting && bridge,
           bridgeUrl: widget.legacyBridgeForTesting
               ? _effectiveBridgeUrlFromForm()
@@ -975,15 +1078,20 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
         // Preserve read-only diagnostics even if the user exits without saving.
         // Verify the endpoint and credentials still match the live connection;
         // do not persist other form values.
-        if (widget.initial != null && !credentialsOverridden) {
+        if (widget.initial != null &&
+            !credentialsOverridden &&
+            lease?.isCurrent == true) {
           try {
-            final manager = widget.connManager;
-            final liveSecrets = await manager.getDashboardSecrets(conn.id);
+            final liveSecrets = await manager.getDashboardSecrets(
+              conn.id,
+              boundTo: conn,
+            );
             final live = manager
                 .getConnections()
                 .where((c) => c.id == conn.id)
                 .firstOrNull;
-            if (live != null &&
+            if (lease?.isCurrent == true &&
+                live != null &&
                 probeIdentity ==
                     _pairingIdentity(
                       live,
@@ -1004,15 +1112,28 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
           }
         }
         if (!mounted) return _diagnosticsSnapshot;
+        final cancelled = lease?.isCurrent == false;
         setState(() {
-          _pairingEvidence = (identity: probeIdentity, matrix: report.matrix);
+          _pairingEvidence = cancelled
+              ? null
+              : (identity: probeIdentity, matrix: report.matrix);
           _gatewayResults = report.gateway;
-          _dashboardResults = report.dashboard;
+          _dashboardResults = cancelled ? null : report.dashboard;
           _bridgeResults = widget.legacyBridgeForTesting ? report.bridge : null;
-          _suggestions = report.suggestions;
-          _detectedMatrix = report.matrix;
+          _suggestions = cancelled
+              ? _diag!.buildSuggestions(s, conn, report.gateway, const [])
+              : report.suggestions;
+          _detectedMatrix = cancelled
+              ? _diag!.buildMatrix(
+                  report.gateway,
+                  const [],
+                  report.matrix.gatewayVersion,
+                  serverCaps: report.serverCapabilities,
+                )
+              : report.matrix;
           _serverCaps = report.serverCapabilities;
-          _lastReport = report;
+          _lastReport = cancelled ? null : report;
+          if (cancelled) _diagnosticError = dashboardCancelled;
         });
         return _diagnosticsSnapshot;
       }
@@ -1033,11 +1154,12 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
         gwCaps = serverCaps;
         gwVersion = version;
       }
-      if (dashboard) {
+      if (dashboard && dashboardError == null && lease?.isCurrent == true) {
         dashResults = await _diag!.probeDashboard(
           conn,
           secrets,
           profile: activeProfile,
+          lease: lease,
         );
       }
       if (bridge && widget.legacyBridgeForTesting) {
@@ -1048,7 +1170,17 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
         );
       }
       if (!mounted) return _diagnosticsSnapshot;
+      if (lease?.isCurrent == false) {
+        dashboardError = dashboardCancelled;
+        dashResults = null;
+      }
       setState(() {
+        if (dashboardError != null) {
+          _diagnosticError = dashboardError;
+          _dashboardResults = null;
+          _detectedMatrix = null;
+          _lastReport = null;
+        }
         if (gateway || dashboard) {
           _pairingEvidence = (
             identity: probeIdentity,
@@ -1080,6 +1212,8 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       // (spec 028 A-007).
       if (mounted) setState(() => _diagnosticError = _friendlyError(e));
     } finally {
+      if (lease != null) savedChanges?.removeListener(lease.revoke);
+      _dashboardCheck = null;
       if (mounted) setState(() => _probing = false);
     }
     return _diagnosticsSnapshot;
@@ -1191,8 +1325,11 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       final expectedRevision = _isNew
           ? null
           : manager.connectionRevisionFor(_draftId).value;
-      final (conn, secrets, stored) = await _draftConnection();
+      final stored = _isNew
+          ? const DashboardSecrets()
+          : await manager.getDashboardSecrets(_draftId);
       if (!mounted) return;
+      final conn = _draftConnection();
       final saved = manager
           .getConnections()
           .where((c) => c.id == conn.id)
@@ -1200,6 +1337,11 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       if (!_isNew && saved == null) {
         throw StateError('The saved instance no longer exists');
       }
+      final secrets = _dashboardSecretsForSave(
+        saved != null && _sameDashboardMount(conn, saved)
+            ? stored
+            : const DashboardSecrets(),
+      );
       final profile = _isNew ? '' : manager.activeProfileFor(conn.id);
       final identity = _pairingIdentity(conn, secrets, profile);
       final sameTarget =
@@ -1218,6 +1360,39 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
       final dashboardUser = _dashUserCtrl.text.trim();
       final dashboardPassword = _dashPassCtrl.text;
       final bridgeToken = _bridgeTokenCtrl.text.trim();
+      final dashboardUserEdited = _dashUserEdited;
+      final explicitDashboardSignIn = _hasExplicitDashboardSignIn;
+      final enteringDashboardSignIn =
+          dashboardUserEdited ||
+          dashboardPassword.isNotEmpty ||
+          dashboardToken.isNotEmpty;
+      final bound =
+          saved == null || !enteringDashboardSignIn || explicitDashboardSignIn
+          ? null
+          : await manager.getDashboardSecrets(_draftId, boundTo: conn);
+      if (!mounted) return;
+      if (expectedRevision != null &&
+          manager.connectionRevisionFor(_draftId).value != expectedRevision) {
+        throw StateError('The saved connection changed during the edit');
+      }
+      if (saved != null &&
+          (!_sameDashboardMount(conn, saved) ||
+              !_sameDashboardMount(conn, widget.initial!) ||
+              (bound != null &&
+                  bound.password?.isNotEmpty != true &&
+                  bound.sessionToken?.isNotEmpty != true)) &&
+          (stored.password?.isNotEmpty == true ||
+              stored.sessionToken?.isNotEmpty == true ||
+              dashboardPassword.isNotEmpty ||
+              dashboardToken.isNotEmpty) &&
+          !explicitDashboardSignIn) {
+        setState(() {
+          _saving = false;
+          _error =
+              'Re-enter your Hermes sign-in to save a different administration URL.';
+        });
+        return;
+      }
       await manager.savePairing(
         PairingSave(
           connection: conn.copyWith(
@@ -1228,7 +1403,7 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
           ),
           dashboardToken: dashboardToken.isNotEmpty ? dashboardToken : null,
           dashboardUsername:
-              (_isNew || _dashUserEdited || dashboardPassword.isNotEmpty) &&
+              (_isNew || dashboardUserEdited || dashboardPassword.isNotEmpty) &&
                   dashboardUser.isNotEmpty
               ? dashboardUser
               : null,
@@ -1601,13 +1776,17 @@ class _InstanceEditScreenState extends State<InstanceEditScreen> {
                   children: [
                     _field(
                       controller: _dashUserCtrl,
-                      onChanged: (_) => _dashUserEdited = true,
+                      onChanged: (_) {
+                        _dashUserEdited = true;
+                        _dashUserEnteredForMount = true;
+                      },
                       label: s.commonUser,
                       autocorrect: false,
                     ),
                     const SizedBox(height: 10),
                     _field(
                       controller: _dashPassCtrl,
+                      onChanged: (_) => _dashPasswordEnteredForMount = true,
                       label: _isNew ? s.commonPassword : s.iePasswordEmpty,
                       obscure: true,
                     ),

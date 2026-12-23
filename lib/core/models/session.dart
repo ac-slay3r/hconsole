@@ -83,6 +83,7 @@ class Session implements SessionSortKey {
   // Métricas reales del servidor. Caché permanece nullable para distinguir un
   // cero publicado por Hermes de un backend que no expone ese campo.
   final int toolCallCount;
+  final bool toolCallCountPublished;
   final int inputTokens;
   final bool inputTokensPublished;
   final int outputTokens;
@@ -124,6 +125,7 @@ class Session implements SessionSortKey {
     this.handoffError,
     this.hasLocalDraft = false,
     this.toolCallCount = 0,
+    this.toolCallCountPublished = false,
     this.inputTokens = 0,
     this.inputTokensPublished = false,
     this.outputTokens = 0,
@@ -510,6 +512,7 @@ class Session implements SessionSortKey {
     handoffError: handoffError ?? this.handoffError,
     hasLocalDraft: hasLocalDraft ?? this.hasLocalDraft,
     toolCallCount: toolCallCount,
+    toolCallCountPublished: toolCallCountPublished,
     inputTokens: inputTokens,
     outputTokens: outputTokens,
     cacheReadTokens: cacheReadTokens,
@@ -570,6 +573,7 @@ class Session implements SessionSortKey {
       handoffState: _boundedText(json['handoff_state'], 128),
       handoffError: _boundedText(json['handoff_error'], 512),
       toolCallCount: _nonNegativeInt(json['tool_call_count']) ?? 0,
+      toolCallCountPublished: _nonNegativeInt(json['tool_call_count']) != null,
       inputTokens: inputTokens ?? 0,
       inputTokensPublished: inputTokens != null,
       outputTokens: outputTokens ?? 0,

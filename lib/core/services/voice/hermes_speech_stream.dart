@@ -8,6 +8,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../connection_manager.dart';
 import 'hermes_pcm_stream.dart';
+import 'reply_playback_speed.dart';
 import 'voice_latency_trace.dart';
 
 enum HermesSpeechStreamState {
@@ -182,7 +183,9 @@ class HermesSpeechStreamClient {
     );
   }
 
-  Future<HermesSpeechStreamSession> open() async {
+  Future<HermesSpeechStreamSession> open({
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
+  }) async {
     final credentials = await auth();
     final uri = buildUri(credentials);
     final socket = _connector(uri, credentials.headers);
@@ -190,6 +193,7 @@ class HermesSpeechStreamClient {
       socket: socket,
       sink: sinkFactory(),
       finishTimeout: finishTimeout,
+      playbackSpeed: playbackSpeed,
       latencyTurn: VoiceLatencyTrace.current.currentTurn,
       onPcmAccepted: () => HermesSpeechStreamEvidence.notePcmObserved(
         dashboardBaseUrl,
@@ -220,12 +224,14 @@ class HermesSpeechStreamSession {
     required HermesSpeechSocket socket,
     required HermesPcmStreamSink sink,
     Duration finishTimeout = const Duration(minutes: 3),
+    ReplyPlaybackSpeed playbackSpeed = ReplyPlaybackSpeed.normal,
     void Function()? onPcmAccepted,
     VoiceLatencyTurn? latencyTurn,
   }) => HermesSpeechStreamSession._(
     socket,
     sink,
     finishTimeout,
+    playbackSpeed,
     onPcmAccepted,
     latencyTurn,
   );
@@ -234,6 +240,7 @@ class HermesSpeechStreamSession {
     this._socket,
     this._sink,
     this.finishTimeout,
+    this._playbackSpeed,
     this._onPcmAccepted,
     this._latencyTurn,
   );
@@ -246,6 +253,7 @@ class HermesSpeechStreamSession {
   final HermesSpeechSocket _socket;
   final HermesPcmStreamSink _sink;
   final Duration finishTimeout;
+  final ReplyPlaybackSpeed _playbackSpeed;
   final void Function()? _onPcmAccepted;
   final VoiceLatencyTurn? _latencyTurn;
 
@@ -339,7 +347,13 @@ class HermesSpeechStreamSession {
     if (!_finishSent || _pauseRequested || _outcome.isCompleted || _stopping) {
       return;
     }
-    _finishTimer = Timer(finishTimeout, () {
+    // The finish budget also covers PCM writes waiting for playback space.
+    // Extend it for slow playback without shortening the network budget.
+    final speed = _playbackSpeed.multiplier;
+    final timeout = speed < 1
+        ? Duration(microseconds: (finishTimeout.inMicroseconds / speed).ceil())
+        : finishTimeout;
+    _finishTimer = Timer(timeout, () {
       unawaited(_fail(HermesSpeechStreamFallbackKind.transport));
     });
   }
@@ -526,6 +540,7 @@ class HermesSpeechStreamSession {
         final format = HermesPcmFormat(
           sampleRate: sampleRate.toInt(),
           channels: channels.toInt(),
+          playbackSpeed: _playbackSpeed,
         );
         if (!format.isSupported) {
           await _fail(HermesSpeechStreamFallbackKind.protocol);

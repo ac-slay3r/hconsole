@@ -1,14 +1,11 @@
-// Splash animado al abrir la app: el muñequito Hermes entra con escala+fade, la
-// marca "HERMES / console" se revela y tres barras respiran de forma escalonada.
-// Tras ~3.4 s llama a [onDone]. Es una "intro" ligera (sin vídeo).
-import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
 import '../theme/theme_contrast.dart';
-import '../widgets/animated_hermes_logo.dart';
+import '../widgets/startup_snark.dart';
 import '../../l10n/app_localizations.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -28,175 +25,103 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen>
-    with TickerProviderStateMixin {
-  late final AnimationController _c;
-  late final Animation<double> _pop; // escala del muñequito
-  late final Animation<double> _fade; // opacidad general
-  late final Animation<double> _word; // revelado de la marca
-  late final Animation<double> _loaderReveal;
-  bool _leaving = false;
-  bool _minimumDurationElapsed = false;
-  Timer? _minimumDurationTimer;
-  Timer? _leaveTimer;
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _intro;
+  final _route = SnarkRoute.random(Random());
+  bool _completed = false;
 
   @override
   void initState() {
     super.initState();
-    _c = AnimationController(
+    _intro = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1250),
+      duration: const Duration(milliseconds: 1440),
     );
-    _pop = CurvedAnimation(parent: _c, curve: Curves.easeOutCubic);
-    _fade = CurvedAnimation(
-      parent: _c,
-      curve: const Interval(0, 0.42, curve: Curves.easeOutCubic),
-    );
-    _word = CurvedAnimation(
-      parent: _c,
-      curve: const Interval(0.28, 0.82, curve: Curves.easeOutCubic),
-    );
-    _loaderReveal = CurvedAnimation(
-      parent: _c,
-      curve: const Interval(0.64, 1, curve: Curves.easeOutCubic),
-    );
-    // El primer frame de una apertura fría incluye la inicialización del
-    // engine, plugins y decodificación de la marca. Si los controladores
-    // arrancan en initState, su reloj avanza durante ese trabajo y la intro
-    // aparece ya a mitad de movimiento. Comenzar tras pintar el primer frame
-    // conserva la trayectoria completa y evita el salto perceptible.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _c.forward();
-      _minimumDurationTimer = Timer(const Duration(milliseconds: 3000), () {
-        if (!mounted) return;
-        _minimumDurationElapsed = true;
-        _leaveIfReady();
-      });
+      if (widget.ready) {
+        _completeIfReady();
+      } else if (!(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
+        _intro.forward();
+      }
     });
   }
 
   @override
   void didUpdateWidget(covariant SplashScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!oldWidget.ready && widget.ready) _leaveIfReady();
+    if (!oldWidget.ready && widget.ready) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _completeIfReady());
+    }
   }
 
-  void _leaveIfReady() {
-    if (!_minimumDurationElapsed || !widget.ready || _leaving || !mounted) {
-      return;
-    }
-    setState(() => _leaving = true);
-    _leaveTimer = Timer(const Duration(milliseconds: 460), () {
-      if (mounted) widget.onDone();
-    });
+  void _completeIfReady() {
+    if (!mounted || !widget.ready || _completed) return;
+    _completed = true;
+    _intro.stop();
+    widget.onDone();
   }
 
   @override
   void dispose() {
-    _minimumDurationTimer?.cancel();
-    _leaveTimer?.cancel();
-    _c.dispose();
+    _intro.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).hermes;
-    final brandColor =
+    final accent =
         ThemeContrast.meets(colors.accent, colors.background, minimum: 3)
         ? colors.accent
         : colors.accentText;
+    final quiet = Color.lerp(colors.background, colors.textSecondary, 0.66)!;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return Scaffold(
       backgroundColor: colors.background,
-      // El fondo permanece opaco durante la salida. Desvanecer el Scaffold
-      // entero revelaba la ventana nativa negra cuando Android estaba en modo
-      // oscuro aunque el perfil de Hermes fuera claro.
-      body: AnimatedSlide(
-        offset: _leaving ? const Offset(0, -0.018) : Offset.zero,
-        duration: const Duration(milliseconds: 460),
-        curve: Curves.easeInOutCubic,
-        child: AnimatedScale(
-          scale: _leaving ? 0.985 : 1,
-          duration: const Duration(milliseconds: 460),
-          curve: Curves.easeInOutCubic,
-          child: AnimatedOpacity(
-            key: const Key('splash-content-opacity'),
-            opacity: _leaving ? 0 : 1,
-            duration: const Duration(milliseconds: 460),
-            curve: Curves.easeInOutCubic,
-            child: Center(
-              child: AnimatedBuilder(
-                animation: _c,
-                builder: (_, _) {
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Opacity(
-                        opacity: _fade.value,
-                        child: Transform.translate(
-                          offset: Offset(0, (1 - _pop.value) * 18),
-                          child: Transform.scale(
-                            scale: 0.86 + _pop.value * 0.14,
-                            // Logo grande y nítido (sin halo iluminado), con la
-                            // esfera exterior girando alrededor.
-                            child: AnimatedHermesLogo(
-                              size: 200,
-                              orbit: true,
-                              glow: false,
-                              color: brandColor,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 28),
-                      Opacity(
-                        opacity: _word.value,
-                        child: Transform.translate(
-                          offset: Offset(0, (1 - _word.value) * 12),
-                          child: Column(
-                            children: [
-                              Text(
-                                'HERMES',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  letterSpacing: 12 - 4 * _word.value,
-                                  fontSize: 26,
-                                  color: colors.textPrimary,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                'console',
-                                style: TextStyle(
-                                  letterSpacing: 9 - 3 * _word.value,
-                                  fontSize: 12,
-                                  color: brandColor,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 30),
-                      Opacity(
-                        opacity: _loaderReveal.value,
-                        child: Transform.translate(
-                          offset: Offset(0, (1 - _loaderReveal.value) * 6),
-                          child: _StartupProgressBar(
-                            progress: widget.progress,
-                            intro: _c,
-                            color: brandColor,
-                            reduceMotion:
-                                MediaQuery.maybeDisableAnimationsOf(context) ??
-                                false,
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                },
+      body: SafeArea(
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: AnimatedBuilder(
+                  animation: _intro,
+                  builder: (_, _) => CustomPaint(
+                    key: const ValueKey('splash-snark'),
+                    size: const Size.square(220),
+                    painter: StartupSnarkPainter(
+                      route: _route,
+                      generation: reduceMotion
+                          ? SnarkRoute.lastGeneration
+                          : _route.start +
+                                ((SnarkRoute.lastGeneration - _route.start) *
+                                        _intro.value)
+                                    .floor(),
+                      accent: accent,
+                      reflector: quiet,
+                    ),
+                  ),
+                ),
               ),
-            ),
+              const SizedBox(height: 24),
+              Text(
+                'hconsole',
+                style: TextStyle(
+                  color: colors.textPrimary,
+                  fontSize: 26,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (widget.progress != null) ...[
+                const SizedBox(height: 24),
+                _StartupProgressBar(
+                  progress: widget.progress!,
+                  color: accent,
+                  reduceMotion: reduceMotion,
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -204,18 +129,14 @@ class _SplashScreenState extends State<SplashScreen>
   }
 }
 
-/// Progreso real del arranque. Con Home configurado observa hitos publicados
-/// por la raíz; durante onboarding deriva el avance de la propia introducción.
 class _StartupProgressBar extends StatelessWidget {
   const _StartupProgressBar({
     required this.progress,
-    required this.intro,
     required this.color,
     required this.reduceMotion,
   });
 
-  final ValueListenable<double>? progress;
-  final Animation<double> intro;
+  final ValueListenable<double> progress;
   final Color color;
   final bool reduceMotion;
 
@@ -224,7 +145,9 @@ class _StartupProgressBar extends StatelessWidget {
     final percent = (value * 100).round();
     final colors = Theme.of(context).hermes;
     return Semantics(
-      label: Localizations.of<Strings>(context, Strings)?.splashLoadingProgress ?? 'Progreso de carga',
+      label:
+          Localizations.of<Strings>(context, Strings)?.splashLoadingProgress ??
+          'Startup progress',
       value: '$percent%',
       child: SizedBox(
         key: const ValueKey('splash-progress-bar'),
@@ -285,20 +208,8 @@ class _StartupProgressBar extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final external = progress;
-    if (external != null) {
-      return ValueListenableBuilder<double>(
-        valueListenable: external,
-        builder: (context, value, _) => _bar(context, value),
-      );
-    }
-    return AnimatedBuilder(
-      animation: intro,
-      builder: (context, _) => _bar(
-        context,
-        0.08 + Curves.easeOutCubic.transform(intro.value) * 0.92,
-      ),
-    );
-  }
+  Widget build(BuildContext context) => ValueListenableBuilder<double>(
+    valueListenable: progress,
+    builder: (context, value, _) => _bar(context, value),
+  );
 }

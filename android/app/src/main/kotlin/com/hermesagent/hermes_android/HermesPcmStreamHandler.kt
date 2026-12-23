@@ -8,6 +8,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -53,6 +54,7 @@ internal class HermesPcmStreamHandler(context: Context) :
         val generation: Long,
         val sampleRate: Int,
         val channels: Int,
+        val playbackSpeed: Float,
         val track: AudioTrack,
         val focusLease: AudioFocusLease,
         val trackLock: Any = Any(),
@@ -135,8 +137,17 @@ internal class HermesPcmStreamHandler(context: Context) :
                     result.error("invalid_channels", "Only mono PCM is supported", null)
                     return
                 }
+                val speed = when (val value = call.argument<Any>("playback_speed")) {
+                    null -> 1.0
+                    is Number -> value.toDouble()
+                    else -> Double.NaN
+                }
+                if (!speed.isFinite() || speed !in 0.75..2.0) {
+                    result.error("invalid_playback_speed", "Unsupported PCM playback speed", null)
+                    return
+                }
                 writer.execute {
-                    configure(generation, sampleRate, channels, result)
+                    configure(generation, sampleRate, channels, speed.toFloat(), result)
                 }
             }
 
@@ -165,14 +176,17 @@ internal class HermesPcmStreamHandler(context: Context) :
         generation: Long,
         sampleRate: Int,
         channels: Int,
+        playbackSpeed: Float,
         result: MethodChannel.Result,
     ) {
-        if (generation <= stoppedThrough.get() || closed) {
-            result.success(null)
-            return
-        }
         try {
             val previous = synchronized(stateLock) {
+                if (generation <= stoppedThrough.get() || closed ||
+                    generation <= (active?.generation ?: 0L)
+                ) {
+                    result.success(null)
+                    return
+                }
                 val old = active
                 active = null
                 old
@@ -192,7 +206,11 @@ internal class HermesPcmStreamHandler(context: Context) :
             // minimum. This is large enough for network jitter without hiding
             // seconds of obsolete audio after stop.
             val targetBuffer = sampleRate * channels * BYTES_PER_SAMPLE / 4
-            val bufferBytes = max(minBuffer * 2, targetBuffer)
+            // At up to 2x, Android requires strictly more than speed times
+            // the minimum buffer. Keep the existing 1x size and add one frame
+            // for accelerated playback so the 2x budget clears that bound.
+            val speedHeadroom = if (playbackSpeed > 1f) channels * BYTES_PER_SAMPLE else 0
+            val bufferBytes = max(minBuffer * 2 + speedHeadroom, targetBuffer)
             // App minSdk is 29 (> O), so USAGE_ASSISTANT is always available; the
             // SDK check and USAGE_MEDIA fallback are kept only as defense in depth.
             val usage = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -206,6 +224,8 @@ internal class HermesPcmStreamHandler(context: Context) :
                 .build()
             var track: AudioTrack? = null
             var focusLease: AudioFocusLease? = null
+            val stream: ActiveStream
+            val accepted: Boolean
             try {
                 track = AudioTrack.Builder()
                     .setAudioAttributes(attributes)
@@ -222,8 +242,44 @@ internal class HermesPcmStreamHandler(context: Context) :
                 if (track.state != AudioTrack.STATE_INITIALIZED) {
                     throw IllegalStateException("AudioTrack did not initialize")
                 }
+                // AudioTrack sets the parameters without starting playback.
+                // Reject unsupported rates before taking focus or accepting PCM.
+                if (playbackSpeed != 1f) {
+                    track.setPlaybackParams(
+                        PlaybackParams()
+                            .setSpeed(playbackSpeed)
+                            .setPitch(1f)
+                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_FAIL),
+                    )
+                    val applied = track.playbackParams
+                    check(applied.speed == playbackSpeed && applied.pitch == 1f) {
+                        "AudioTrack did not apply the requested playback speed"
+                    }
+                }
                 focusLease = requestAudioFocus(attributes, generation)
-                track.play()
+                stream = ActiveStream(
+                    generation = generation,
+                    sampleRate = sampleRate,
+                    channels = channels,
+                    playbackSpeed = playbackSpeed,
+                    track = track,
+                    focusLease = focusLease,
+                )
+                accepted = synchronized(stateLock) {
+                    if (generation <= stoppedThrough.get() || closed) {
+                        false
+                    } else {
+                        active = stream
+                        try {
+                            // Serialize the explicit start with ownership, stop and close.
+                            stream.track.play()
+                        } catch (error: Throwable) {
+                            active = null
+                            throw error
+                        }
+                        true
+                    }
+                }
             } catch (error: Throwable) {
                 try {
                     track?.release()
@@ -231,21 +287,6 @@ internal class HermesPcmStreamHandler(context: Context) :
                 }
                 focusLease?.let(::abandonAudioFocus)
                 throw error
-            }
-            val stream = ActiveStream(
-                generation = generation,
-                sampleRate = sampleRate,
-                channels = channels,
-                track = checkNotNull(track),
-                focusLease = checkNotNull(focusLease),
-            )
-            val accepted = synchronized(stateLock) {
-                if (generation <= stoppedThrough.get() || closed) {
-                    false
-                } else {
-                    active = stream
-                    true
-                }
             }
             if (!accepted) {
                 release(stream, flush = true)
@@ -519,7 +560,8 @@ internal class HermesPcmStreamHandler(context: Context) :
             val played = unsignedPlaybackHead(stream)
             val framesWritten = stream.framesWritten.get()
             val remaining = max(0L, framesWritten - played)
-            val expectedMs = remaining * 1000L / stream.sampleRate
+            val expectedMs = (remaining * 1000L /
+                (stream.sampleRate * stream.playbackSpeed.toDouble())).toLong()
             val timeoutMs = min(MAX_DRAIN_MS, expectedMs + DRAIN_GRACE_MS)
             var deadline = System.nanoTime() + timeoutMs * 1_000_000L
             // El tiempo de Pause del usuario se excluye del drain, pero con
@@ -598,9 +640,9 @@ internal class HermesPcmStreamHandler(context: Context) :
     }
 
     private fun stop(generation: Long, result: MethodChannel.Result) {
-        markStoppedThrough(generation)
         var queued = false
         synchronized(stateLock) {
+            markStoppedThrough(generation)
             val current = active
             if (current != null && current.generation <= generation) {
                 active = null

@@ -13,6 +13,7 @@ import '../widgets/chat/chat_markdown_body.dart';
 import '../widgets/chat/chat_message_frame.dart';
 import '../widgets/chat/console_composer.dart';
 import '../widgets/chat/chat_message_selection_area.dart';
+import '../widgets/chat/chat_read_aloud_voice_control.dart';
 // Chat screen with real-time streaming via REST API.
 // Uses REST endpoints: POST /api/sessions/{id}/chat and
 // GET /api/sessions/{id}/messages.
@@ -119,6 +120,7 @@ import 'foreground_conversation_reader.dart';
 import '../services/voice/conversation/native_voice.dart';
 import '../services/voice/conversation/native_voice_session_configurator.dart';
 import '../services/voice/conversation/local_voice_conversation_controller.dart';
+import '../services/voice/local_voice_profile.dart';
 import '../services/voice/read_aloud_session.dart';
 import '../services/voice/stt_engine.dart';
 import '../services/voice/voice_tool_phase.dart';
@@ -136,6 +138,7 @@ import '../utils/chat_error.dart';
 import '../utils/byte_bounded_lru_cache.dart';
 import '../utils/chat_turn.dart';
 import '../utils/markdown_clipboard.dart';
+import '../utils/web_citation_markdown.dart';
 import '../utils/responsive.dart';
 import '../utils/slash_commands.dart';
 import '../utils/assistant_content.dart';
@@ -179,9 +182,14 @@ import '../bots/ui/roster/living_bot_face.dart';
 import '../widgets/motion_entrance.dart';
 import '../widgets/subagent_activity_card.dart';
 import '../design/modal.dart'
-    show showHermesDialog, HermesDialogAction, HermesDialogActionStyle;
+    show
+        showHermesDialog,
+        showHermesSurface,
+        HermesDialogAction,
+        HermesDialogActionStyle;
 import 'subagent_detail_screen.dart' show SubagentTranscriptPage;
 import '../widgets/activity_panel.dart';
+import '../widgets/session_activity_history_view.dart';
 import '../widgets/activity_task_linger.dart';
 import '../widgets/compaction_dock.dart';
 import '../widgets/platform_setup_commands.dart';
@@ -190,8 +198,11 @@ import '../widgets/read_aloud_button.dart';
 import '../widgets/session_deletion_dialogs.dart';
 import '../widgets/session_artifacts_sheet.dart';
 import '../widgets/session_context_usage.dart';
+import '../widgets/reply_playback_speed_control.dart';
 import '../widgets/voice_disclosure_dialog.dart';
 import '../widgets/voice_stage.dart';
+import 'local_voice_profiles_screen.dart';
+import 'voice_studio_audition_screen.dart';
 import 'lock_screen.dart';
 import '../widgets/hermes_app_bar.dart';
 
@@ -1006,6 +1017,7 @@ enum _ChatControlAction {
   permissions,
   refresh,
   artifacts,
+  activityHistory,
   details,
   cron,
   recovery,
@@ -1060,6 +1072,7 @@ String friendlyModelName(String id) {
 /// histórico. Solo se inyecta desde widget tests; en producción permanece null.
 @visibleForTesting
 class ChatPerformanceProbe {
+  int streamingRevealTicks = 0;
   int publicTranscriptReads = 0;
   int screenBuilds = 0;
   int composerBuilds = 0;
@@ -1078,6 +1091,7 @@ class ChatPerformanceProbe {
   int assistantRenderPlanComputations = 0;
 
   void reset() {
+    streamingRevealTicks = 0;
     publicTranscriptReads = 0;
     screenBuilds = 0;
     composerBuilds = 0;
@@ -1229,6 +1243,8 @@ class ChatScreen extends StatefulWidget {
   final VoidCallback? sendAttemptObserver;
   @visibleForTesting
   final ChatDraftStore? draftStoreOverride;
+  @visibleForTesting
+  final VoiceProfileStudio? auditionStudioForTesting;
 
   const ChatScreen({
     required this.connection,
@@ -1249,6 +1265,7 @@ class ChatScreen extends StatefulWidget {
     this.cancelStreamOverride,
     this.sendAttemptObserver,
     this.draftStoreOverride,
+    this.auditionStudioForTesting,
     super.key,
   });
 
@@ -1329,8 +1346,13 @@ class _ChatScreenState extends State<ChatScreen>
     return _editingMessagesSnapshot ?? _chat.messages;
   }
 
-  List<Map<String, dynamic>> get _renderMessages =>
-      _showingSavedPreview ? _savedPreviewMessages! : _messages;
+  List<Map<String, dynamic>> get _renderMessages {
+    final savedPreview = _showingSavedPreview;
+    return _chat.renderSharedReceiptReplies(
+      savedPreview ? _savedPreviewMessages! : _messages,
+      savedPreview: savedPreview,
+    );
+  }
 
   bool get _editingTranscriptChanged {
     final before = _editingMessagesSnapshot;
@@ -1663,6 +1685,18 @@ class _ChatScreenState extends State<ChatScreen>
   // Referencia estable para el teardown: durante dispose() ya no es seguro
   // buscar ancestros en el BuildContext.
   VoiceService? _voiceService;
+  // Keep the original policy if the view is popped and reopens the same
+  // ActiveChat mid-reply. A different chat or turn never inherits it.
+  static final _autoReadRoutes =
+      Expando<({int epoch, AutoReadPlaybackRoute route, bool localOptIn})>();
+  late final (String, String, String, String, String?, String?)
+  _autoReadViewScope;
+  ChatReadAloudVoicePreferences? _readAloudVoicePreferences;
+  Expando<String> _auditionReplyText = Expando();
+  ({int epoch, Map<String, dynamic> user})? _auditionTurn;
+  bool _hasAuditionReply = false;
+  int _auditionVoiceEpoch = 0;
+  String? _auditionVoiceId;
 
   // Modo voz manos libres: TODA la orquestación (bucle, fases, feed de TTS) vive
   // en el controlador global. VoiceStage solo observa y proyecta ese estado.
@@ -1691,6 +1725,7 @@ class _ChatScreenState extends State<ChatScreen>
   TurnOutboxStore? _turnOutbox;
   PreparedTurn? _preparedTurn;
   String? _composerPreparedTurnClientTurnId;
+  String? _hiddenLinkedDraftId;
   String? _failedTurnDiscardInFlightId;
   final Completer<bool> _initialOutboxRead = Completer<bool>();
   ActiveTurnDelivery? _attachmentDelivery;
@@ -1713,6 +1748,7 @@ class _ChatScreenState extends State<ChatScreen>
   // Cubre el intervalo previo a ActiveChat.send (aprobación + subida + copia
   // local). Sin este estado, varios taps podían iniciar la misma subida.
   bool _attachmentSubmitting = false;
+  SharedAttachmentEnqueueCancellation? _attachmentEnqueueCancellation;
   Future<void> _attachmentMutationTail = Future<void>.value();
   int _attachmentMutationsPending = 0;
   bool get _attachmentMutationInFlight => _attachmentMutationsPending > 0;
@@ -1734,10 +1770,9 @@ class _ChatScreenState extends State<ChatScreen>
   String? _chatPreferenceLogicalId;
   int _chatPreferenceScopeEpoch = 0;
   String? _markedNotificationSessionId;
-  // Nombre del agente para el marcador del mensaje y el chat vacío — refleja
-  // VERBATIM el título del header configurable en Ajustes ('header_title').
-  // Por defecto coincide con el del Home. Solo display.
-  String _agentName = 'HERMES CONSOLE';
+  // Display name for the assistant header and empty chat. Settings can
+  // override the same default used by Home.
+  String _agentName = kDefaultHeaderTitle;
 
   // Selected model from settings (falls back to hermes-agent)
   String _selectedModel = 'hermes-agent';
@@ -2071,7 +2106,10 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return;
     }
-    if (_revealedChars >= content.length) return;
+    if (_revealedChars >= content.length) {
+      _streamingRevealTimer?.cancel();
+      return;
+    }
     final pendingUnits = content.length - _revealedChars;
     // Mínimo ~6 grafemas por tick (33 ms, ritmo de lectura cómodo); una
     // ráfaga grande se drena en ~8 ticks para que el texto no se quede atrás.
@@ -2084,7 +2122,12 @@ class _ChatScreenState extends State<ChatScreen>
       if (++graphemes >= target) break;
     }
     _revealedChars += units;
-    if (_revealedChars < content.length) _ensureStreamingRevealTimer();
+    if (_revealedChars < content.length) {
+      _ensureStreamingRevealTimer();
+    } else {
+      // The next token event starts the timer again if there is more to reveal.
+      _streamingRevealTimer?.cancel();
+    }
   }
 
   void _ensureStreamingRevealTimer() {
@@ -2092,6 +2135,7 @@ class _ChatScreenState extends State<ChatScreen>
     _streamingRevealTimer = Timer.periodic(const Duration(milliseconds: 33), (
       _,
     ) {
+      widget.performanceProbe?.streamingRevealTicks++;
       if (_disposed || !mounted) {
         _streamingRevealTimer?.cancel();
         return;
@@ -2404,6 +2448,7 @@ class _ChatScreenState extends State<ChatScreen>
         legacy.attachments,
         profile: profile,
         preparedTurnClientTurnId: legacy.preparedTurnClientTurnId,
+        isDeliveryLinked: legacy.isDeliveryLinked,
         lifecycle: _localConversationLifecycle,
       );
       await store.clear(
@@ -2460,15 +2505,22 @@ class _ChatScreenState extends State<ChatScreen>
           draft.attachments,
           liveDeliveryAtRestore.current.attachments,
         );
+    final taggedDraft =
+        draft.isDeliveryLinked && draft.preparedTurnClientTurnId != null;
+    if (taggedDraft) _hiddenLinkedDraftId = draft.preparedTurnClientTurnId;
     _restoringDraft = true;
     setState(() {
-      _composerPreparedTurnClientTurnId = draft.preparedTurnClientTurnId;
-      if (!liveOwnsRestoredDraft &&
+      _composerPreparedTurnClientTurnId = taggedDraft
+          ? null
+          : draft.preparedTurnClientTurnId;
+      if (!taggedDraft &&
+          !liveOwnsRestoredDraft &&
           !_composerEmptiedByUser &&
           _textController.text.isEmpty) {
         _textController.text = draft.text;
       }
-      if (!liveOwnsRestoredDraft &&
+      if (!taggedDraft &&
+          !liveOwnsRestoredDraft &&
           !_composerEmptiedByUser &&
           _pendingAttachments.isEmpty) {
         _pendingAttachments.addAll(draft.attachments);
@@ -2487,21 +2539,79 @@ class _ChatScreenState extends State<ChatScreen>
     PreparedTurn? loaded = liveDelivery?.current;
     List<PreparedTurn> recoveredQueued = const [];
     if (liveDelivery == null) {
-      final recovered = await outbox.loadAllForChat(
-        widget.connection.id,
-        widget.session.id,
+      final recovered = await _chat.loadPreparedTurnsForRecovery(
+        outbox,
         profile: _recoveryProfile,
+        provisional: widget.session.isUnpersistedMobileDraft,
       );
+      if (!mounted) return;
+      for (final turn in recovered.where(
+        (turn) => !turn.queued && turn.isUnsettledSharedDelivery,
+      )) {
+        _chat.registerSharedRecovery(turn, outbox);
+      }
       recoveredQueued = recovered.where((turn) => turn.queued).toList();
       final nonQueued = recovered.where((turn) => !turn.queued).toList();
       loaded = nonQueued.isEmpty ? null : nonQueued.last;
     }
     if (!mounted) return;
+    final legacyPredecessor =
+        liveDelivery == null &&
+        loaded != null &&
+        _chat.fenceLegacyDashboardPredecessor(loaded, outbox);
+    if (!mounted) return;
+    final sharedPredecessor =
+        loaded?.isUnsettledSharedDelivery == true || legacyPredecessor
+        ? loaded
+        : null;
+    if (sharedPredecessor != null) {
+      if (liveDelivery == null || !_chat.isStreaming) {
+        _chat.registerSharedRecovery(sharedPredecessor, outbox);
+      }
+      final queueRestore = _chat.restoreQueuedTurns(recoveredQueued, outbox);
+      if (!_initialOutboxRead.isCompleted) _initialOutboxRead.complete(true);
+      setState(() {});
+      // Never install an uncertain Shared send as a retryable composer draft.
+      // Only an explicitly linked draft belongs to that send.
+      if (draft.preparedTurnClientTurnId == sharedPredecessor.clientTurnId) {
+        _hiddenLinkedDraftId = sharedPredecessor.clientTurnId;
+        if (!taggedDraft &&
+            _textController.text == draft.text &&
+            _sameAttachmentDrafts(_pendingAttachments, draft.attachments)) {
+          _draftTimer?.cancel();
+          _restoringDraft = true;
+          setState(() {
+            _textController.clear();
+            _pendingAttachments.clear();
+            _composerPreparedTurnClientTurnId = null;
+          });
+          _restoringDraft = false;
+        }
+        final durableAck =
+            liveDelivery?.hasDurableSharedAcceptance ??
+            (sharedPredecessor.sharedPrompt?.admissionId != null &&
+                (sharedPredecessor.state == PreparedTurnState.accepted ||
+                    sharedPredecessor.state == PreparedTurnState.running));
+        if (durableAck) {
+          await _clearConfirmedLinkedDraft(sharedPredecessor.clientTurnId);
+        }
+      }
+      await queueRestore;
+      if (liveDelivery == null || !_chat.isStreaming) {
+        await _chat.reconcileAfterResume();
+      }
+      return;
+    }
     if (!_initialOutboxRead.isCompleted) _initialOutboxRead.complete(true);
     if (loaded == null) {
       _composerPreparedTurnClientTurnId = null;
       await _chat.restoreQueuedTurns(recoveredQueued, outbox);
       return;
+    }
+    if (_hiddenLinkedDraftId == loaded.clientTurnId &&
+        (loaded.state == PreparedTurnState.prepared ||
+            loaded.state == PreparedTurnState.failedBeforeAcceptance)) {
+      _hiddenLinkedDraftId = null;
     }
     _preparedTurn = loaded;
     _chat.setComposerTurnAwaitingTranscriptSettlement(loaded);
@@ -2550,6 +2660,7 @@ class _ChatScreenState extends State<ChatScreen>
             PreparedTurnState.submitting ||
             PreparedTurnState.ambiguous ||
             PreparedTurnState.failedBeforeAcceptance => true,
+            PreparedTurnState.pendingQueueAdmission ||
             PreparedTurnState.accepted ||
             PreparedTurnState.running ||
             PreparedTurnState.terminal => false,
@@ -2713,7 +2824,11 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   void _showHiddenRecoveredTurn(PreparedTurn prepared) {
-    if (!mounted || prepared.state == PreparedTurnState.terminal) return;
+    if (!mounted ||
+        prepared.isUnsettledSharedDelivery ||
+        prepared.state == PreparedTurnState.terminal) {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !identical(_preparedTurn, prepared)) return;
       final ambiguous = prepared.state == PreparedTurnState.ambiguous;
@@ -2740,6 +2855,7 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   Future<void> _discardRecoveredTurn(PreparedTurn prepared) async {
+    if (prepared.isUnsettledSharedDelivery) return;
     final composerStillMatches = prepared.matchesBatch(
       text: _textController.text,
       attachments: List<AttachmentDraft>.of(_pendingAttachments),
@@ -2921,8 +3037,13 @@ class _ChatScreenState extends State<ChatScreen>
     String? preparedTurnClientTurnId,
     bool preparedTurnAuthorityCaptured = false,
     bool finalDisposeSnapshot = false,
+    bool isDeliveryLinked = false,
   }) async {
     if (widget.connection.readOnly) return false;
+    // An empty composer can be hiding a submitted turn, not an empty draft.
+    if (_hiddenLinkedDraftId != null && text.isEmpty && attachments.isEmpty) {
+      return true;
+    }
     if (_disposed && !finalDisposeSnapshot) return false;
     // Leaving during secure restore must not replace unread content with empty UI.
     if (!_draftLoaded &&
@@ -2955,6 +3076,7 @@ class _ChatScreenState extends State<ChatScreen>
         preparedTurnClientTurnId: preparedTurnAuthorityCaptured
             ? preparedTurnClientTurnId
             : preparedTurnClientTurnId ?? _composerPreparedTurnClientTurnId,
+        isDeliveryLinked: isDeliveryLinked,
         lifecycle: _localConversationLifecycle,
         afterSave: previous.then((_) => true),
       );
@@ -2974,7 +3096,13 @@ class _ChatScreenState extends State<ChatScreen>
           ),
         );
       }
-      return (await Future.wait(saves)).every((committed) => committed);
+      final committed = (await Future.wait(saves)).every((value) => value);
+      if (committed &&
+          !isDeliveryLinked &&
+          (text.isNotEmpty || attachments.isNotEmpty)) {
+        _hiddenLinkedDraftId = null;
+      }
+      return committed;
     } catch (error) {
       // El borrador puede contener secretos: no se degrada a almacenamiento en
       // claro ni se incluye el error del plugin en logs.
@@ -2988,8 +3116,27 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
+  Future<void> _clearConfirmedLinkedDraft(String clientTurnId) async {
+    try {
+      final store =
+          _draftStore ?? ChatDraftStore(await SharedPreferences.getInstance());
+      for (final route in {widget.session.id, _draftRecoverySessionId}) {
+        await store.clear(
+          widget.connection.id,
+          route,
+          profile: _recoveryProfile,
+          onlyPreparedTurnClientTurnId: clientTurnId,
+        );
+      }
+      if (_hiddenLinkedDraftId == clientTurnId) _hiddenLinkedDraftId = null;
+    } catch (_) {
+      // Leave the linked copy hidden rather than attempting a broad clear.
+    }
+  }
+
   Future<bool> _clearDraft() async {
     _draftTimer?.cancel();
+    if (_hiddenLinkedDraftId != null) return true;
     if (widget.connection.readOnly) return true;
     if (!_isBotChatSurface) {
       return _saveDraftSnapshot('', const []);
@@ -4270,16 +4417,79 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
+  static (String, String, String, String, String?, String?) _autoReadScope(
+    ChatScreen screen,
+  ) => (
+    screen.connection.id,
+    screen.connection.baseUrl,
+    screen.session.id,
+    screen.session.logicalId,
+    screen.session.profile,
+    screen.initialStoredSessionId,
+  );
+
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_chatBound && _autoReadScope(oldWidget) != _autoReadScope(widget)) {
+      _autoReadRoutes[_chat] = null;
+      _auditionTurn = null;
+      _auditionReplyText = Expando();
+      _hasAuditionReply = false;
+      _auditionVoiceEpoch++;
+      _auditionVoiceId = null;
+    }
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final app = context.findAncestorStateOfType<HermesAppState>()!;
-    _voiceService = app.voice;
+    final voice = app.voice;
+    if (!identical(_voiceService, voice)) {
+      if (_chatBound) _autoReadRoutes[_chat] = null;
+      _voiceService?.playbackProfileChoices.removeListener(
+        _refreshAuditionVoice,
+      );
+      _voiceService = voice;
+      voice.playbackProfileChoices.addListener(_refreshAuditionVoice);
+      unawaited(_refreshAuditionVoice());
+      _readAloudVoicePreferences?.dispose();
+      final preferences = _readAloudVoicePreferences =
+          ChatReadAloudVoicePreferences(
+            studio: voice.localVoiceProfiles,
+            usesPreviousLocalVoice: () => voice.localCloneSelectedForReadAloud,
+            manualDefaultId: () => voice.defaultPlaybackProfileId(
+              PlaybackProfileRoute.manualReadAloud,
+            ),
+            manualDefaultChanges: voice.playbackProfileChoices,
+            selectProfile: (id, {required isCurrent}) {
+              const route = PlaybackProfileRoute.manualReadAloud;
+              // Preserve the legacy restore action when the manual route is
+              // already inherited. Saved choices only set the manual default.
+              if (id == null && voice.defaultPlaybackProfileId(route) == null) {
+                return voice
+                    .selectLocalReplyPlaybackProfile(null, isCurrent: isCurrent)
+                    .then((saved) {
+                      if (saved) unawaited(_refreshAuditionVoice());
+                      return saved;
+                    });
+              }
+              return voice.setDefaultPlaybackProfile(
+                route,
+                id,
+                isCurrent: isCurrent,
+              );
+            },
+          );
+      unawaited(preferences.refresh());
+    }
     // Engancha (una sola vez) el chat activo del servicio singleton. Si ya hay
     // un stream en curso para esta sesión (la dejamos corriendo al salir antes),
     // se reaprovecha y mostramos lo que llegó mientras estábamos fuera.
     if (!_chatBound) {
       _chatBound = true;
+      _autoReadViewScope = _autoReadScope(widget);
       _chatService = app.activeChats;
       _botChatStore = MissionBotChatStore(app.connManager.prefs);
       final resolvedSessionProfile = _resolvedSessionOwner(app);
@@ -4349,6 +4559,11 @@ class _ChatScreenState extends State<ChatScreen>
       // pida (necesita un BuildContext, que el servicio no tiene).
       // Pipeline v2 (spec 025) tras flag; el viejo sigue siendo el default.
       _attachVoiceSurface(app);
+      // Retain a known route on reattach, but do not give an unobserved turn
+      // permission based on settings that may have changed since it started.
+      _chat.replyLifecycle.addListener(_onAutoReadReplyLifecycle);
+      _chat.replyLifecycle.addListener(_onAuditionReplyLifecycle);
+      if (_voiceForThisSession) _autoReadRoutes[_chat] = null;
       // Si volvemos a una sesión con el modo voz ya activo (sobrevivió a la
       // navegación), sincroniza VoiceStage con la fase actual.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -4918,6 +5133,8 @@ class _ChatScreenState extends State<ChatScreen>
   @override
   void didPopNext() {
     _markChatVisible(true); // volvió al frente (pop de la de encima)
+    unawaited(_readAloudVoicePreferences?.refresh());
+    unawaited(_refreshAuditionVoice());
     unawaited(_ensureDesktopRuntimeAndBootstrapContext());
     _syncPassiveTranscriptRefresh(refreshNow: true);
     // Recarga el perfil activo: pudo cambiarse en Perfiles mientras estábamos
@@ -5012,7 +5229,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   /// Hay un turno propio vivo: lo que mantiene encendida la pastilla de
   /// actividad. El texto del turno ya no vive en la burbuja.
-  bool get _turnLive => _chat.isStreaming;
+  bool get _turnLive => _chat.isTurnActivityLive;
 
   Future<void> _runBackgroundAction(Future<void> Function() action) async {
     try {
@@ -5059,9 +5276,22 @@ class _ChatScreenState extends State<ChatScreen>
     return _activitySteps;
   }
 
+  Widget _buildActivityPill() => ListenableBuilder(
+    listenable: Listenable.merge([
+      _chat.transportStatusListenable,
+      _chat.turnActivityProofListenable,
+    ]),
+    builder: (_, _) => ActivityTaskLingerHost(
+      key: const ValueKey('chat-activity-pill'),
+      snapshot: _buildActivitySnapshot(_chat.transportStatusListenable.value),
+      actions: _buildActivityActions(),
+      suspended: _slashPaletteVisible,
+    ),
+  );
+
   /// Un solo valor con todo lo que está vivo: turno, tareas, compactación,
   /// segundo plano y subagentes. La pastilla y el panel se pintan desde aquí.
-  ActivitySnapshot _buildActivitySnapshot() {
+  ActivitySnapshot _buildActivitySnapshot(ChatTransportStatus transport) {
     final turnActive = _turnLive;
     final activity = _chat.sessionActivity;
     final steps = turnActive
@@ -5077,9 +5307,11 @@ class _ChatScreenState extends State<ChatScreen>
       turnStartedAt: turnActive
           ? (_turnActivityStartedAt ?? _chat.desktopTurnStartedAt)
           : null,
-      headline: turnActive ? _traceHeadline() : null,
+      headline: turnActive ? _traceHeadline(transport) : null,
+      turnActivityInterrupted: turnActive && !transport.isConnected,
       waitingForUser: turnActive && _turnWaitsForUser,
       noActivityHint: turnActive && _chat.noActivityHint,
+      turnActivityGap: turnActive && _chat.restRunActivityGap,
       current: steps.current,
       done: steps.done,
       tasks: _chat.agentTasks,
@@ -5142,6 +5374,7 @@ class _ChatScreenState extends State<ChatScreen>
       },
       openSubagent: _subagentController.open,
       dismissSubagents: _dismissSubagentPill,
+      openHistory: _openActivityHistory,
     );
     _activityActionCapabilities = capabilities;
     return _activityActions = actions;
@@ -5313,6 +5546,25 @@ class _ChatScreenState extends State<ChatScreen>
     return DateTime.now().difference(startedAt) >= const Duration(seconds: 2);
   }
 
+  Widget _buildBotChatAppBarTitle() {
+    Widget title(ChatActivityKind? activity) => _BotChatAppBarTitle(
+      key: const ValueKey('bot-chat-header'),
+      profile: widget.missionBotProfile,
+      fallbackName: Session.profileOwner(widget.session.profile),
+      activity: activity,
+      avatarCache: widget.missionAvatarCache,
+    );
+    if (!_chatBound) return title(null);
+    return ListenableBuilder(
+      listenable: _chat.turnActivityProofListenable,
+      builder: (_, _) => title(
+        !_chat.hasConfirmedTurnActivityEnd && !_turnActivityPillRevealed
+            ? _chat.activityKind
+            : null,
+      ),
+    );
+  }
+
   void _syncTurnActivityClock() {
     if (_chat.isStreaming) {
       // Un solo origen por turno: los tics posteriores no deben reiniciarlo o
@@ -5350,6 +5602,110 @@ class _ChatScreenState extends State<ChatScreen>
       if (_disposed || !mounted || !_confirmedStopStatusVisible) return;
       setState(() => _confirmedStopStatusDismissed = true);
     });
+  }
+
+  bool get _ownsAutoReadChat =>
+      _autoReadViewScope == _autoReadScope(widget) &&
+      _chat.connection.baseUrl == widget.connection.baseUrl &&
+      identical(
+        _chat,
+        _chatService.of(
+          widget.connection.id,
+          widget.session.id,
+          profile: _chat.sessionProfile,
+        ),
+      );
+
+  void _onAutoReadReplyLifecycle() {
+    if (_disposed || !mounted || !_ownsAutoReadChat) return;
+    final boundary = _chat.replyLifecycle.value;
+    final voice = _voice;
+    if (boundary == null || voice == null) return;
+    final captured = _autoReadRoutes[_chat];
+    if (boundary.event == ActiveChatEvent.started) {
+      if (!_voiceForThisSession && captured?.epoch != boundary.epoch) {
+        // The master Auto Read toggle still applies at completion, not start.
+        _autoReadRoutes[_chat] = (
+          epoch: boundary.epoch,
+          route: voice.captureAutoReadPlaybackRoute(),
+          localOptIn: voice.useLocalProfileForAutoRead,
+        );
+      } else if (_voiceForThisSession) {
+        _autoReadRoutes[_chat] = null;
+      }
+      return;
+    }
+    if (captured == null || captured.epoch != boundary.epoch) return;
+    _autoReadRoutes[_chat] = null;
+    if (boundary.event != ActiveChatEvent.done ||
+        (_editingUserMessage && !_editingRewriteSubmitted) ||
+        _voiceForThisSession ||
+        !_autoReadReplies ||
+        _pipelineState != ChatPipelineState.completed ||
+        (captured.localOptIn && !voice.useLocalProfileForAutoRead)) {
+      return;
+    }
+    final rawAnswer = splitReasoning(_chat.assistantContent).answer;
+    final answer = GeneratedMediaService.stripDirectives(rawAnswer);
+    if (answer.trim().isEmpty) return;
+    final message = _assistantMessageForAnswer(rawAnswer);
+    final messageKey = _readAloudMessageKey(message, answer);
+    // Capture the terminal text while it still belongs to this turn, then
+    // dispatch outside ActiveChat's synchronous publication.
+    scheduleMicrotask(() {
+      if (_disposed ||
+          !mounted ||
+          !_ownsAutoReadChat ||
+          !_chat.isCurrentReplyTurn(boundary.epoch) ||
+          !identical(_voice, voice) ||
+          _voiceForThisSession ||
+          !_autoReadReplies ||
+          (captured.localOptIn && !voice.useLocalProfileForAutoRead)) {
+        return;
+      }
+      unawaited(
+        voice.startAutoRead(
+          messageKey: messageKey,
+          revision: _readAloudRevision(answer),
+          markdown: answer,
+          playbackRoute: captured.route,
+        ),
+      );
+    });
+  }
+
+  void _onAuditionReplyLifecycle() {
+    if (!mounted || _disposed || _editingMessagesSnapshot != null) return;
+    final boundary = _chat.replyLifecycle.value;
+    if (boundary == null) return;
+    if (boundary.event == ActiveChatEvent.started) {
+      final user = _chat.messages.where(isRealUserTurn).firstOrNull;
+      _auditionTurn = user == null ? null : (epoch: boundary.epoch, user: user);
+      return;
+    }
+    final turn = _auditionTurn;
+    _auditionTurn = null;
+    if (boundary.event != ActiveChatEvent.done ||
+        turn == null ||
+        turn.epoch != boundary.epoch ||
+        !_chat.isCurrentReplyTurn(boundary.epoch)) {
+      return;
+    }
+    final reply = _chat.completedAssistantReplyRow(boundary.epoch);
+    if (reply == null ||
+        !identical(
+          _chat.messages.where(isRealUserTurn).firstOrNull,
+          turn.user,
+        )) {
+      return;
+    }
+    final text = VoiceStudioAuditionScreen.boundedText(
+      GeneratedMediaService.stripDirectives(reply.text),
+    );
+    if (text.isEmpty) return;
+    _auditionReplyText[reply.row] = text;
+    _hasAuditionReply = true;
+    unawaited(_refreshAuditionVoice());
   }
 
   void _onChatEvent(ActiveChatEvent event) {
@@ -5624,29 +5980,6 @@ class _ChatScreenState extends State<ChatScreen>
         }
       case ActiveChatEvent.done:
         _scheduleComposerTurnTranscriptSettle();
-        // Auto-leer la respuesta si está activado y NO estamos en modo voz (ahí
-        // el bucle de voz ya se encarga de hablarla).
-        if (!_editingUserMessage &&
-            !_voiceForThisSession &&
-            _autoReadReplies &&
-            _chat.assistantContent.isNotEmpty &&
-            _pipelineState == ChatPipelineState.completed) {
-          // A-015 (spec 028): mismo filtrado que el botón altavoz — leer solo
-          // la respuesta final, nunca el razonamiento interno (`<think>`).
-          final rawAnswer = splitReasoning(_chat.assistantContent).answer;
-          final answer = GeneratedMediaService.stripDirectives(rawAnswer);
-          final message = _assistantMessageForAnswer(rawAnswer);
-          final voice = _voice;
-          if (voice != null && answer.trim().isNotEmpty) {
-            unawaited(
-              voice.startAutoRead(
-                messageKey: _readAloudMessageKey(message, answer),
-                revision: _readAloudRevision(answer),
-                markdown: answer,
-              ),
-            );
-          }
-        }
       case ActiveChatEvent.error:
         final rewindRestored = _chat.takeRewindRestoredOnError();
         final dashboardAuthRequired = _chat.takeRewindDashboardAuthRequired();
@@ -5886,12 +6219,16 @@ class _ChatScreenState extends State<ChatScreen>
   /// ambiente visual; la pantalla se limita a reconstruir su proyección.
   void _onVoiceState() {
     if (_disposed || !mounted) return;
+    if (_voiceForThisSession) _autoReadRoutes[_chat] = null;
     setState(() {});
   }
 
   /// Resuelve la aprobación pendiente del agente desde el chat
   /// (once|session|always|deny). Respeta solo-lectura y App Lock como en runs.
-  Future<void> _resolveChatApproval(String choice) async {
+  Future<void> _resolveChatApproval(
+    String choice,
+    Map<String, dynamic> approval,
+  ) async {
     if (_resolvingApproval) return;
     final app = context.findAncestorStateOfType<HermesAppState>();
     final policy = app?.approvalPolicy;
@@ -5913,20 +6250,21 @@ class _ChatScreenState extends State<ChatScreen>
         if (!verified) return;
       }
     }
-    if (!mounted) return;
-    final approval = _chat.pendingApproval;
+    if (!mounted || !identical(approval, _chat.pendingApproval)) return;
     setState(() => _resolvingApproval = true);
     try {
       await _chat.resolveApproval(choice);
       // "Permitir siempre" persiste una regla local para auto-aprobar en el
       // futuro (mismo comportamiento que RunsScreen; el Gateway no guarda reglas).
-      if (choice == 'always' && (policy?.allowAlways ?? true)) {
-        final command = (approval?['command'] ?? '').toString();
-        final patternKey = approval?['pattern_key']?.toString();
+      if (choice == 'always' &&
+          approval['prompt_id'] == null &&
+          (policy?.allowAlways ?? true)) {
+        final command = (approval['command'] ?? '').toString();
+        final patternKey = approval['pattern_key']?.toString();
         await policy?.saveRule(
           ApprovalRule(
             id: patternKey ?? command,
-            description: (approval?['description'] ?? command).toString(),
+            description: (approval['description'] ?? command).toString(),
             instanceId: widget.connection.id,
             scope: ApprovalScope.always,
             risk: assessCommandRisk(command.isEmpty ? null : command),
@@ -6098,6 +6436,10 @@ class _ChatScreenState extends State<ChatScreen>
     hermesRouteObserver.unsubscribe(this);
     // Al salir de la pantalla deja de ser la sesión visible (si lo era).
     _markChatVisible(false);
+    if (_chatBound) {
+      _chat.replyLifecycle.removeListener(_onAutoReadReplyLifecycle);
+      _chat.replyLifecycle.removeListener(_onAuditionReplyLifecycle);
+    }
     _chatSub?.cancel();
     _chatSub = null;
     _attachmentDelivery?.removeAttachmentListener(_attachmentListener);
@@ -6143,7 +6485,12 @@ class _ChatScreenState extends State<ChatScreen>
     _draftTimer?.cancel();
     _keyboardScrollTimer?.cancel();
     _streamingRevealTimer?.cancel();
-    if (!_composerSubmissionInFlight && _failedTurnDiscardInFlightId == null) {
+    // A cancelled local reservation cannot consume the composer draft.
+    // Flush it on exit even if the outbox has not returned from saving yet.
+    final cancelledAttachmentSave =
+        _attachmentEnqueueCancellation?.cancelled == true;
+    if ((!_composerSubmissionInFlight || cancelledAttachmentSave) &&
+        _failedTurnDiscardInFlightId == null) {
       final finalDraftSave = _saveDraftSnapshot(
         _textController.text,
         List<AttachmentDraft>.of(_pendingAttachments),
@@ -6173,6 +6520,8 @@ class _ChatScreenState extends State<ChatScreen>
     _activityPillExtent.dispose();
     _compaction.dispose();
     _sessionContextMetrics.dispose();
+    _readAloudVoicePreferences?.dispose();
+    _voiceService?.playbackProfileChoices.removeListener(_refreshAuditionVoice);
     super.dispose();
   }
 
@@ -6188,6 +6537,7 @@ class _ChatScreenState extends State<ChatScreen>
     }
     if (wasInForeground != _appInForeground && mounted && !_disposed) {
       setState(() {});
+      if (_appInForeground) unawaited(_refreshAuditionVoice());
     }
     _syncPassiveTranscriptRefresh(
       refreshNow:
@@ -7018,7 +7368,9 @@ class _ChatScreenState extends State<ChatScreen>
     // tap) must never both pass the guard above and submit twice.
     _composerSubmissionInFlight = true;
     try {
-      await _recentInterrupt.interruptBeforeSend(_chat.cancel);
+      if (!_chat.deliveryBlocksDispatch) {
+        await _recentInterrupt.interruptBeforeSend(_chat.cancel);
+      }
     } catch (_) {
       if (mounted) {
         setState(() => _composerSubmissionInFlight = false);
@@ -7047,6 +7399,7 @@ class _ChatScreenState extends State<ChatScreen>
       return await _sendMessageOnce(
         textOverride: initialText,
         queueOnly: queueOnly,
+        allowAttachmentEnqueueCancel: initialText == null,
       );
     } finally {
       if (mounted) {
@@ -7067,6 +7420,7 @@ class _ChatScreenState extends State<ChatScreen>
     String? textOverride,
     bool includeComposerAttachments = true,
     bool queueOnly = false,
+    bool allowAttachmentEnqueueCancel = false,
   }) async {
     await _profileReady;
     final outboxRecoveryAvailable = await _initialOutboxRead.future;
@@ -7087,6 +7441,7 @@ class _ChatScreenState extends State<ChatScreen>
     if (!skipSlashRouting &&
         rawComposerText.startsWith('/') &&
         shouldRouteSlashBeforeBusyAttachmentQueue(rawComposerText)) {
+      if (_chat.deliveryBlocksDispatch) return false;
       final invocation = parseSlashInvocation(rawComposerText);
       final local = parseSlashCommand(rawComposerText);
       if (local?.command.action == SlashAction.unavailable) {
@@ -7159,7 +7514,8 @@ class _ChatScreenState extends State<ChatScreen>
     // debe convertirlo en `prepared`, especialmente en transportes sin
     // idempotencia. Un texto editado sí continúa por la ruta normal con otro ID.
     final recoveredAmbiguous = _preparedTurn;
-    if (usesComposerState &&
+    if (!_chat.deliveryBlocksDispatch &&
+        usesComposerState &&
         recoveredAmbiguous != null &&
         recoveredAmbiguous.restoresComposer &&
         recoveredAmbiguous.state == PreparedTurnState.ambiguous &&
@@ -7201,8 +7557,20 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return true;
     }
+    final attachmentChat = _chat;
+    final attachmentRoute = attachments.isEmpty
+        ? null
+        : await attachmentChat.prepareAttachmentBatch(attachments);
+    if (attachments.isNotEmpty && attachmentRoute == null) {
+      if (mounted) _showAttachmentDeliveryUnavailable();
+      return false;
+    }
+    final sharedAttachments = attachmentRoute?.isShared == true;
     if (attachments.isNotEmpty &&
-        !await AttachmentUploader.validateBatch(attachments)) {
+        !await AttachmentUploader.validateBatch(
+          attachments,
+          forSharedGateway: sharedAttachments,
+        )) {
       if (mounted) {
         HermesNotice.of(context).showSnackBar(
           SnackBar(content: Text(str.chaAttachmentValidationFailed)),
@@ -7233,7 +7601,8 @@ class _ChatScreenState extends State<ChatScreen>
       // Valida y lee todos los textos antes de escribir nada en el servidor.
       // Si uno falla, el lote completo permanece en el composer para revisar.
       for (final attachment in attachments) {
-        if (!AttachmentUploader.isTextEmbeddable(attachment)) {
+        if (sharedAttachments ||
+            !AttachmentUploader.isTextEmbeddable(attachment)) {
           binaries.add(attachment);
           continue;
         }
@@ -7287,6 +7656,7 @@ class _ChatScreenState extends State<ChatScreen>
         final reference = await AttachmentUploader.persistForHistory(
           attachments[index],
           index: index,
+          forSharedGateway: sharedAttachments,
         );
         if (reference == null) {
           if (mounted) {
@@ -7320,9 +7690,7 @@ class _ChatScreenState extends State<ChatScreen>
         nativeBuf.write('\n$marker');
       }
       fullText = buf.toString().trimRight();
-      // En `/api/ws` los bytes viajan por image.attach_bytes/file.attach. El
-      // texto conserva únicamente la presentación visible; las referencias de
-      // archivo devueltas por Hermes se añaden justo antes de prompt.submit.
+      // Attachment references are added at dispatch, not persisted in the draft.
       desktopText = nativeBuf.toString().trimRight();
     } else {
       fullText = text;
@@ -7339,7 +7707,26 @@ class _ChatScreenState extends State<ChatScreen>
     // Every queued composer turn is written to the encrypted outbox before the
     // composer is cleared. This preserves FIFO across process death and keeps a
     // rejected head visible for explicit retry instead of dropping it.
-    if (_sending || waitsForExternalOwner) {
+    bool attachmentAttemptCurrent() =>
+        mounted &&
+        identical(attachmentChat, _chat) &&
+        attachmentRoute?.isCurrent == true &&
+        (!usesComposerState ||
+            _sameAttachmentDrafts(_pendingAttachments, attachments));
+    if (attachments.isNotEmpty && !attachmentAttemptCurrent()) {
+      if (mounted && attachmentRoute?.isCurrent == false) {
+        _showAttachmentDeliveryUnavailable();
+      }
+      return false;
+    }
+    final waitsForDelivery = _chat.deliveryBlocksDispatch;
+    if (queueOnly ||
+        _sending ||
+        waitsForExternalOwner ||
+        waitsForDelivery ||
+        _chat.hasSharedQueueBacklog ||
+        sharedAttachments ||
+        _chat.usesSharedQueueForComposer) {
       // Normal sends are next turns, never implicit steering: redirecting can
       // interrupt the live parent and its children. Steer stays a queue action.
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -7363,13 +7750,55 @@ class _ChatScreenState extends State<ChatScreen>
         restoresComposer: usesComposerState,
         queued: true,
       );
+      final store = await _outboxStore();
+      if (attachments.isNotEmpty && !attachmentAttemptCurrent()) {
+        if (mounted && attachmentRoute?.isCurrent == false) {
+          _showAttachmentDeliveryUnavailable();
+        }
+        return false;
+      }
       final delivery = ActiveTurnDelivery(
         prepared: prepared,
-        store: await _outboxStore(),
+        store: store,
+        attachmentRoute: attachmentRoute,
       );
-      if (!await _chat.enqueuePreparedTurn(delivery)) {
+      final cancellation = sharedAttachments && allowAttachmentEnqueueCancel
+          ? SharedAttachmentEnqueueCancellation()
+          : null;
+      if (cancellation != null) {
+        setState(() => _attachmentEnqueueCancellation = cancellation);
+      }
+      final bool enqueued;
+      try {
+        enqueued = await attachmentChat.enqueuePreparedTurn(
+          delivery,
+          attachmentCancellation: cancellation,
+        );
+      } finally {
+        if (cancellation != null && mounted) {
+          setState(() => _attachmentEnqueueCancellation = null);
+        }
+      }
+      if (cancellation?.cancelled == true) {
+        if (mounted && identical(attachmentChat, _chat)) _scheduleDraftSave();
+        return false;
+      }
+      if (!enqueued) {
+        if (attachmentRoute?.isCurrent == false) {
+          if (mounted && identical(attachmentChat, _chat)) {
+            _showAttachmentDeliveryUnavailable();
+            if (usesComposerState) _scheduleDraftSave();
+          }
+          return false;
+        }
         if (usesComposerState) await _saveDraftSnapshot(text, attachments);
-        _showOutboxUnavailable();
+        if (mounted &&
+            attachments.isNotEmpty &&
+            (sharedAttachments || _chat.sharedAttachmentsUnsupported)) {
+          _showAttachmentDeliveryUnavailable();
+        } else {
+          _showOutboxUnavailable();
+        }
         return false;
       }
       if (usesComposerState &&
@@ -7387,16 +7816,12 @@ class _ChatScreenState extends State<ChatScreen>
       } else {
         _scheduleDraftSave();
       }
-      if (mounted) {
-        HermesNotice.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(str.chaSteerQueued)));
-      }
       return true;
     }
 
     final unresolvedHiddenTurn = _preparedTurn;
     if (unresolvedHiddenTurn != null &&
+        !unresolvedHiddenTurn.isUnsettledSharedDelivery &&
         !unresolvedHiddenTurn.restoresComposer &&
         unresolvedHiddenTurn.state != PreparedTurnState.terminal) {
       _showHiddenRecoveredTurn(unresolvedHiddenTurn);
@@ -7416,7 +7841,12 @@ class _ChatScreenState extends State<ChatScreen>
     // todo, antes de tocar el transporte. Un retry manual del mismo composer
     // reutiliza el ID; servidores heredados no reciben este campo todavía.
     final now = DateTime.now().millisecondsSinceEpoch;
-    final existing = _preparedTurn;
+    final previous = _preparedTurn;
+    final existing =
+        previous?.transport == PreparedTurnTransport.sharedDesktop &&
+            previous?.state != PreparedTurnState.failedBeforeAcceptance
+        ? null
+        : previous;
     final profile = _effectiveSessionProfile;
     final sameRecoveredBatch =
         existing?.matchesBatch(
@@ -7496,7 +7926,30 @@ class _ChatScreenState extends State<ChatScreen>
     // ActiveChat inserta los mensajes optimistas, acumula tokens/trace, refresca
     // al terminar y notifica si la app está en 2º plano. La UI reacciona vía
     // _onChatEvent. Registramos la sesión como activa para el indicador de lista.
-    final delivery = ActiveTurnDelivery(prepared: prepared, store: outbox);
+    final delivery = ActiveTurnDelivery(
+      prepared: prepared,
+      store: outbox,
+      attachmentRoute: attachmentRoute,
+    );
+    final linksDraft = textOverride == null && _chat.mayUseSharedDashboard;
+    if (linksDraft) {
+      _draftTimer?.cancel();
+      if (!await _saveDraftSnapshot(
+        text,
+        attachments,
+        preparedTurnClientTurnId: prepared.clientTurnId,
+        isDeliveryLinked: true,
+      )) {
+        _showOutboxUnavailable();
+        return false;
+      }
+      if (!mounted ||
+          _textController.text != composerTextAtSubmit ||
+          !_sameAttachmentDrafts(_pendingAttachments, attachments)) {
+        if (mounted) _scheduleDraftSave();
+        return false;
+      }
+    }
     _observeAttachmentDelivery(delivery);
     final acceptedFuture = _chat.send(
       fullText: prepared.fullText,
@@ -7541,6 +7994,11 @@ class _ChatScreenState extends State<ChatScreen>
       FocusManager.instance.primaryFocus?.unfocus();
     }
     final accepted = await acceptedFuture;
+    if (!accepted && delivery.current.isUnsettledSharedDelivery) {
+      _preparedTurn = null;
+      if (linksDraft) _hiddenLinkedDraftId = prepared.clientTurnId;
+      return false;
+    }
     if (!accepted) {
       // El transporte no confirmó el turno. Texto y lote permanecen tanto en
       // pantalla como en el borrador persistente; reintentar no pierde imágenes.
@@ -7584,7 +8042,8 @@ class _ChatScreenState extends State<ChatScreen>
     final acceptedTurn = delivery.current;
     _preparedTurn = acceptedTurn;
     _composerPreparedTurnClientTurnId = null;
-    if (delivery.persistenceFailed) {
+    if (delivery.persistenceFailed &&
+        acceptedTurn.transport != PreparedTurnTransport.sharedDesktop) {
       // El servidor ya confirmó el prompt; no se vuelve a habilitar como si no
       // se hubiera enviado. Intentamos retirar cualquier marca obsoleta.
       try {
@@ -7618,7 +8077,14 @@ class _ChatScreenState extends State<ChatScreen>
       // pantalla y el usuario ya no necesita editar el lote aceptado.
       FocusManager.instance.primaryFocus?.unfocus();
     }
-    if (canReleaseSubmittedDraft) {
+    if (linksDraft &&
+        acceptedTurn.transport == PreparedTurnTransport.sharedDesktop) {
+      if (delivery.hasDurableSharedAcceptance) {
+        await _clearConfirmedLinkedDraft(prepared.clientTurnId);
+      } else {
+        _hiddenLinkedDraftId = prepared.clientTurnId;
+      }
+    } else if (canReleaseSubmittedDraft) {
       await _clearDraft();
     } else {
       // El usuario empezó un turno nuevo mientras esperaba el ACK. Ese draft
@@ -7631,6 +8097,19 @@ class _ChatScreenState extends State<ChatScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
     }
     return true;
+  }
+
+  void _showAttachmentDeliveryUnavailable() {
+    HermesNotice.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _chat.sharedAttachmentsUnsupported
+              ? 'Shared Gateway attachment staging is unavailable. Your draft is unchanged.'
+              : 'Attachment support could not be verified. Your draft is unchanged.',
+        ),
+      ),
+      kind: HermesNoticeKind.warning,
+    );
   }
 
   Future<void> _persistAutoTitleIfNeeded(String prompt) async {
@@ -7647,6 +8126,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   Future<void> _cancelStream() async {
     if (!_chat.gatewayConnected) return;
+    _autoReadRoutes[_chat] = null;
     _recentInterrupt.markInterrupted();
     var cancelled = false;
     try {
@@ -7693,6 +8173,10 @@ class _ChatScreenState extends State<ChatScreen>
     // The error bubble remembers its own prompt; after a relaunch the screen's
     // last prompt can be empty while the bubble is still on screen.
     final prompt = _lastPrompt.isNotEmpty ? _lastPrompt : (bubblePrompt ?? '');
+    if (_chat.deliveryBlocksDispatch) {
+      await _chat.reconcileAfterResume();
+      return;
+    }
     if (_chat.awaitingDurableTurnRecovery) {
       final reconciled = await _chat.reconcileAfterResume();
       if (reconciled || !mounted || _chat.state != ChatPipelineState.failed) {
@@ -9075,6 +9559,38 @@ class _ChatScreenState extends State<ChatScreen>
         state != DesktopGatewayCapabilityState.invalid;
   }
 
+  void _openActivityHistory() {
+    final chat = _chat;
+    final session = widget.session;
+    final scope = chat.activityHistoryScope(session);
+    final connection = widget.connection;
+    final revision = context
+        .findAncestorStateOfType<HermesAppState>()
+        ?.connManager
+        .connectionRevisionFor(connection.id);
+    final openedRevision = revision?.value;
+    bool current() =>
+        mounted &&
+        identical(chat, _chat) &&
+        identical(connection, widget.connection) &&
+        revision?.value == openedRevision &&
+        session.id == widget.session.id &&
+        session.profile == widget.session.profile &&
+        scope == chat.activityHistoryScope(widget.session);
+    late final MaterialPageRoute<void> route;
+    bool open() => current() && route.isActive;
+    final readPage = chat.activityHistoryReader(session, open);
+    route = MaterialPageRoute<void>(
+      builder: (_) => SessionActivityHistoryView(
+        readPage: readPage,
+        isCurrentScope: open,
+        scopeChanges: chat.changes,
+        connectionRevision: revision,
+      ),
+    );
+    unawaited(Navigator.of(context).push(route));
+  }
+
   Future<void> _showChatControlSheet() async {
     final strings = Strings.of(context);
     final policy = context
@@ -9084,7 +9600,7 @@ class _ChatScreenState extends State<ChatScreen>
         widget.connection.readOnly ||
         policy?.effectiveMode(widget.session.id) == ApprovalMode.readOnly;
 
-    final action = await showHermesFloatingSurface<_ChatControlAction>(
+    final action = await showHermesSurface<_ChatControlAction>(
       context: context,
       surfaceKey: const ValueKey('chat-control-dialog'),
       maxWidth: 480,
@@ -9121,6 +9637,7 @@ class _ChatScreenState extends State<ChatScreen>
           onPermissions: () => select(_ChatControlAction.permissions),
           onRefresh: () => select(_ChatControlAction.refresh),
           onArtifacts: () => select(_ChatControlAction.artifacts),
+          onActivityHistory: () => select(_ChatControlAction.activityHistory),
           onDetails: () => select(_ChatControlAction.details),
           onCron: () => select(_ChatControlAction.cron),
           onRecovery:
@@ -9148,6 +9665,8 @@ class _ChatScreenState extends State<ChatScreen>
         unawaited(_fetchMessages());
       case _ChatControlAction.artifacts:
         unawaited(_showSessionArtifacts());
+      case _ChatControlAction.activityHistory:
+        _openActivityHistory();
       case _ChatControlAction.details:
         _showSessionDetails();
       case _ChatControlAction.cron:
@@ -9694,8 +10213,11 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   /// Cabecera de la ThinkingTraceCard mientras aún no hay herramientas.
-  String _traceHeadline() {
+  String _traceHeadline(ChatTransportStatus transport) {
     final s = Strings.of(context);
+    if (!transport.isConnected && _chat.dashboardAuthRequired) {
+      return s.chaBackgroundActivityStale;
+    }
     final activityHeadline = switch (_pipelineState) {
       ChatPipelineState.connecting => s.chaPipelineConnecting,
       ChatPipelineState.executing => s.chaPipelineExecuting,
@@ -9703,7 +10225,7 @@ class _ChatScreenState extends State<ChatScreen>
       _ => s.chaPipelineThinking,
     };
     return chatActivityHeadlineForTransport(
-      status: _chat.transportStatus,
+      status: transport,
       authRequired: _chat.dashboardAuthRequired,
       activityHeadline: activityHeadline,
       reconnectingHeadline: s.chaConnectionLostReconnecting,
@@ -9746,11 +10268,17 @@ class _ChatScreenState extends State<ChatScreen>
     return digests;
   }
 
-  Future<AttachmentDraft?> _materializeAttachment(AttachmentDraft attachment) {
+  Future<AttachmentDraft?> _materializeAttachment(
+    AttachmentDraft attachment, {
+    bool asRegularFile = false,
+  }) {
     final materializer = widget.attachmentMaterializer;
     return materializer != null
         ? materializer(attachment)
-        : AttachmentUploader.materializeForDraft(attachment);
+        : AttachmentUploader.materializeForDraft(
+            attachment,
+            asRegularFile: asRegularFile,
+          );
   }
 
   Future<bool> _deletePrivateAttachmentCopy(AttachmentDraft attachment) {
@@ -10055,13 +10583,22 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
     _documentPickerOpen = true;
+    final pickerChat = _chat;
     final drafts = <AttachmentDraft>[];
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.any,
         allowMultiple: true,
       );
-      if (result == null || result.files.isEmpty || !mounted) return;
+      if (result == null ||
+          result.files.isEmpty ||
+          !mounted ||
+          !identical(pickerChat, _chat)) {
+        return;
+      }
+      final legacyRules = await pickerChat
+          .shouldApplyLegacyDocumentPickerRules();
+      if (!mounted || !identical(pickerChat, _chat)) return;
       final knownDigests = await _knownAttachmentDigests();
       var batchBytes = _pendingAttachments.fold<int>(
         0,
@@ -10071,7 +10608,8 @@ class _ChatScreenState extends State<ChatScreen>
       var rejectedForBatchLimit = false;
       var rejectedForPersistence = false;
       for (final file in result.files) {
-        if (!AttachmentUploader.isAllowedDocumentName(file.name)) {
+        if (legacyRules &&
+            !AttachmentUploader.isAllowedDocumentName(file.name)) {
           rejectedForPersistence = true;
           continue;
         }
@@ -10091,9 +10629,8 @@ class _ChatScreenState extends State<ChatScreen>
           sizeBytes: sizeBytes,
           localPath: path,
         );
-        // A-011 (spec 028): validar al seleccionar según el destino real
-        // (256 KB si se incrusta como texto, 8 MB si se sube al agente).
-        final limit = AttachmentUploader.isTextEmbeddable(selected)
+        final limit =
+            legacyRules && AttachmentUploader.isTextEmbeddable(selected)
             ? AttachmentUploader.maxTextBytes
             : AttachmentUploader.maxBytes;
         switch (pendingAttachmentLimitViolation(
@@ -10119,7 +10656,10 @@ class _ChatScreenState extends State<ChatScreen>
           continue;
         }
         if (knownDigests.contains(digest)) continue;
-        final persisted = await _materializeAttachment(selected);
+        final persisted = await _materializeAttachment(
+          selected,
+          asRegularFile: !legacyRules,
+        );
         if (persisted == null) {
           rejectedForPersistence = true;
           continue;
@@ -10128,7 +10668,7 @@ class _ChatScreenState extends State<ChatScreen>
         knownDigests.add(digest);
         batchBytes += persisted.sizeBytes;
       }
-      if (!mounted) {
+      if (!mounted || !identical(pickerChat, _chat)) {
         await _deleteUncommittedAttachmentCopies(drafts);
         return;
       }
@@ -10172,7 +10712,7 @@ class _ChatScreenState extends State<ChatScreen>
       }
     } catch (error) {
       await _deleteUncommittedAttachmentCopies(drafts);
-      if (!mounted) return;
+      if (!mounted || !identical(pickerChat, _chat)) return;
       debugPrint('[attachment] document picker failed (${error.runtimeType})');
       HermesNotice.of(context).showSnackBar(
         SnackBar(content: Text(Strings.of(context).chaFilesError)),
@@ -10284,15 +10824,7 @@ class _ChatScreenState extends State<ChatScreen>
                   ),
                 ),
           title: botSurface
-              ? _BotChatAppBarTitle(
-                  key: const ValueKey('bot-chat-header'),
-                  profile: widget.missionBotProfile,
-                  fallbackName: Session.profileOwner(widget.session.profile),
-                  activity: _chatBound && !_turnActivityPillRevealed
-                      ? _chat.activityKind
-                      : null,
-                  avatarCache: widget.missionAvatarCache,
-                )
+              ? _buildBotChatAppBarTitle()
               : Semantics(
                   button: !showVoiceSurface,
                   label: str.chaModelSheetTitle,
@@ -10474,6 +11006,7 @@ class _ChatScreenState extends State<ChatScreen>
                               final authOccurrence =
                                   chat.dashboardAuthOccurrence;
                               return ChatConnectionRecoveryRow(
+                                showStatusRow: false,
                                 status: status,
                                 activeTurn: _chat.isStreaming,
                                 authRequired: _chat.dashboardAuthRequired,
@@ -10638,15 +11171,7 @@ class _ChatScreenState extends State<ChatScreen>
                                         child: Column(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
-                                            ActivityTaskLingerHost(
-                                              key: const ValueKey(
-                                                'chat-activity-pill',
-                                              ),
-                                              snapshot:
-                                                  _buildActivitySnapshot(),
-                                              actions: _buildActivityActions(),
-                                              suspended: _slashPaletteVisible,
-                                            ),
+                                            _buildActivityPill(),
                                             KeyedSubtree(
                                               key: const ValueKey(
                                                 'chat-session-activity',
@@ -10818,11 +11343,12 @@ class _ChatScreenState extends State<ChatScreen>
                                       : _buildRuntimeOwnershipCompactIndicator(),
                                 // Aprobación inline: aparece justo encima del composer cuando el
                                 // agente pide permiso (motor /v1/runs).
-                                if (_chat.pendingApproval != null)
+                                if (_chat.pendingApproval case final approval?)
                                   ChatApprovalCard(
-                                    approval: _chat.pendingApproval!,
+                                    approval: approval,
                                     busy: _resolvingApproval,
-                                    onChoice: _resolveChatApproval,
+                                    onChoice: (choice) =>
+                                        _resolveChatApproval(choice, approval),
                                     companion: context
                                         .findAncestorStateOfType<
                                           HermesAppState
@@ -12268,6 +12794,127 @@ class _ChatScreenState extends State<ChatScreen>
 
   String _readAloudRevision(String answer) => _stableChatReadAloudHash(answer);
 
+  Widget? _replyPlaybackSpeedControl() {
+    final voice = _voice;
+    if (voice == null) return null;
+    return ReplyPlaybackSpeedControl(
+      speed: voice.replyPlaybackSpeed,
+      onChanged: voice.setReplyPlaybackSpeed,
+      onCoveringPageChanged: _onReadAloudPickerCoverChanged,
+    );
+  }
+
+  void _onReadAloudPickerCoverChanged(bool covered) {
+    if (!mounted || _disposed) return;
+    if (covered) {
+      didPushNext();
+    } else {
+      didPopNext();
+    }
+  }
+
+  List<Widget> _readAloudPreferences() => [
+    ?_replyPlaybackSpeedControl(),
+    if (_readAloudVoicePreferences case final preferences?)
+      Flexible(
+        child: ChatReadAloudVoiceControl(
+          preferences: preferences,
+          buildVoiceLibrary: (_) => LocalVoiceProfilesScreen(
+            studio: preferences.studio,
+            cloneController: _voice?.localVoiceClone,
+            replyVoice: _voice,
+          ),
+          onCoveringPageChanged: _onReadAloudPickerCoverChanged,
+        ),
+      ),
+  ];
+
+  String? _selectedAuditionVoice(VoiceService voice) =>
+      voice.defaultPlaybackProfileId(PlaybackProfileRoute.manualReadAloud) ??
+      voice.localVoiceProfiles.activeProfileId;
+
+  Future<void> _refreshAuditionVoice() async {
+    final epoch = ++_auditionVoiceEpoch;
+    final voice = _voice;
+    if (voice == null || !_hasAuditionReply || _disposed) return;
+    final id = _selectedAuditionVoice(voice);
+    bool current() =>
+        mounted &&
+        !_disposed &&
+        epoch == _auditionVoiceEpoch &&
+        identical(voice, _voice) &&
+        _selectedAuditionVoice(voice) == id;
+
+    String? available;
+    try {
+      final studio =
+          widget.auditionStudioForTesting ?? voice.localVoiceProfiles;
+      if (id != null &&
+          id.isNotEmpty &&
+          await studio.modelInstalled() &&
+          current()) {
+        final profiles = await studio.listProfiles();
+        if (current() && profiles.any((profile) => profile.id == id)) {
+          await studio.loadReference(id);
+          available = id;
+        }
+      }
+    } catch (_) {
+      // A missing or unreadable local voice does not qualify for audition.
+    }
+    if (current() && _auditionVoiceId != available) {
+      setState(() => _auditionVoiceId = available);
+    }
+  }
+
+  VoidCallback? _previewReplyAction(Map<String, dynamic> item) {
+    final text = _auditionReplyText[item];
+    final voice = _voice;
+    final id = _auditionVoiceId;
+    if (text == null ||
+        voice == null ||
+        id == null ||
+        _showingSavedPreview ||
+        _selectedAuditionVoice(voice) != id) {
+      return null;
+    }
+    return () {
+      if (!mounted ||
+          _disposed ||
+          !_appInForeground ||
+          !_chatRouteVisible ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !identical(voice, _voice) ||
+          _auditionReplyText[item] != text ||
+          _auditionVoiceId != id ||
+          _selectedAuditionVoice(voice) != id ||
+          !_chat.messages.any((row) => identical(row, item))) {
+        return;
+      }
+      final studio =
+          widget.auditionStudioForTesting ?? voice.localVoiceProfiles;
+      unawaited(
+        Navigator.of(context).push(
+          VoiceStudioAuditionScreen.route(
+            studio: studio,
+            initialText: text,
+            saved: () async {
+              final profiles = await studio.listProfiles();
+              final profile = profiles.firstWhere(
+                (profile) => profile.id == id,
+              );
+              return VoiceAuditionSample(
+                reference: await studio.loadReference(id),
+                transcript: profile.transcript,
+                tuning: profile.tuning,
+              );
+            },
+          ),
+        ),
+      );
+    };
+  }
+
   /// Alterna la sesión de lectura de una burbuja concreta. El servicio decide
   /// si el gesto pausa/reanuda o detiene/reinicia según la preferencia.
   Future<void> _toggleReadAloud(
@@ -12421,6 +13068,7 @@ class _ChatScreenState extends State<ChatScreen>
       _showOutboxUnavailable();
       return;
     }
+    if (_chat.cannotSendUnsavedVoice) return;
     final perf = Stopwatch()..start();
     debugPrint('[VOICE-PERF] voice.button.tap');
     if (widget.connection.readOnly) {
@@ -12628,6 +13276,7 @@ class _ChatScreenState extends State<ChatScreen>
           close: strings.chaVoiceExitTooltip,
         ),
         micLevel: phase == VoicePhase.listening ? _voice?.micLevel : null,
+        playbackSpeedControl: _replyPlaybackSpeedControl(),
         onFinishListening: phase == VoicePhase.listening && vc.whisper
             ? vc.finishListening
             : null,
@@ -13048,68 +13697,105 @@ class _ChatScreenState extends State<ChatScreen>
   Widget _buildQueueStrip(HermesThemeColors colors) {
     final queuedEntries = _chat.queuedEntries;
     final queuedCount = queuedEntries.length;
-    if (queuedCount == 0) return const SizedBox.shrink();
+    final deliveryUnconfirmed = _chat.showSharedDeliveryUnconfirmed;
+    if (queuedCount == 0 && !deliveryUnconfirmed) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(18, 2, 18, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Semantics(
-            button: true,
-            expanded: _queueExpanded,
-            child: InkWell(
-              key: const ValueKey('chat-queue-toggle'),
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => setState(() => _queueExpanded = !_queueExpanded),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.schedule_rounded,
-                      size: 14,
-                      color: colors.textSecondary,
+          if (deliveryUnconfirmed)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      !_chat.canCheckUnconfirmedSharedDelivery
+                          ? 'Couldn’t confirm Hermes received the message'
+                          : _chat.sharedStatusCheckInconclusive
+                          ? 'Couldn’t confirm the run ended'
+                          : 'Waiting for Hermes to confirm the run ended',
+                      style: TextStyle(color: colors.textSecondary),
                     ),
-                    const SizedBox(width: 7),
-                    Text(
-                      _chat.queueParked
-                          ? Strings.of(
-                              context,
-                            ).chaQueuedPausedCount(queuedCount)
-                          : Strings.of(context).chaQueuedCount(queuedCount),
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.8,
+                  ),
+                  if (!_chat.conflictReadOnly &&
+                      _chat.canCheckUnconfirmedSharedDelivery)
+                    TextButton(
+                      onPressed: _chat.checkingUnconfirmedSharedDelivery
+                          ? null
+                          : _chat.checkUnconfirmedSharedDelivery,
+                      child: Text(
+                        _chat.checkingUnconfirmedSharedDelivery
+                            ? 'Checking status…'
+                            : 'Check status',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          if (queuedCount != 0)
+            Semantics(
+              button: true,
+              expanded: _queueExpanded,
+              child: InkWell(
+                key: const ValueKey('chat-queue-toggle'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => setState(() => _queueExpanded = !_queueExpanded),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.schedule_rounded,
+                        size: 14,
                         color: colors.textSecondary,
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
+                      const SizedBox(width: 7),
+                      Text(
                         _chat.queueParked
-                            ? Strings.of(context).chaQueueParkedNote
-                            : Strings.of(context).chaQueuedNote,
-                        overflow: TextOverflow.ellipsis,
+                            ? Strings.of(
+                                context,
+                              ).chaQueuedPausedCount(queuedCount)
+                            : Strings.of(context).chaQueuedCount(queuedCount),
                         style: TextStyle(
-                          fontSize: 10,
-                          color: colors.textDisabled,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.8,
+                          color: colors.textSecondary,
                         ),
                       ),
-                    ),
-                    Icon(
-                      _queueExpanded
-                          ? Icons.expand_less_rounded
-                          : Icons.expand_more_rounded,
-                      size: 20,
-                      color: colors.textSecondary,
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          (_chat.deliveryBlocksDispatch ||
+                                  _chat.hasSharedQueueBacklog)
+                              ? 'Queued on this device'
+                              : _chat.queueParked
+                              ? Strings.of(context).chaQueueParkedNote
+                              : Strings.of(context).chaQueuedNote,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: colors.textDisabled,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        _queueExpanded
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 20,
+                        color: colors.textSecondary,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
           if (_chat.queueParked)
             Align(
               alignment: Alignment.centerRight,
@@ -13135,12 +13821,14 @@ class _ChatScreenState extends State<ChatScreen>
                     .toList(growable: false),
                 busy: _chat.isStreaming,
                 transportCanSteer: _chat.canSteerLiveTurn,
+                waitingForPreviousRun: _chat.deliveryBlocksDispatch,
                 editingId: _editingQueuedEntryId,
                 onEdit: () => unawaited(_editQueuedEntry(queuedEntries[i])),
                 onSteer: () =>
                     unawaited(_steerQueuedEntry(queuedEntries[i].id)),
-                onSendNow: () =>
-                    unawaited(_chat.sendQueuedNow(queuedEntries[i].id)),
+                onSendNow: _chat.canSendQueuedNow(queuedEntries[i])
+                    ? () => unawaited(_chat.sendQueuedNow(queuedEntries[i].id))
+                    : null,
                 onDelete: () => unawaited(
                   _chat.cancelQueuedByIdentity(queuedEntries[i].id),
                 ),
@@ -13179,6 +13867,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   Widget? _composerVoiceModeAction(HermesThemeColors colors, bool showStop) {
     if (!(kVoiceRuntimeEnabled &&
+        !_chat.cannotSendUnsavedVoice &&
         _allowsDedicatedVoiceLaunch &&
         _nothingToSend &&
         !showStop &&
@@ -13392,6 +14081,7 @@ class _ChatScreenState extends State<ChatScreen>
                 profile: _effectiveSessionProfile,
               ));
     final showStop = _chat.canStopSessionWork && _nothingToSend;
+    final attachmentCancellation = _attachmentEnqueueCancellation;
     // Composer premium compartido (ConsoleComposer): contenedor con borde
     // sutil, campo sin marco y fila de acciones con send cuadrado.
     return ConsoleComposer(
@@ -13429,6 +14119,9 @@ class _ChatScreenState extends State<ChatScreen>
           (!_compressingSession || _compressionDraftFocusRetained),
       voiceModeAction: _composerVoiceModeAction(colors, showStop),
       showStop: showStop,
+      onCancelAttachmentSend: attachmentCancellation?.canCancel == true
+          ? () => setState(attachmentCancellation!.cancel)
+          : null,
       // Sin lanzadera mientras compacta: la barra de compactación sobre el
       // compositor es la única señal viva.
       busy:
@@ -14091,6 +14784,11 @@ class _ChatScreenState extends State<ChatScreen>
 
     // Error bubble with retry
     if (role == 'assistant_error') {
+      // The composer projects current delivery status from the outbox, not
+      // from cached error rows that may outlive the original recovery.
+      if (ActiveChat.isSharedDeliveryWarning(msg)) {
+        return const SizedBox.shrink();
+      }
       final prompt = (msg['_prompt'] as String?) ?? _lastPrompt;
       return _ErrorBubble(
         error: activeChatStoredErrorUiMessage(content),
@@ -14195,6 +14893,7 @@ class _ChatScreenState extends State<ChatScreen>
         : null;
     final suggestionsEnabled =
         role == 'assistant' &&
+        msg['_receiptOnly'] != true &&
         canOfferAssistantSuggestions(
           isLatestAssistant: _isLatestAssistant(msg),
           isTerminal: !isStreaming && !isCancelled,
@@ -14260,7 +14959,7 @@ class _ChatScreenState extends State<ChatScreen>
       content: displayContent,
       isUser: role == 'user',
       assistantRole: role == 'assistant' && !isStreaming && !isPipeline,
-      savedPreview: _showingSavedPreview,
+      savedPreview: _showingSavedPreview || msg['_receiptOnly'] == true,
       verbose: _devDiagnostics,
       metadata: metadataMsg,
       linkCache: _linkCache,
@@ -14272,8 +14971,15 @@ class _ChatScreenState extends State<ChatScreen>
           // Lee la respuesta final, nunca el razonamiento interno (`<think>`).
           ? () => _toggleReadAloud(msg, spokenAnswer)
           : null,
+      onPreviewReply:
+          role == 'assistant' && !isStreaming && !isPipeline && !isCancelled
+          ? _previewReplyAction(msg)
+          : null,
       readAloud: _voice?.readAloud,
       readAloudMessageKey: readAloudMessageKey,
+      readAloudPreferences: readAloudMessageKey == null
+          ? const []
+          : _readAloudPreferences(),
       readAloudStopBehavior:
           _voice?.settings.readAloudStopBehavior ??
           ReadAloudStopBehavior.pauseAndResume,
@@ -14370,6 +15076,9 @@ class _ChatScreenState extends State<ChatScreen>
       linkCache: _linkCache,
       fetchLinkPreview: _fetchLinkPreview,
       firstUrl: _firstUrl,
+      onPreviewReply: frame.isStreaming
+          ? null
+          : _previewReplyAction(frame.metadata),
       readAloud: _voice?.readAloud,
       readAloudStopBehavior:
           _voice?.settings.readAloudStopBehavior ??
@@ -15398,6 +16107,7 @@ class _ErrorBubble extends StatefulWidget {
     required this.error,
     required this.prompt,
     required this.onRetry,
+
     this.onRestartGateway,
     this.onNewSession,
   });
@@ -15772,8 +16482,10 @@ class _MessageBubble extends StatelessWidget {
   final String? Function(String text) firstUrl;
 
   final VoidCallback? onSpeak;
+  final VoidCallback? onPreviewReply;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
+  final List<Widget> readAloudPreferences;
   final ReadAloudStopBehavior readAloudStopBehavior;
   final String agentName;
   final bool isStreaming;
@@ -15795,6 +16507,7 @@ class _MessageBubble extends StatelessWidget {
   final ChatPerformanceProbe? performanceProbe;
 
   const _MessageBubble({
+    this.readAloudPreferences = const [],
     required this.content,
     required this.isUser,
     this.assistantRole = false,
@@ -15805,6 +16518,7 @@ class _MessageBubble extends StatelessWidget {
     this.verbose = false,
     this.metadata = const {},
     this.onSpeak,
+    this.onPreviewReply,
     this.readAloud,
     this.readAloudMessageKey,
     this.readAloudStopBehavior = ReadAloudStopBehavior.pauseAndResume,
@@ -15854,8 +16568,10 @@ class _MessageBubble extends StatelessWidget {
             fetchLinkPreview: fetchLinkPreview,
             firstUrl: firstUrl,
             onSpeak: onSpeak,
+            onPreviewReply: onPreviewReply,
             readAloud: readAloud,
             readAloudMessageKey: readAloudMessageKey,
+            readAloudPreferences: readAloudPreferences,
             readAloudStopBehavior: readAloudStopBehavior,
             agentName: agentName,
             isStreaming: isStreaming,
@@ -16909,8 +17625,10 @@ class _AssistantMessage extends StatelessWidget {
   final Future<void> Function(String url) fetchLinkPreview;
   final String? Function(String text) firstUrl;
   final VoidCallback? onSpeak;
+  final VoidCallback? onPreviewReply;
   final ValueListenable<ReadAloudSnapshot>? readAloud;
   final String? readAloudMessageKey;
+  final List<Widget> readAloudPreferences;
   final ReadAloudStopBehavior readAloudStopBehavior;
   final String agentName;
   final bool isStreaming;
@@ -16925,6 +17643,7 @@ class _AssistantMessage extends StatelessWidget {
   final ChatPerformanceProbe? performanceProbe;
 
   const _AssistantMessage({
+    this.readAloudPreferences = const [],
     required this.content,
     this.savedPreview = false,
     required this.linkCache,
@@ -16933,6 +17652,7 @@ class _AssistantMessage extends StatelessWidget {
     this.verbose = false,
     this.metadata = const {},
     this.onSpeak,
+    this.onPreviewReply,
     this.readAloud,
     this.readAloudMessageKey,
     this.readAloudStopBehavior = ReadAloudStopBehavior.pauseAndResume,
@@ -17050,7 +17770,8 @@ class _AssistantMessage extends StatelessWidget {
 
     // Un bloque de Markdown de la respuesta, con la presentación de siempre.
     // El [data] ya viene normalizado por [buildAssistantAnswerBlocks].
-    Widget markdownWidget(String data) => ChatMarkdownBlock(data: data);
+    Widget markdownWidget(String data) =>
+        ChatMarkdownBlock(data: data, isStreaming: isStreaming);
 
     /// Reparte un segmento vivo en prefijo estable cacheable + cola mutable.
     /// Solo la cola se reconstruye en cada frame; el prefijo conserva el mismo
@@ -17096,7 +17817,14 @@ class _AssistantMessage extends StatelessWidget {
         // Saved previews are device-only display state. They must never route
         // a retained MEDIA: directive or attachment metadata into a canonical
         // renderer that can authenticate or fetch a managed server file.
-        final text = GeneratedMediaService.stripDirectives(answer);
+        final plain = GeneratedMediaService.stripDirectives(answer);
+        final text = hasWebCitationMarker(plain, allowPartial: true)
+            ? markdownToClipboardText(
+                plain,
+                includeLinkUrls: true,
+                allowPartialWebCitations: true,
+              )
+            : plain;
         if (text.trim().isNotEmpty) {
           yield Text(
             text.trim(),
@@ -17221,21 +17949,19 @@ class _AssistantMessage extends StatelessWidget {
     // La copia completa vive en la cabecera y la selección parcial en la región
     // exterior. El Markdown permanece como texto normal: ningún párrafo crea un
     // EditableText que pueda mover el scroll al mostrar sus tiradores.
-    List<Widget> headerActions() => [
-      if (onSpeak != null && readAloudMessageKey != null) ...[
-        const SizedBox(width: 6),
-        ReadAloudButton(
-          messageKey: readAloudMessageKey!,
-          state: readAloud,
-          stopBehavior: readAloudStopBehavior,
-          onPressed: onSpeak,
-        ),
-      ],
+    final headerActions = [
       ChatCopyMessageButton(
         text: () => markdownToClipboardText(
           GeneratedMediaService.stripDirectives(answer),
+          includeLinkUrls: true,
         ),
       ),
+      if (onPreviewReply != null)
+        ChatMessageActionButton(
+          icon: Icons.hearing_rounded,
+          label: 'Preview this reply',
+          onPressed: onPreviewReply,
+        ),
       if (onRegenerate != null)
         ChatMessageActionButton(
           icon: Icons.refresh_rounded,
@@ -17243,6 +17969,31 @@ class _AssistantMessage extends StatelessWidget {
           onPressed: onRegenerate,
         ),
     ];
+
+    Widget answerHeader([Widget? subtitle]) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _AssistantAvatarHeader(
+          name: agentName,
+          mood: headerMood,
+          animate: headerAnimated,
+          subtitle: subtitle,
+          actions: headerActions,
+        ),
+        if (onSpeak != null && readAloudMessageKey != null)
+          Row(
+            children: [
+              ReadAloudButton(
+                messageKey: readAloudMessageKey!,
+                state: readAloud,
+                stopBehavior: readAloudStopBehavior,
+                onPressed: onSpeak,
+              ),
+              ...readAloudPreferences,
+            ],
+          ),
+      ],
+    );
 
     // La copia completa vive en la cabecera y la selección parcial en la región
     // exterior. El Markdown permanece como texto normal: ningún párrafo crea un
@@ -17272,24 +18023,10 @@ class _AssistantMessage extends StatelessWidget {
               duration: _assistantActivityDuration(metadata),
               headerBuilder: (context, summary, details) => Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _AssistantAvatarHeader(
-                    name: agentName,
-                    mood: headerMood,
-                    animate: headerAnimated,
-                    subtitle: summary,
-                    actions: headerActions(),
-                  ),
-                  details,
-                ],
+                children: [answerHeader(summary), details],
               ),
             )
-          : _AssistantAvatarHeader(
-              name: agentName,
-              mood: headerMood,
-              animate: headerAnimated,
-              actions: headerActions(),
-            ),
+          : answerHeader(),
       children: [
         if (showHeader && metaLines.isNotEmpty)
           _MetaBlock(lines: metaLines, onDark: false),
@@ -17954,10 +18691,11 @@ class _QueuedRow extends StatelessWidget {
   final List<String> attachmentNames;
   final bool busy;
   final bool transportCanSteer;
+  final bool waitingForPreviousRun;
   final String? editingId;
   final VoidCallback onEdit;
   final VoidCallback onSteer;
-  final VoidCallback onSendNow;
+  final VoidCallback? onSendNow;
   final VoidCallback onDelete;
 
   const _QueuedRow({
@@ -17965,6 +18703,7 @@ class _QueuedRow extends StatelessWidget {
     this.attachmentNames = const [],
     required this.busy,
     required this.transportCanSteer,
+    required this.waitingForPreviousRun,
     required this.editingId,
     required this.onEdit,
     required this.onSteer,
@@ -17981,14 +18720,25 @@ class _QueuedRow extends StatelessWidget {
         : entry.text;
     final isEditing = editingId == entry.id;
     final accepted = entry.kind == QueuedEntryKind.desktopAccepted;
-    final editEnabled = !accepted && (editingId == null || isEditing);
+    final editEnabled =
+        !accepted &&
+        !entry.pendingAdmission &&
+        (editingId == null || isEditing);
     final canSteer =
         busy &&
         transportCanSteer &&
         entry.isSteerable &&
         !isEditing &&
         !accepted;
-    final sendLabel = busy ? strings.chaQueueSendNext : strings.chaQueueSend;
+    final sendLabel = entry.hasMissingAttachment
+        ? 'Attachment file missing'
+        : waitingForPreviousRun && !accepted && !entry.legacyUnbound
+        ? 'Waiting for the previous run'
+        : entry.pendingAdmission
+        ? 'Check queue'
+        : busy
+        ? strings.chaQueueSendNext
+        : strings.chaQueueSend;
     Widget action({
       required String keyName,
       required String label,
@@ -18006,7 +18756,11 @@ class _QueuedRow extends StatelessWidget {
         tooltip: label,
         constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
         padding: EdgeInsets.zero,
-        icon: Icon(icon, size: 17, color: colors.textSecondary),
+        icon: Icon(
+          icon,
+          size: 17,
+          color: onPressed == null ? colors.textDisabled : colors.textSecondary,
+        ),
       ),
     );
     return ConstrainedBox(
@@ -18035,9 +18789,20 @@ class _QueuedRow extends StatelessWidget {
                       color: colors.textSecondary,
                     ),
                   ),
-                if (entry.blocked)
+                if (entry.legacyUnbound ||
+                    entry.pendingAdmission ||
+                    entry.hasMissingAttachment ||
+                    entry.blocked)
                   Text(
-                    Strings.of(context).chatQueueBlockedRetry,
+                    entry.pendingAdmission
+                        ? 'Held: attachment approval not finalized'
+                        : entry.legacyUnbound
+                        ? 'Held: original connection unverified'
+                        : entry.hasMissingAttachment
+                        ? 'Held: attachment file missing'
+                        : waitingForPreviousRun
+                        ? 'Held: awaiting confirmation from Hermes'
+                        : Strings.of(context).chatQueueBlockedRetry,
                     key: ValueKey('chat-queue-blocked-${entry.id}'),
                     style: TextStyle(fontSize: 10.5, color: colors.warning),
                   ),
@@ -18078,8 +18843,12 @@ class _QueuedRow extends StatelessWidget {
           action(
             keyName: 'chat-queue-send-now-${entry.id}',
             label: sendLabel,
-            icon: Icons.keyboard_return_rounded,
-            onPressed: isEditing || accepted ? null : onSendNow,
+            icon: entry.pendingAdmission
+                ? Icons.refresh
+                : Icons.keyboard_return_rounded,
+            onPressed: isEditing || accepted || entry.legacyUnbound
+                ? null
+                : onSendNow,
           ),
           action(
             keyName: 'chat-queue-delete-${entry.id}',

@@ -481,34 +481,37 @@ void main() {
     expect(find.text(strings.slMenuRename), findsOneWidget);
   });
 
-  testWidgets('la lista reserva hueco inferior para el dock flotante', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(1170, 2532);
-    tester.view.devicePixelRatio = 3;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets(
+    'Sessions list viewport clears the dock and expands when disabled',
+    (tester) async {
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
-    await dock.ensureLoaded();
-    await pump(tester, [
-      _row('chat-1', title: 'Deploy a staging', lastActive: nowSeconds()),
-    ]);
-    await _pumpUntil(tester, find.text('Deploy a staging'));
+      await dock.ensureLoaded();
+      await pump(tester, [
+        _row('chat-1', title: 'Deploy a staging', lastActive: nowSeconds()),
+      ]);
+      await _pumpUntil(tester, find.text('Deploy a staging'));
 
-    double bottomPadding() {
-      final list = tester.widget<ListView>(find.byType(ListView).first);
-      return list.padding!.resolve(TextDirection.ltr).bottom;
-    }
+      final list = find.byType(ListView).first;
+      final bar = find.byKey(const ValueKey('general-mode-floating-dock'));
+      expect(tester.getRect(list).bottom, tester.getRect(bar).top);
+      expect(
+        tester
+            .widget<ListView>(list)
+            .padding!
+            .resolve(TextDirection.ltr)
+            .bottom,
+        12,
+      );
 
-    // El dock se pinta encima de la lista: sin reserva la última conversación
-    // quedaba detrás de la barra.
-    expect(bottomPadding(), greaterThan(60));
-
-    await dock.setUseDock(false);
-    await tester.pump();
-    // Y sin dock no debe quedar un hueco muerto.
-    expect(bottomPadding(), 12);
-  });
+      await dock.setUseDock(false);
+      await tester.pump();
+      expect(tester.getRect(list).bottom, 844);
+    },
+  );
 
   testWidgets(
     'el proceso de fondo conserva la actividad tras acabar el turno',

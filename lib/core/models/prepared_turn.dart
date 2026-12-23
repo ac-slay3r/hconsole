@@ -6,6 +6,9 @@ import 'attachment_draft.dart';
 import 'bot_mention.dart';
 
 enum PreparedTurnState {
+  /// FIFO reservation persisted before the producer authorizes dispatch.
+  /// This row has never reserved a wire attempt and is not a receipt candidate.
+  pendingQueueAdmission,
   prepared,
   submitting,
   accepted,
@@ -15,7 +18,13 @@ enum PreparedTurnState {
   terminal,
 }
 
-enum PreparedTurnTransport { desktop, rest, bridgeLocal, unknown }
+enum PreparedTurnTransport {
+  desktop,
+  rest,
+  bridgeLocal,
+  unknown,
+  sharedDesktop,
+}
 
 /// Qué había en el transcript durable visible JUSTO antes de enviar el turno.
 /// Solo guarda identidades opacas (nunca texto) y decide un retry tras un
@@ -194,6 +203,87 @@ class PreparedRestRunReceipt {
       : null;
 }
 
+/// Exact Shared owner scope, recorded before submission and extended on ACK.
+class PreparedSharedPrompt {
+  const PreparedSharedPrompt({
+    required this.dashboardBase,
+    required this.sessionId,
+    required this.profileId,
+    required this.submissionId,
+    this.profileSelector,
+    this.admissionId,
+  });
+
+  final String dashboardBase;
+  final String sessionId;
+  final String profileId;
+  final String submissionId;
+  final String? profileSelector;
+  final String? admissionId;
+
+  PreparedSharedPrompt admitted(String id) => PreparedSharedPrompt(
+    dashboardBase: dashboardBase,
+    sessionId: sessionId,
+    profileId: profileId,
+    submissionId: submissionId,
+    profileSelector: profileSelector,
+    admissionId: id,
+  );
+
+  Map<String, String> toJson() => {
+    'dashboard_base': dashboardBase,
+    'session_id': sessionId,
+    'profile_id': profileId,
+    'submission_id': submissionId,
+    'profile_selector': ?profileSelector,
+    'admission_id': ?admissionId,
+  };
+
+  /// Identity values must round-trip unchanged through the durable outbox.
+  static String? validatedIdentity(Object? value) =>
+      value is String &&
+          value.isNotEmpty &&
+          value.trim() == value &&
+          !value.contains(RegExp(r'[\x00-\x1f\x7f]'))
+      ? value
+      : null;
+
+  static PreparedSharedPrompt? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    String? field(String key) => validatedIdentity(raw[key]);
+
+    final base = field('dashboard_base');
+    final session = field('session_id');
+    final owner = field('profile_id');
+    final submission = field('submission_id');
+    final selector = field('profile_selector');
+    if (base == null ||
+        session == null ||
+        owner == null ||
+        submission == null ||
+        (raw.containsKey('profile_selector') && selector == null)) {
+      return null;
+    }
+    return PreparedSharedPrompt(
+      dashboardBase: base,
+      sessionId: session,
+      profileId: owner,
+      submissionId: submission,
+      profileSelector: selector,
+      admissionId: field('admission_id'),
+    );
+  }
+}
+
+/// Exact public result from a successful Shared terminal receipt. This is a
+/// presentation fallback, not evidence that a transcript row has been loaded.
+final class SharedReceiptReply {
+  const SharedReceiptReply(this.text, this.assistantRowId);
+
+  final String text;
+  final int? assistantRowId;
+}
+
 /// Lote local recuperable de un único envío. Todo el JSON se guarda cifrado;
 /// IDs, texto, nombres y rutas nunca deben copiarse a logs/diagnósticos.
 class PreparedTurn {
@@ -208,6 +298,19 @@ class PreparedTurn {
   /// Orden de admisión monotónico de la cola durable. `null` solo existe para
   /// migraciones legacy y bloquea el drain hasta cancelación/reconciliación.
   final int? queueOrder;
+  final String? queueDashboardBase;
+
+  /// Server identity when it was already proven at local enqueue time.
+  final String? queueProfileId;
+
+  /// The identity and phase of a pending attachment reservation. Neither phase
+  /// authorizes dispatch: only the store's matching live grant permits claiming
+  /// it. The durable state stays pending until the first claim.
+  final String? queuePromotionToken;
+
+  /// Imported queue payload with no proof of its original backend. It can be
+  /// recovered as text, but never submitted as this queued turn.
+  final bool legacyQueueUnbound;
   final String text;
   final String fullText;
   final String? desktopText;
@@ -228,6 +331,13 @@ class PreparedTurn {
   /// (sin frontera persistida).
   final PreparedTurnRetryBoundary? retryBoundary;
   final PreparedRestRunReceipt? restRunReceipt;
+  final PreparedSharedPrompt? sharedPrompt;
+
+  /// A unique attempt owns Shared document staging. With desktop transport,
+  /// prepared means only staging is possible; submitting/ambiguous means a
+  /// session create might have run. Prompt handoff uses sharedDesktop instead.
+  /// Absence does not relax any legacy submitting row's recovery fence.
+  final String? sharedDocumentClaim;
 
   const PreparedTurn({
     required this.connectionId,
@@ -236,6 +346,10 @@ class PreparedTurn {
     required this.createdAtMs,
     required this.updatedAtMs,
     this.queueOrder,
+    this.queueDashboardBase,
+    this.queueProfileId,
+    this.queuePromotionToken,
+    this.legacyQueueUnbound = false,
     required this.text,
     String? fullText,
     this.desktopText,
@@ -251,7 +365,22 @@ class PreparedTurn {
     this.replyLanguage,
     this.retryBoundary,
     this.restRunReceipt,
+    this.sharedPrompt,
+    this.sharedDocumentClaim,
   }) : fullText = fullText ?? text;
+
+  bool get isSharedDocumentStaging =>
+      sharedDocumentClaim != null &&
+      queued &&
+      queueDashboardBase != null &&
+      transport == PreparedTurnTransport.desktop &&
+      state == PreparedTurnState.prepared;
+
+  bool get isUnresolvedSharedDocumentCreate =>
+      sharedDocumentClaim != null &&
+      queued &&
+      queueDashboardBase != null &&
+      isUnsettledLegacyDesktopDelivery;
 
   bool get isUnsettledRestDelivery =>
       transport == PreparedTurnTransport.rest &&
@@ -261,6 +390,24 @@ class PreparedTurn {
         PreparedTurnState.accepted,
         PreparedTurnState.running,
       }.contains(state);
+
+  bool get isUnsettledSharedDelivery =>
+      transport == PreparedTurnTransport.sharedDesktop && _isUnsettled;
+
+  bool get isUnsettledLegacyDesktopDelivery =>
+      transport == PreparedTurnTransport.desktop && _isUnsettled;
+
+  bool get _isUnsettled => const {
+    PreparedTurnState.submitting,
+    PreparedTurnState.ambiguous,
+    PreparedTurnState.accepted,
+    PreparedTurnState.running,
+  }.contains(state);
+
+  bool get requiresReceiptToSettle =>
+      isUnsettledRestDelivery ||
+      isUnsettledSharedDelivery ||
+      (queueDashboardBase != null && isUnsettledLegacyDesktopDelivery);
 
   String get storageId =>
       jsonEncode([connectionId, profile, sessionId, clientTurnId]);
@@ -304,6 +451,11 @@ class PreparedTurn {
     List<BotMention>? mentions,
     int? updatedAtMs,
     int? queueOrder,
+    String? queueDashboardBase,
+    String? queueProfileId,
+    String? queuePromotionToken,
+    bool clearQueuePromotionToken = false,
+    bool? legacyQueueUnbound,
     String? text,
     String? profile,
     List<AttachmentDraft>? attachments,
@@ -316,6 +468,9 @@ class PreparedTurn {
     String? replyLanguage,
     PreparedTurnRetryBoundary? retryBoundary,
     PreparedRestRunReceipt? restRunReceipt,
+    PreparedSharedPrompt? sharedPrompt,
+    String? sharedDocumentClaim,
+    bool clearSharedDocumentClaim = false,
   }) => PreparedTurn(
     connectionId: connectionId,
     sessionId: sessionId,
@@ -323,6 +478,12 @@ class PreparedTurn {
     createdAtMs: createdAtMs,
     updatedAtMs: updatedAtMs ?? this.updatedAtMs,
     queueOrder: queueOrder ?? this.queueOrder,
+    queueDashboardBase: queueDashboardBase ?? this.queueDashboardBase,
+    queueProfileId: queueProfileId ?? this.queueProfileId,
+    queuePromotionToken: clearQueuePromotionToken
+        ? null
+        : queuePromotionToken ?? this.queuePromotionToken,
+    legacyQueueUnbound: legacyQueueUnbound ?? this.legacyQueueUnbound,
     text: text ?? this.text,
     fullText: fullText ?? this.fullText,
     desktopText: desktopText ?? this.desktopText,
@@ -338,6 +499,10 @@ class PreparedTurn {
     replyLanguage: replyLanguage ?? this.replyLanguage,
     retryBoundary: retryBoundary ?? this.retryBoundary,
     restRunReceipt: restRunReceipt ?? this.restRunReceipt,
+    sharedPrompt: sharedPrompt ?? this.sharedPrompt,
+    sharedDocumentClaim: clearSharedDocumentClaim
+        ? null
+        : sharedDocumentClaim ?? this.sharedDocumentClaim,
   );
 
   Map<String, dynamic> toJson() => {
@@ -348,6 +513,11 @@ class PreparedTurn {
     'created_at_ms': createdAtMs,
     'updated_at_ms': updatedAtMs,
     if (queueOrder != null) 'queue_order': queueOrder,
+    if (queueDashboardBase != null) 'queue_dashboard_base': queueDashboardBase,
+    if (queueProfileId != null) 'queue_profile_id': queueProfileId,
+    if (queuePromotionToken != null)
+      'queue_promotion_token': queuePromotionToken,
+    if (legacyQueueUnbound) 'legacy_queue_unbound': true,
     'text': text,
     'full_text': fullText,
     if (mentionAnnotation.isNotEmpty) 'mention_annotation': mentionAnnotation,
@@ -365,6 +535,9 @@ class PreparedTurn {
       'reply_language': replyLanguage,
     if (retryBoundary != null) 'retry_boundary': retryBoundary!.toJson(),
     if (restRunReceipt != null) 'rest_run_receipt': restRunReceipt!.toJson(),
+    if (sharedPrompt != null) 'shared_prompt': sharedPrompt!.toJson(),
+    if (sharedDocumentClaim != null)
+      'shared_document_claim': sharedDocumentClaim,
   };
 
   factory PreparedTurn.fromJson(Map<String, dynamic> json) {
@@ -383,6 +556,13 @@ class PreparedTurn {
       return value;
     }
 
+    final queuePromotionToken = json['queue_promotion_token'];
+    if (queuePromotionToken != null &&
+        (queuePromotionToken is! String ||
+            json['state'] != PreparedTurnState.pendingQueueAdmission.name ||
+            json['queued'] != true)) {
+      throw const FormatException('Invalid attachment queue reservation');
+    }
     final createdAtMs = (json['created_at_ms'] as num?)?.toInt() ?? 0;
     final updatedAtMs = (json['updated_at_ms'] as num?)?.toInt() ?? 0;
     if (createdAtMs <= 0 || updatedAtMs < createdAtMs) {
@@ -442,6 +622,13 @@ class PreparedTurn {
       createdAtMs: createdAtMs,
       updatedAtMs: updatedAtMs,
       queueOrder: queueOrder,
+      queueDashboardBase: json.containsKey('queue_dashboard_base')
+          ? (json['queue_dashboard_base'] is String
+                ? json['queue_dashboard_base'] as String
+                : '')
+          : null,
+      queueProfileId: json['queue_profile_id'] as String?,
+      legacyQueueUnbound: json['legacy_queue_unbound'] as bool? ?? false,
       text: text,
       fullText: persistedSchema != 1 && persistedSchema != 2
           ? (json['full_text'] ?? text).toString()
@@ -478,6 +665,9 @@ class PreparedTurn {
           ? 'en'
           : null,
       retryBoundary: PreparedTurnRetryBoundary.fromJson(json['retry_boundary']),
+      sharedPrompt: PreparedSharedPrompt.fromJson(json['shared_prompt']),
+      sharedDocumentClaim: json['shared_document_claim'] as String?,
+      queuePromotionToken: queuePromotionToken as String?,
       restRunReceipt: persistedSchema == schemaVersion
           ? PreparedRestRunReceipt.fromJson(json['rest_run_receipt'])
           : null,
