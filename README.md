@@ -122,7 +122,7 @@ You need **Android 10 or later**. In [GitHub Releases](https://github.com/ac-sla
 
 1. Make sure your phone can reach your Hermes Gateway over a trusted local network, a private VPN such as Tailscale, or HTTPS.
 2. Open hconsole. Scan your server's pairing QR code, paste the pairing link, or use manual setup.
-3. Verify the Gateway connection for chat. For administration, check **Server controls** on the saved instance and verify Dashboard access for tools that need it.
+3. Verify the Gateway connection for chat and Dashboard access for tools that need it. If you built **0.1.54** from source, you can also open **Server controls** on the saved instance. That menu isn't in the **0.1.19** APK.
 
 Pairing links and QR codes can contain credentials. Keep them out of screenshots, chat messages, and issue reports.
 
