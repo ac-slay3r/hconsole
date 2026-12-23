@@ -2,9 +2,41 @@
 
 **An Android app for the Hermes Agent you host.**
 
-Pick up a conversation, check on a scheduled job, or open an SSH terminal from your phone. hconsole connects directly to your Hermes Gateway for chat and to your Hermes Dashboard for administration. It doesn't require the legacy Mobile Bridge.
+Resume a chat, review a pending approval, check a scheduled job, or open an SSH terminal from your phone. hconsole connects directly to Hermes Gateway and uses supported Dashboard features for administration. No Mobile Bridge is required.
 
-[Download from GitHub Releases](https://github.com/ac-slay3r/hconsole/releases) · [Screenshots](#screenshots) · [Capabilities](#what-you-can-do) · [Connect your server](#connect-your-server)
+[Install](#install-on-android) · [Connect](#connect-your-server) · [Updates](#updates-through-0154) · [Screenshots](#screenshots) · [Capabilities](#what-you-can-do) · [Build](#build-from-source)
+
+**Source: 0.1.54 (4064).** The signed APKs on [GitHub Releases](https://github.com/ac-slay3r/hconsole/releases) are still **0.1.19**. The updates below describe the source, not those downloads.
+
+## Updates through 0.1.54
+
+### Analytics & Insights
+
+Open **Mission Control → Analytics & Insights** to see when sessions started and which models, profiles, and sources account for usage. Filter the loaded sessions to the last 7 or 30 days, or use **All loaded**. Explore the activity heatmap, agents, costs, cache, tools, and performance. The Costs panel separates actual and estimated amounts. Missing data is not a zero, and the loaded history is not a bill or a complete server audit.
+
+### Voice Studio
+
+Open **Voice settings → My Voices** and download the English speech model. Record your own voice, import a WAV, or start with **Field Notes** without recording. Trim a take on the waveform, compare two versions reading the same line, and tune pace, pitch, pauses, and pronunciation. Saving a version doesn't switch voices. Choose voices separately for Read Aloud, Auto Read, and supported Live Voice replies. [Voice Studio guide](docs/CLONE_MY_VOICE.md)
+
+### Live Vision
+
+Open **Tools → Live Vision** and tap **Start**. Tap the preview or **Capture** to inspect a still. Review the detections, select the crops you want, and save them to **Library** with labels, notes, or tags. The Library also holds object references for matching on demand.
+
+Detection runs on the phone without a Hermes pairing. Live Vision keeps only the crops you explicitly save, not full frames or video. It doesn't upload camera images, identify people, or use person crops as recognition references. [Camera and storage details](docs/PRIVACY.md)
+
+### Chat, approvals, and activity
+
+- **Resume after a disconnect.** hconsole checks saved receipts and the conversation before retrying a send. An uncertain delivery is not a reason to resend. Follow-ups can wait on the phone while the app checks what Hermes received.
+- **Follow a run.** Recover pending approvals and run status where supported. Open or share recorded Activity History when the Dashboard authorizes that session and profile. Live activity can be available even when history isn't.
+- **Share files and check sources.** Send images and documents over a compatible Shared Gateway. Follow supported web citations directly from replies.
+
+### Paired server controls
+
+In **Manage instances**, open an instance's menu and choose **Server controls**. Use the saved pairing to inspect a profile and, where Hermes supports it, confirm a new default model for future chats. This doesn't change running chats. `SOUL.md`, skills, and scheduled jobs are view-only on this screen. It doesn't request MCP or toolset inventories because those reads can create server files.
+
+### Startup and connection fixes
+
+The Beacon launcher artwork and Snark startup animation replace the previous visuals. The animation respects reduced motion. Connection fixes cover Dashboard sign-in through the Gateway Webapp, first messages in new chats, and stale warnings after recovery.
 
 ## Screenshots
 
@@ -35,7 +67,7 @@ These inherited Hermes Console demo screenshots use fictional data. They illustr
 
 ## What you can do
 
-hconsole is the client. [Hermes Agent](https://github.com/NousResearch/hermes-agent) runs on your server. The signed `full` build connects directly and does not install or run Hermes on your phone. Features depend on the Gateway and Dashboard capabilities your server exposes. Read-only connections block changes; some actions also require separate credentials or confirmation.
+hconsole is the client. [Hermes Agent](https://github.com/NousResearch/hermes-agent) runs on your server, not on your phone. The `full` build uses the capabilities your server exposes. Hermes enforces permissions. **Read-only** is an extra safeguard on this device, not a server role. Some actions require separate credentials or confirmation.
 
 ### Conversations, voice, and files
 
@@ -55,12 +87,13 @@ hconsole is the client. [Hermes Agent](https://github.com/NousResearch/hermes-ag
 | Bots | Organize bots into app-local workspaces, open bot conversations, and see bot activity and hosted rooms where supported. Bot workspaces are separate from server Projects. |
 | Scheduled tasks | Create and edit Cron jobs, pause or resume them, run them on demand, and inspect run history. |
 | Task Center and approvals | Start prompt runs from scratch or from templates, follow live output, respond to approval requests, and stop supported runs. The app’s run history covers runs launched from hconsole, not every run on the server. |
+| Analytics & Insights | Compare activity and reported usage across [loaded sessions](#analytics--insights). |
 
 ### Server and agent tools
 
 | Capability | What it does |
 | --- | --- |
-| Instances | Save multiple Hermes connections, switch between them, choose a default, and check Gateway and Dashboard health. |
+| Instances | Save multiple Hermes connections, switch between them, choose a default, and check Gateway and Dashboard health. [Paired server controls](#paired-server-controls) offer a narrower set of actions than the dedicated tools below. |
 | Models and providers | Browse and select models, configure supported providers, and manage auxiliary or fallback models where available. |
 | Profiles and SOUL | Create, edit, and switch Hermes profiles. Use templates or local drafts to edit a profile’s `SOUL.md` and apply changes through the Dashboard. |
 | Skills and extensions | Discover and manage supported skills, plugins, MCP servers, toolsets, and account connectors. Where the server exposes them, inspect or manage admin integrations such as webhooks. |
@@ -77,22 +110,21 @@ hconsole is the client. [Hermes Agent](https://github.com/NousResearch/hermes-ag
 | Widgets and sharing | Use home-screen widgets and the New Chat launcher shortcut. Share text or images from other Android apps into hconsole as drafts; sharing does not send a prompt. |
 | App Lock | Protect the app with an optional lock, including biometrics on supported devices. Credentials use Android secure storage. |
 | Appearance and pets | Change themes and customize the interface. Choose a companion, browse Petdex, or import a compatible pet ZIP. |
+| Live Vision | Use the rear camera with permission to [inspect and save selected crops](#live-vision) on the device. No server or extra model download is needed. |
 
 ## Install on Android
 
 You need **Android 10 or later**. In [GitHub Releases](https://github.com/ac-slay3r/hconsole/releases), choose a signed `full` APK for your device. `arm64-v8a` is the right choice for most modern Android phones. Check the download against the release's `SHA256SUMS` before installing. GitHub access to this repository is required while it's private. hconsole is not available on Google Play.
 
+**Upgrading:** Install a newer signed `full` APK over the existing hconsole app (`cool.n0thing.hcon`). Don't uninstall or clear app data first. A different Android package is a separate install and won't transfer its pairing or data automatically.
+
 ## Connect your server
 
 1. Make sure your phone can reach your Hermes Gateway over a trusted local network, a private VPN such as Tailscale, or HTTPS.
 2. Open hconsole. Scan your server's pairing QR code, paste the pairing link, or use manual setup.
-3. Check that the Gateway connection works. If you want administration features, connect and verify the Dashboard as well.
+3. Verify the Gateway connection for chat. For administration, check **Server controls** on the saved instance and verify Dashboard access for tools that need it.
 
 Pairing links and QR codes can contain credentials. Keep them out of screenshots, chat messages, and issue reports.
-
-## Coming from Daeroh?
-
-hconsole (`cool.n0thing.hcon`) is a separate Android app. It can sit alongside Daeroh (`cool.n0thing.daeroh`), but it won't update it or import its app data. Pair your server again in hconsole.
 
 ## Build from source
 
