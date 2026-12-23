@@ -7,11 +7,13 @@ import 'package:flutter/services.dart';
 enum InstallSource { googlePlay, githubObtainium, manual }
 
 abstract final class InstallSourceInfo {
-  // Daeroh is not published on Play. Never route this package to upstream's
-  // differently signed releases or Play listing.
+  // hconsole releases are distinct from upstream's and use a different signer.
   static const updatePageUrl = String.fromEnvironment(
-    'DAEROH_UPDATE_PAGE_URL',
-    defaultValue: 'https://github.com/ac-slay3r/Daeroh/releases',
+    'HCONSOLE_UPDATE_PAGE_URL',
+    defaultValue: String.fromEnvironment(
+      'DAEROH_UPDATE_PAGE_URL', // Compatibility for existing build commands.
+      defaultValue: 'https://github.com/ac-slay3r/hconsole/releases',
+    ),
   );
 
   static const _channel = MethodChannel('hermes/platform_info');

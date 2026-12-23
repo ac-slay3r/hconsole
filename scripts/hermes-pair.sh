@@ -1,5 +1,5 @@
 #!/bin/sh
-# Daeroh GPL-3.0-only: pair an existing Hermes installation; never install or replace it.
+# GPL-3.0-only: pair hconsole with an existing Hermes installation; never install or replace it.
 # Tailnet is selected by default. LAN pairing is allowed only with an explicit
 # HERMES_PAIR_HOST canonical RFC1918/CGNAT IPv4 literal. Set
 # HERMES_DASHBOARD_PORT to opt in to a separately confirmed Dashboard URL.
@@ -15,7 +15,7 @@ esac
 
 # All checks are read-only. This script deliberately creates no files and never
 # invokes a systemctl mutation command.
-[ "$(uname -s)" = Linux ] || { echo "Daeroh pairing supports Linux systemd user services only." >&2; exit 1; }
+[ "$(uname -s)" = Linux ] || { echo "This hconsole helper supports Linux systemd user services only." >&2; exit 1; }
 command -v systemctl >/dev/null 2>&1 || { echo "systemctl is required." >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required for read-only pairing checks." >&2; exit 1; }
 HH=${HERMES_HOME:-"$HOME/.hermes"}
@@ -137,7 +137,7 @@ if wrong not in (401, 403):
 right = status(port, "/api/sessions", token)
 if right is None or not 200 <= right < 300:
     sys.exit(21)
-query = {"host": host, "port": str(port), "token": token, "label": "Daeroh"}
+query = {"host": host, "port": str(port), "token": token, "label": "hconsole"}
 dashboard_state = "not requested"
 # Dashboard needs an explicit configured port and a live endpoint; Bridge fields
 # are deliberately omitted because this script never resolves a Bridge token.

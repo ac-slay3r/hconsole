@@ -6,7 +6,7 @@ import '../services/server_setup_generator.dart';
 import '../theme/app_theme.dart';
 import 'hermes_notice.dart';
 
-/// Daeroh server pairing is deliberately Linux/systemd-user only.
+/// The bundled Linux server helper targets systemd user services only.
 class PlatformSetupCommands extends StatelessWidget {
   const PlatformSetupCommands({super.key, this.pairing = false});
   final bool pairing;

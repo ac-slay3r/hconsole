@@ -1,7 +1,7 @@
 # Configure a Hermes server
 
-Hermes Console connects directly to the server configured by the user. XPeta
-Lab does not proxy conversations or operate a conversation backend.
+hconsole connects directly to the Hermes server you configure. The app does not
+use a proxy or a separate conversation backend.
 
 ## Before you start
 
@@ -14,9 +14,9 @@ Lab does not proxy conversations or operate a conversation backend.
 
 ## Recommended pairing flow
 
-1. In Daeroh, choose **Connect server → Prepare server**. The wizard explains
-   what you need before it offers any commands. If you already have a QR code
-   or pairing link, skip straight to **Pair and check**.
+1. In hconsole, choose **Connect to a Hermes server → Prepare server**.
+   The wizard explains what you need before it offers any commands. If you
+   already have a QR code or pairing link, skip straight to **Pair and check**.
 2. For a Linux host with Hermes and Tailscale already running, choose
    **Automatic setup** or **Guided setup**. Copy the displayed command and run
    it yourself in a trusted terminal. Automatic setup asks you to type `yes`
@@ -27,7 +27,7 @@ Lab does not proxy conversations or operate a conversation backend.
    has prebuilt Dashboard files. If that check fails, it explains why and still
    offers Gateway-only pairing. Guided setup does not change the server.
 3. Connect your phone to the same Tailscale network. Scan the private QR code,
-   paste the `hermes://pair` link directly into Daeroh, or enter your existing
+   paste the `hermes://pair` link directly into hconsole, or enter your existing
    Gateway URL and API key manually. Review the connection, run the Gateway
    check, then save. Send one message to check that the model answers.
 
@@ -65,7 +65,7 @@ data, or treat a help request as authorization to repair the server.
 
 The QR code and `hermes://pair` URI can contain reusable credentials. Treat the
 whole pairing artifact as a secret: keep it between the trusted terminal and
-Hermes Console, and never put it in a model prompt or transcript, publish it,
+hconsole, and never put it in a model prompt or transcript, publish it,
 attach it to an issue, or include it in a screenshot.
 
 If you copy the optional agent-help text from the app, it requests read-only,
@@ -113,4 +113,4 @@ After saving the instance:
   own authentication.
 
 For data destinations and optional services, read the
-[privacy policy](PRIVACY_POLICY.md).
+[hconsole privacy note](PRIVACY.md).

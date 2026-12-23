@@ -13,10 +13,13 @@ import 'package:hermes_android/core/widgets/install_source_section.dart';
 import '../support/design_shots.dart';
 import 'detail_single_scroll_contract_test.dart' show nestedVerticalScrollables;
 
-const _defaultUpdateUrl = 'https://github.com/ac-slay3r/Daeroh/releases';
+const _defaultUpdateUrl = 'https://github.com/ac-slay3r/hconsole/releases';
 const _updateUrl = String.fromEnvironment(
-  'DAEROH_UPDATE_PAGE_URL',
-  defaultValue: _defaultUpdateUrl,
+  'HCONSOLE_UPDATE_PAGE_URL',
+  defaultValue: String.fromEnvironment(
+    'DAEROH_UPDATE_PAGE_URL',
+    defaultValue: _defaultUpdateUrl,
+  ),
 );
 const _expectedUpdateUrl = String.fromEnvironment(
   'TEST_EXPECTED_UPDATE_PAGE_URL',
@@ -167,7 +170,31 @@ void main() {
     addTearDown(() => InstallSourceInfo.installerOverride = null);
     await pumpDesignScreen(tester, const AboutScreen());
     expect(nestedVerticalScrollables(tester), isEmpty);
+    expect(find.byKey(const ValueKey('hconsole-about-beacon')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await saveDesignShot(tester, 'about');
+  });
+
+  testWidgets('About links to the hconsole repository', (tester) async {
+    final calls = <MethodCall>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_launcherChannel, (call) async {
+      calls.add(call);
+      return true;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(_launcherChannel, null),
+    );
+
+    await pumpDesignScreen(tester, const AboutScreen());
+    final website = find.byIcon(Icons.language_outlined);
+    await tester.ensureVisible(website);
+    await tester.tap(website);
+    await tester.pumpAndSettle();
+
+    expect(
+      calls.map((call) => call.arguments),
+      contains(containsPair('url', 'https://github.com/ac-slay3r/hconsole')),
+    );
   });
 }

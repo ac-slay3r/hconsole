@@ -112,13 +112,6 @@ precedence = "override"
 SPDX-FileCopyrightText = ["Copyright 2000-2020 JetBrains s.r.o. and Kotlin Programming Language contributors", "Copyright 2022 The Android Open Source Project"]
 SPDX-License-Identifier = "Apache-2.0"
 
-# AC's owner decision, 2026-11-15.
-[[annotations]]
-path = ["assets/branding/daeroh_foreground.svg", "assets/branding/daeroh_launcher.svg", "assets/branding/daeroh_logo.png"]
-precedence = "override"
-SPDX-FileCopyrightText = "Copyright (c) 2026 Daeroh / ac-slay3r"
-SPDX-License-Identifier = "GPL-3.0-only"
-
 # Upstream b06240f REUSE.toml and LICENSE; exact bytes in widget-origin.json.
 [[annotations]]
 path = ["android/app/src/main/res/drawable-nodpi/botw_*.png", "android/app/src/qa/res/drawable-nodpi/botw_*.png"]

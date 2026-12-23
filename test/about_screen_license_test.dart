@@ -78,7 +78,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(noteRow);
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('daeroh-privacy-note')), findsOneWidget);
+    expect(find.byKey(const ValueKey('hconsole-privacy-note')), findsOneWidget);
     expect(find.textContaining('hconsole privacy'), findsWidgets);
     expect(tester.takeException(), isNull);
   });

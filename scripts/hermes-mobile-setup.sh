@@ -1,5 +1,5 @@
 #!/bin/sh
-# Daeroh GPL-3.0-only: prepare and pair an existing Hermes installation.
+# GPL-3.0-only: prepare and pair an existing Hermes installation with hconsole.
 # Tailnet is selected by default. LAN pairing is allowed only with an explicit
 # HERMES_PAIR_HOST canonical RFC1918/CGNAT IPv4 literal. Set
 # HERMES_DASHBOARD_PORT to opt in to a separately confirmed Dashboard URL.
@@ -37,7 +37,7 @@ Manual setup (nothing is changed by these instructions):
      hermes config set --force gateway.api_server.enabled true
      hermes gateway restart
 6. In your own terminal, run the pairing script with --show-link (without
-   --setup). Scan the QR or import the private link in Daeroh, then test the
+   --setup). Scan the QR or import the private link in hconsole, then test the
    connection from Android. Automatic setup can separately provision the native
    password-protected Dashboard on Tailscale (default port 9119). Never use
    an unauthenticated Dashboard or publish it to the public internet.
@@ -55,7 +55,7 @@ pairing_error() {
   exit 1
 }
 
-[ "$(uname -s)" = Linux ] || pairing_error 'Daeroh pairing supports Linux systemd user services only.'
+[ "$(uname -s)" = Linux ] || pairing_error 'This hconsole helper supports Linux systemd user services only.'
 command -v systemctl >/dev/null 2>&1 || pairing_error 'systemctl is required.'
 command -v python3 >/dev/null 2>&1 || pairing_error 'python3 is required for pairing checks.'
 HH=${HERMES_HOME:-"$HOME/.hermes"}
@@ -326,7 +326,7 @@ if right is None:
     sys.exit(22)
 if not 200 <= right < 300:
     sys.exit(21)
-query = {"host": host, "port": str(port), "token": token, "label": "Daeroh"}
+query = {"host": host, "port": str(port), "token": token, "label": "hconsole"}
 dashboard_state = "not requested"
 # Read-only pairing can confirm only its explicitly configured Dashboard URL.
 # Automatic setup separately proves authentication before pairing the Dashboard.
@@ -461,7 +461,7 @@ if [ "$mode" = setup ]; then
 fi
 if [ -t 1 ]; then
   if [ "$mode" = setup ]; then
-    echo 'Gateway authentication verified. Import the pairing data in Daeroh and test from your phone.' >&2
+    echo 'Gateway authentication verified. Import the pairing data in hconsole and test from your phone.' >&2
   fi
   if command -v qrencode >/dev/null 2>&1; then
     if ! printf '%s' "$LINK" | timeout -k 1s 5s qrencode -t ANSIUTF8; then

@@ -244,7 +244,7 @@ socket.create_connection = connect
         result = self.invoke(['--setup'], 'no\n')
         self.assertIn('1.', result.stdout)
         self.assertIn('API_SERVER_KEY', result.stdout)
-        self.assertIn('Daeroh', result.stdout)
+        self.assertIn('hconsole', result.stdout)
         self.assertFalse(self.log.exists())
         self.assertEqual(self.env_file.read_text(), 'OTHER=preserve\n')
 
@@ -416,6 +416,7 @@ socket.create_connection = connect
         result = self.invoke(['--setup', '--show-link'], 'yes\n')
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('dashboard=http%3A%2F%2F100.100.100.100%3A9119', result.stdout)
+        self.assertIn('label=hconsole', result.stdout)
         self.assertIn('dashboard_user=daeroh', result.stdout)
         self.assertIn('dashboard_password=', result.stdout)
         self.assertIn('Dashboard: authentication verified', result.stdout)

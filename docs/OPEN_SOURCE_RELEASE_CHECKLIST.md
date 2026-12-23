@@ -39,7 +39,8 @@ artifact, and public channel.
   GitHub Actions, CI logs, tickets, release assets, or another machine.
 - [ ] Independently confirm the public leaf certificate SHA-256 and pin it in
   `tool/release/release_contract.json` through source review. A CLI-supplied
-  fingerprint cannot authorize a key. Do not reuse a Daeroh, debug, or QA key.
+  fingerprint cannot authorize a key. Do not reuse another app’s key, a debug
+  key, or a QA key.
 - [ ] Use the owner-local [double-build procedure](RELEASING.md) with the
   `hconsole-release` alias, APK Signature Scheme v3 only, minimum SDK 29, and no
   rotation lineage. Compare the final signed bytes and do not re-sign them.

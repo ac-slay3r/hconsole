@@ -295,6 +295,7 @@ There is no third-party build provenance record for owner-built artifacts. CI ve
 
 ## Update page build configuration
 
-Direct-distribution builds use the reviewed public update-page default. Any
-explicit Flutter `DAEROH_UPDATE_PAGE_URL` override must be approved, valid, and
-must not redirect users to another distribution channel.
+Direct-distribution builds use the reviewed public update page by default.
+`HCONSOLE_UPDATE_PAGE_URL` takes precedence over the legacy Flutter build
+option `DAEROH_UPDATE_PAGE_URL`. Either override must be approved, valid,
+and must not redirect users to another distribution channel.
