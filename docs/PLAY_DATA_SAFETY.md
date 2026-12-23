@@ -19,7 +19,7 @@ política detectable por el revisor.
 | Texto de las respuestas del chat | ElevenLabs (`api.elevenlabs.io`) o endpoint OpenAI-compatible (`api.openai.com` por defecto) | Solo si el usuario elige TTS «ElevenLabs» o «Compatible con OpenAI» en Ajustes → Voz, con su propia API key |
 | Audio de dictado o conversación | Reconocedor de voz del sistema o servidor STT configurado por el usuario | Solo con esos motores. Sherpa/Whisper procesan en el dispositivo. La continuidad bloqueada está apagada por defecto y exige opt-in independiente |
 | Texto de búsqueda de skills | skills.sh | Solo al buscar en el catálogo de skills |
-| Diagnóstico de fiabilidad allowlist | GlitchTip autoalojado por Daeroh | Solo con DSN compilado sin secret key y después de activar Ajustes → Datos → «Share reliability diagnostics». Envía `flutter`/`platform`, hash truncado de stack, ID efímero de evento, timestamp y contexto de protocolo (SDK/versión, public key y trace ID aleatorio); no texto de error, contenido, identificador de usuario/dispositivo, request, breadcrumb ni adjunto |
+| Diagnóstico de fiabilidad allowlist | GlitchTip autoalojado | Solo con DSN compilado sin secret key y después de activar Ajustes → Datos → «Share reliability diagnostics». Envía `flutter`/`platform`, hash truncado de stack, ID efímero de evento, timestamp y contexto de protocolo (SDK/versión, public key y trace ID aleatorio); no texto de error, contenido, identificador de usuario/dispositivo, request, breadcrumb ni adjunto |
 
 Además, las fotos, imágenes y documentos que el usuario adjunta se envían al
 servidor Hermes que él mismo configura. No llegan al desarrollador, pero deben

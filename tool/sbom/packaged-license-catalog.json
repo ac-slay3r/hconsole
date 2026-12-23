@@ -39,7 +39,7 @@
     },
     {
       "pathPattern": "^assets/flutter_assets/AssetManifest\\.bin$",
-      "component": "Daeroh generated asset-name manifest (project build metadata)",
+      "component": "hconsole generated asset-name manifest (project build metadata)",
       "license": "GPL-3.0-only",
       "evidence": "tool/sbom/license-evidence/README.md"
     },

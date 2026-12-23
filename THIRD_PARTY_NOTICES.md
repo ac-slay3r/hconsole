@@ -184,8 +184,9 @@ relicense unrelated assets or any whole `packages/` directory.
 
 The generated `AssetManifest.bin` is the project's asset-name index under the
 project GPL-3.0-only terms, not a copied Flutter library. Listed assets retain
-their own licenses. Daeroh branding is GPL-3.0-only, copyright Daeroh /
-ac-slay3r, per AC's owner decision; inherited notices are preserved.
+their own licenses. See [asset provenance](ASSET_PROVENANCE.md) for hconsole's
+Beacon artwork and [retired artwork](docs/RETIRED_ARTWORK.md) for the historical
+license record.
 
 ## Tipografías empaquetadas
 

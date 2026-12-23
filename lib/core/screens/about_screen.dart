@@ -10,9 +10,7 @@ import '../theme/app_theme.dart';
 import '../widgets/hermes_notice.dart';
 import '../design/hermes_design.dart';
 
-/// Acerca de: identidad de la app, estado del proyecto, atribuciones y
-/// acceso a las licencias open source. Las licencias viven aquí a propósito
-/// — no son una pantalla protagonista.
+/// App identity, project status, and open-source licenses.
 class AboutScreen extends StatefulWidget {
   const AboutScreen({super.key});
 
@@ -21,9 +19,7 @@ class AboutScreen extends StatefulWidget {
 }
 
 class _AboutScreenState extends State<AboutScreen> {
-  /// Daeroh is a separate private downstream; never present the upstream
-  /// developer's privacy policy or website as our own.
-  static const _websiteUrl = 'https://github.com/ac-slay3r/Daeroh';
+  static const _websiteUrl = 'https://github.com/ac-slay3r/hconsole';
 
   static bool _appLicensesRegistered = false;
 
@@ -80,7 +76,7 @@ SOFTWARE.
     if (!mounted) return;
     await showHermesSurface<void>(
       context: context,
-      surfaceKey: const ValueKey('daeroh-privacy-note'),
+      surfaceKey: const ValueKey('hconsole-privacy-note'),
       maxHeightFactor: 0.85,
       builder: (dialogContext) => Padding(
         padding: const EdgeInsets.all(16),
@@ -158,17 +154,10 @@ SOFTWARE.
           padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
           child: Row(
             children: [
-              Image.asset(
-                'assets/branding/daeroh_logo.png',
-                width: 56,
-                height: 56,
-                // El master es 1024×1024; decodificar acotado al tamaño
-                // mostrado (×3 de DPR) ahorra ~4 MB de bitmap.
-                cacheWidth: 168,
-                cacheHeight: 168,
-                filterQuality: FilterQuality.medium,
-                errorBuilder: (_, _, _) =>
-                    Icon(Icons.auto_awesome, size: 40, color: colors.accent),
+              CustomPaint(
+                key: const ValueKey('hconsole-about-beacon'),
+                size: const Size.square(56),
+                painter: _BeaconMark(colors.accentText),
               ),
               const SizedBox(width: HermesSpace.x4),
               Expanded(
@@ -262,4 +251,34 @@ SOFTWARE.
       ],
     );
   }
+}
+
+/// The two diagonal 2×2 blocks used by the Android Beacon mark.
+class _BeaconMark extends CustomPainter {
+  final Color color;
+
+  const _BeaconMark(this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final spacing = size.shortestSide * .156;
+    final paint = Paint()..color = color;
+    for (final start in [0, 2]) {
+      for (var row = start; row < start + 2; row++) {
+        for (var col = start; col < start + 2; col++) {
+          canvas.drawCircle(
+            Offset(
+              size.width / 2 + (col - 1.5) * spacing,
+              size.height / 2 + (row - 1.5) * spacing,
+            ),
+            spacing * .385,
+            paint,
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BeaconMark oldDelegate) => color != oldDelegate.color;
 }

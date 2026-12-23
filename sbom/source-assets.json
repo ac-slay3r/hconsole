@@ -4,30 +4,6 @@
       "kind": "asset",
       "license": "GPL-3.0-only",
       "licenseEvidence": "ASSET_PROVENANCE.md",
-      "path": "assets/branding/daeroh_foreground.svg",
-      "sha256": "65c64e71b78e3e7eb4a1dd83ac6913d17cbfd1942d8c418c52044763173096c5",
-      "size": 304
-    },
-    {
-      "kind": "asset",
-      "license": "GPL-3.0-only",
-      "licenseEvidence": "ASSET_PROVENANCE.md",
-      "path": "assets/branding/daeroh_launcher.svg",
-      "sha256": "1f1b31acbca9067d33b89f0cbea25404ae0cb6d9b7fbc3f7d6a71587aeee06e1",
-      "size": 360
-    },
-    {
-      "kind": "asset",
-      "license": "GPL-3.0-only",
-      "licenseEvidence": "ASSET_PROVENANCE.md",
-      "path": "assets/branding/daeroh_logo.png",
-      "sha256": "2d1e914a4469d0f4bfddd82d42496864196107fb1e7afc3812446f751ef09324",
-      "size": 11992
-    },
-    {
-      "kind": "asset",
-      "license": "GPL-3.0-only",
-      "licenseEvidence": "ASSET_PROVENANCE.md",
       "path": "assets/branding/hermes_console_hero.png",
       "sha256": "456f6743ca3bc463009bc822c06c5c042f383ad075a70e39d2d4294834659883",
       "size": 381180
@@ -953,5 +929,5 @@
       "size": 7657
     }
   ],
-  "inputFingerprint": "312e7e1f19eeb713c5217529e6bc71285b313cd4ddb64be9acd31c559789bcdf"
+  "inputFingerprint": "28666557dfab6f02acb8854864ec537897f8b659511d9bc23c9ebfc1eec90d8a"
 }

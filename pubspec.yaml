@@ -1,5 +1,5 @@
 name: hermes_android
-description: "Daeroh — a private Android client for self-hosted Hermes Agent, based on Hermes Console."
+description: "hconsole — an Android client for self-hosted Hermes Agent, based on Hermes Console."
 publish_to: 'none'
 version: 0.1.54+4064
 
@@ -109,7 +109,6 @@ flutter:
     - LICENSE
     - docs/PRIVACY.md
     - assets/
-    - assets/branding/daeroh_logo.png
     - assets/fonts/OFL.txt
     - assets/voice_starters/field_notes.wav
 

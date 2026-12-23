@@ -48,7 +48,7 @@ class BridgeRelease {
 }
 
 /// Mobile Bridge updates are packaged with the app. Remote manifests are
-/// disabled until Daeroh owns and pins a distribution origin.
+/// disabled for hconsole; no distribution origin is configured.
 class BridgeReleaseChannel {
   static const int maxManifestBytes = 16 * 1024;
   static const int maxPayloadBytes = 512 * 1024;

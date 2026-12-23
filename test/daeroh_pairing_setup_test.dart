@@ -334,6 +334,7 @@ void main() {
         expect(result.exitCode, 0, reason: '${value.name}: ${result.stderr}');
         final link = _pairingLink(result.stdout);
         expect(link.token, value.token, reason: value.name);
+        expect(link.label, 'hconsole', reason: value.name);
         expect(fixture.requests, [
           'Bearer daeroh-pairing-wrong-bearer',
           'Bearer ${value.token}',

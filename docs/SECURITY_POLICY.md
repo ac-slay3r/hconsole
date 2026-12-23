@@ -343,7 +343,7 @@ Proxies, firewalls, and debugging tools may log it.
 
 ## Release and distribution
 
-- Google Play is unavailable for Daeroh. References to the XPeta Lab upload key
+- hconsole is not on Google Play. References to the XPeta Lab upload key
   and Play App Signing are historical. Keep keystores, credentials, and backups
   outside the repository.
 - The direct-download `full` variant uses release signing. Never distribute

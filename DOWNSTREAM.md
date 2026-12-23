@@ -1,6 +1,6 @@
 # hconsole downstream charter
 
-hconsole is an Android downstream of [Hermes Console](https://github.com/xP3ta/hermes-console), previously released as Daeroh. It is not a GitHub-linked fork. Original commit history, release tags, licenses, attribution, and upstream documentation remain intact.
+hconsole is an Android downstream of [Hermes Console](https://github.com/xP3ta/hermes-console). It is not a GitHub-linked fork. Original commit history, release tags, licenses, attribution, and upstream documentation remain intact.
 
 ## Product direction
 
@@ -17,8 +17,8 @@ Provide a secure, user-controlled mobile cockpit for an existing Hermes Agent an
 ## Repository and releases
 
 - `main` is the stable downstream branch; feature work uses `feat/` or `fix/` branches and review before merging.
-- `origin` is the public `ac-slay3r/Daeroh` repository; `upstream` is `xP3ta/hermes-console`, with its push URL disabled.
-- Preserve original upstream `v*` and historical `daeroh-v*` tags. New hconsole source tags use `hconsole-v*`.
+- `origin` is the public `ac-slay3r/hconsole` repository; `upstream` is `xP3ta/hermes-console`, with its push URL disabled.
+- Preserve original upstream and historical release tags. New hconsole source tags use `hconsole-v*`.
 - Public-repository workflows are verification-only: they receive no signing keys and never sign, upload, or retain a release candidate. A `full` APK may enter the public GitHub Releases channel only after explicit owner approval for its exact `hconsole-v*` source tag and bytes; keys, password files, diagnostics, and non-public artifacts never enter that channel.
 
 ## Upstream sync
